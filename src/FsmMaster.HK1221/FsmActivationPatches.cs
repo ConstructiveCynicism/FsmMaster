@@ -37,21 +37,57 @@ internal static class FsmActivatedPatch
 
             string fsmKey = FsmIdentity.GetFsmKey(component);
 
-            // Must run before GetActiveEditSet/ApplyEditSet below - closes the lifecycle gap where an
-            // edit made against an FSM whose owning GameObject was inactive at edit time (so PlayMaker
-            // never ran Preprocess on it, leaving every FsmStateAction.State backref null) gets recorded
-            // but not physically installed on that instance - see FsmEditManager.InstallSequencer's own
-            // comment on this same gap.
-            editManager.ReconcileLiveInstance(fsmKey, __instance);
-
-            if (editManager.GetActiveEditSet(fsmKey) is { } editSet)
-            {
-                editManager.ApplyEditSet(editSet);
-            }
+            // Closes the lifecycle gap where an edit made against an FSM whose owning GameObject was
+            // inactive at edit time (so PlayMaker never ran Preprocess on it, leaving every
+            // FsmStateAction.State backref null) gets recorded but not physically installed on that
+            // instance - see FsmEditManager.InstallSequencer's own comment on this same gap.
+            editManager.ReconcileAndApplyLiveInstance(fsmKey, __instance);
         }
         catch (Exception ex)
         {
             FsmMaster.Instance?.LogError($"FsmActivatedPatch threw: {ex}");
+        }
+    }
+}
+
+// PlayMakerFSM.OnEnable (not just Fsm.Preprocess above) is what actually catches every FSM that
+// becomes live. Two separate reasons Preprocess alone isn't enough:
+//  - Pooled objects (common for enemies/projectiles in this game) get SetActive(false)'d and later
+//    reactivated without ever re-running Awake()/Preprocess(), since Unity only calls Awake() once per
+//    object's lifetime.
+//  - Fsm.preprocessed is [SerializeField] (confirmed via decompiled PlayMaker source), so Unity's
+//    Instantiate clones it verbatim from the source object - cloning an already-preprocessed template
+//    (e.g. any "Preprocessed"-bucket object) produces a clone that starts with preprocessed already
+//    true and therefore never runs Preprocess() at all, not even once.
+// OnEnable has no such gate and fires reliably regardless - the initial activation (right after
+// Preprocess, since Unity always runs Awake before OnEnable, when Preprocess does run) and every
+// subsequent pooled reuse or preprocessed-clone case alike - matching what PlayMakerFSM's own static
+// FsmList registry relies on for the same reason (see fsmList.Add(this) in its own OnEnable). Redoes
+// the same reconcile-and-apply pairing FsmActivatedPatch does above, not just the snapshot add - a
+// clone that never runs Preprocess also never registers itself into FsmEditManager's live-instance
+// tracking any other way, which otherwise means every edit against it silently no-ops (GetLiveInstances
+// returns empty).
+[HarmonyPatch(typeof(PlayMakerFSM), "OnEnable")]
+internal static class FsmEnabledPatch
+{
+    [HarmonyPostfix]
+    private static void Postfix(PlayMakerFSM __instance)
+    {
+        try
+        {
+            FsmMasterDriver? driver = FsmMasterDriver.Instance;
+            driver?.GraphOverlay?.TryAddFsm(__instance);
+
+            if (driver?.EditManager is { } editManager && __instance.Fsm is { } fsm)
+            {
+                string fsmKey = FsmIdentity.GetFsmKey(__instance);
+                editManager.ReconcileAndApplyLiveInstance(fsmKey, fsm);
+                driver.TryAutoLoadForFsmKey(fsmKey);
+            }
+        }
+        catch (Exception ex)
+        {
+            FsmMaster.Instance?.LogError($"FsmEnabledPatch threw: {ex}");
         }
     }
 }

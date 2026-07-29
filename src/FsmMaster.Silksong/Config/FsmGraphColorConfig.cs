@@ -27,6 +27,7 @@ internal sealed class FsmGraphColorConfig : IFsmGraphColorConfig
     public IFsmConfigValue<Color> ActiveTitleBackgroundColor { get; }
     public IFsmConfigValue<Color> ActiveTitleTextColor { get; }
     public IFsmConfigValue<Color> SelectedStateColor { get; }
+    public IFsmConfigValue<Color> SearchColor { get; }
     public IFsmConfigValue<Color> DisabledOutlineColor { get; }
     public IFsmConfigValue<Color> DisabledTitleTextColor { get; }
     public IFsmConfigValue<Color> DisabledEventTextColor { get; }
@@ -47,6 +48,7 @@ internal sealed class FsmGraphColorConfig : IFsmGraphColorConfig
         IFsmConfigValue<Color> activeTitleBackgroundColor,
         IFsmConfigValue<Color> activeTitleTextColor,
         IFsmConfigValue<Color> selectedStateColor,
+        IFsmConfigValue<Color> searchColor,
         IFsmConfigValue<Color> disabledOutlineColor,
         IFsmConfigValue<Color> disabledTitleTextColor,
         IFsmConfigValue<Color> disabledEventTextColor,
@@ -66,6 +68,7 @@ internal sealed class FsmGraphColorConfig : IFsmGraphColorConfig
         ActiveTitleBackgroundColor = activeTitleBackgroundColor;
         ActiveTitleTextColor = activeTitleTextColor;
         SelectedStateColor = selectedStateColor;
+        SearchColor = searchColor;
         DisabledOutlineColor = disabledOutlineColor;
         DisabledTitleTextColor = disabledTitleTextColor;
         DisabledEventTextColor = disabledEventTextColor;
@@ -150,6 +153,8 @@ internal sealed class FsmGraphColorConfig : IFsmGraphColorConfig
                 "Title text color for the currently active state."),
             selectedStateColor: BindColor(config, OverlaySection, "Selected State Color", Color.yellow,
                 "Outline and outgoing-line color for whichever state is currently selected."),
+            searchColor: BindColor(config, OverlaySection, "Search Color", Color.green,
+                "Ring color for every state a search matched - currently, every state whose action sends the event selected in the Events tab. Cleared from a state once it's selected."),
             disabledOutlineColor: BindColor(config, OverlaySection, "Disabled Outline Color", new Color(0.5f, 0.5f, 0.5f),
                 "Inner ring and title/row divider color for a disabled state."),
             disabledTitleTextColor: BindColor(config, OverlaySection, "Disabled Title Text Color", new Color(0.75f, 0.75f, 0.75f),

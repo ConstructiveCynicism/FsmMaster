@@ -30,6 +30,7 @@ internal sealed class FsmEditSet
     public List<ActionFieldOverride> ActionFieldOverrides = new();
     public List<ActionEnabledOverride> ActionEnabledOverrides = new();
     public List<ActionReorder> ActionReorders = new();
+    public List<ActionStructureOp> ActionStructureOps = new();
     public List<string> DisabledStates = new();
     public List<TransitionRetarget> TransitionRetargets = new();
     public List<SequencerOverride> SequencerOverrides = new();
@@ -43,6 +44,7 @@ internal sealed class FsmEditSet
         && ActionFieldOverrides.Count == 0
         && ActionEnabledOverrides.Count == 0
         && ActionReorders.Count == 0
+        && ActionStructureOps.Count == 0
         && DisabledStates.Count == 0
         && TransitionRetargets.Count == 0
         && SequencerOverrides.Count == 0;
@@ -90,23 +92,45 @@ internal sealed class ActionEnabledOverride
     public bool Enabled;
 }
 
-// KNOWN BROKEN - see FsmEditManager.MoveAction/ApplyActionReorder's own comments for the full diagnosis
-// (physically reassigning FsmState.Actions fights PlayMaker's own activeActionIndex bookkeeping) and the
-// recommended custom-action-based redesign. Also not yet wire-serialized at all - FsmSaveDataStore's
-// FsmEditSetWire/ToWire/FromWire predates this type and was never updated for it, so a reorder silently
-// doesn't survive Save/Load even setting the crash aside. Left in place as-is rather than reworked now -
-// see feature_todo.md's "Rearrange actions" entry.
-//
 // A state's action order once at least one action has been moved from its original position - absolute
 // rather than a delta, same reasoning as VariableOverride storing a final value instead of a diff.
-// OriginalIndices[i] is the index this action held in the state's original (pristine) action array
-// before any reorder; the action now displayed/live at position i is original[OriginalIndices[i]]. One
-// entry per StateName - a state with no ActionReorder entry is still in its original order.
+// OriginalIndices[i] is the index of the action that now sits at position i, indexed into the SAME
+// post-ActionStructureOp-replay list ActionStructureOp itself operates on (see
+// FsmEditManager.RebuildStateActions) - not the raw pristine array, so a reorder composes correctly with
+// any AddAction/RemoveAction already applied to the same state. Applied by folding this permutation into
+// that same replay rather than ever reassigning FsmState.Actions directly and unconditionally, which used
+// to fight PlayMaker's own activeActionIndex bookkeeping while a state was active (see
+// FsmEditManager.MoveAction's own comment for the full history). One entry per StateName - a state with
+// no ActionReorder entry is still in its original order.
 [Serializable]
 internal sealed class ActionReorder
 {
     public string StateName = "";
     public List<int> OriginalIndices = new();
+}
+
+// One structural edit to a state's action list - either inserting a brand-new user-added action or
+// removing an existing one (original or previously inserted). Recorded as an ordered, append-only
+// history (FsmEditSet.ActionStructureOps) rather than a permutation table like ActionReorder above - see
+// FsmEditManager.RebuildStateActions for how a state's live array is rebuilt by replaying this list from
+// the pristine action order and then applying any ActionReorder on top, both within the same safe,
+// deferred rebuild.
+[Serializable]
+internal sealed class ActionStructureOp
+{
+    public string StateName = "";
+    public bool IsInsert;
+
+    // Position in the CURRENT action array - i.e. after every earlier op in this state's own
+    // ActionStructureOps entries has already been replayed - that this op targets.
+    public int Index;
+
+    // IsInsert: full CLR type name (Type.FullName) to instantiate via reflection.
+    public string ActionTypeName = "";
+
+    // !IsInsert: guards against removing the wrong action if the list has drifted since this op was
+    // recorded, same convention as ActionFieldOverride/ActionEnabledOverride's ExpectedActionTypeName.
+    public string ExpectedActionTypeName = "";
 }
 
 // Covers both retargeting where a transition leads (its to-state) and relocating which state it leads

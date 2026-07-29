@@ -255,9 +255,6 @@ internal static class FsmSaveDataStore
     private const string KeyValueSeparator = "=";
     private const string PatternSeparator = ", ";
 
-    // KNOWN GAP: missing ActionReorder entries (FsmEditModels.cs) - ActionReorder has its own, more
-    // serious problem (see FsmEditManager.MoveAction/ApplyActionReorder) that needs fixing before it's
-    // worth wire-serializing at all, so it still silently doesn't survive Save/Load.
     [Serializable]
     private sealed class FsmEditSetWire
     {
@@ -265,6 +262,8 @@ internal static class FsmSaveDataStore
         public List<string> VariableOverrides = new();
         public List<string> ActionFieldOverrides = new();
         public List<string> ActionEnabledOverrides = new();
+        public List<string> ActionReorders = new();
+        public List<string> ActionStructureOps = new();
         public List<string> DisabledStates = new();
         public List<string> TransitionRetargets = new();
         public List<string> SequencerOverrides = new();
@@ -330,6 +329,23 @@ internal static class FsmSaveDataStore
                 "action", ov.ActionIndex.ToString(CultureInfo.InvariantCulture),
                 "type", ov.ExpectedActionTypeName,
                 "enabled", ov.Enabled.ToString(CultureInfo.InvariantCulture)));
+        }
+
+        foreach (ActionReorder ov in edits.ActionReorders)
+        {
+            wire.ActionReorders.Add(JoinPairs(
+                "state", ov.StateName,
+                "order", string.Join(PatternSeparator, ov.OriginalIndices.ConvertAll(i => i.ToString(CultureInfo.InvariantCulture)).ToArray())));
+        }
+
+        foreach (ActionStructureOp op in edits.ActionStructureOps)
+        {
+            wire.ActionStructureOps.Add(JoinPairs(
+                "state", op.StateName,
+                "insert", op.IsInsert.ToString(CultureInfo.InvariantCulture),
+                "index", op.Index.ToString(CultureInfo.InvariantCulture),
+                "actionType", op.ActionTypeName,
+                "expectType", op.ExpectedActionTypeName));
         }
 
         wire.DisabledStates.AddRange(edits.DisabledStates);
@@ -403,6 +419,31 @@ internal static class FsmSaveDataStore
                 ActionIndex = int.Parse(p["action"], CultureInfo.InvariantCulture),
                 ExpectedActionTypeName = p["type"],
                 Enabled = bool.Parse(p["enabled"]),
+            });
+        }
+
+        foreach (string s in wire.ActionReorders)
+        {
+            Dictionary<string, string> p = SplitPairs(s);
+            var order = new List<int>();
+            foreach (string token in p["order"].Split(new[] { PatternSeparator }, StringSplitOptions.None))
+            {
+                order.Add(int.Parse(token, CultureInfo.InvariantCulture));
+            }
+
+            edits.ActionReorders.Add(new ActionReorder { StateName = p["state"], OriginalIndices = order });
+        }
+
+        foreach (string s in wire.ActionStructureOps)
+        {
+            Dictionary<string, string> p = SplitPairs(s);
+            edits.ActionStructureOps.Add(new ActionStructureOp
+            {
+                StateName = p["state"],
+                IsInsert = bool.Parse(p["insert"]),
+                Index = int.Parse(p["index"], CultureInfo.InvariantCulture),
+                ActionTypeName = p.TryGetValue("actionType", out string? actionType) ? actionType : "",
+                ExpectedActionTypeName = p.TryGetValue("expectType", out string? expectType) ? expectType : "",
             });
         }
 

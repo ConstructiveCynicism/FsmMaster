@@ -45,6 +45,10 @@ internal sealed class FsmGraphOverlay
     private const float NodeBorderThickness = 2f;
     private const float NodeActiveOutlineThickness = 3f;
     private const float NodeSelectedOutlineThickness = 3f;
+
+    // Search-match ring (see GatherNodeChrome's search block) - same band width as the active halo, so a
+    // matched state reads as marked rather than as wearing a much heavier outline than anything else.
+    private const float NodeSearchOutlineThickness = 3f;
     private const float BezierControlOffset = 40f;
     private const float BezierTargetSegmentLength = 14f;
     private const int MinBezierSegments = 6;
@@ -133,6 +137,24 @@ internal sealed class FsmGraphOverlay
     private Vector2 _panWorldCenter;
     private float _zoom = 1f;
 
+    // Synced in from FsmTabState.HighlightedEventName alongside _selectedStateName above (see DrawGraph) -
+    // set by an Events-tab row click (FsmActiveStatePanel.PendingEventHighlightToggle, applied to the tab
+    // by the loader's own Update loop), never mutated from within this class. _searchMatchStateNames is
+    // the per-frame result of resolving it against this tab's own fsm.States - which states currently ring
+    // in SearchColor (see GatherNodeChrome) - recomputed each DrawGraph call rather than cached, since
+    // it's cheap (reuses FsmDataCollector's already-reflected FsmActionInfo.Fields via
+    // FindActionIndexForEvent, no new reflection) and only runs at all while a search is active.
+    private string? _highlightedEventName;
+    private readonly HashSet<string> _searchMatchStateNames = new();
+
+    // FsmKey of the FSM whose Events tab (or global pseudo-node) started the current search - the one
+    // every match has to be able to actually deliver the event to, see
+    // FsmEventSenders.FindSendingActionIndex. Single-valued rather than per-tab because there is only
+    // ever one search running: HighlightEventAcrossScene sets the same event on every matching tab at
+    // once. Null once nothing is being searched for, or if that FSM has since been destroyed - which
+    // widens the search back to "anyone who sends this" rather than narrowing it to nothing.
+    private string? _searchOriginFsmKey;
+
     // Exposed so FsmMasterPlugin can hand the same snapshot to FsmTabManager.RebindAfterRefresh
     // instead of collecting a second, independent one via FsmDataCollector after every
     // RefreshSnapshot call - matching the single-owner snapshot approach already used elsewhere.
@@ -173,8 +195,13 @@ internal sealed class FsmGraphOverlay
             return null;
         }
 
-        foreach (FsmIdentityInfo identity in _snapshot.Fsms)
+        // Walked back-to-front: two entries can share the same FsmKey when a clone reuses its source
+        // template's GameObject name (TryAddFsm appends the clone after the scene-load scan already
+        // added the template), and the freshly-live clone - not the stale template - is the one whose
+        // state this key's open tab should actually track.
+        for (int i = _snapshot.Fsms.Count - 1; i >= 0; i--)
         {
+            FsmIdentityInfo identity = _snapshot.Fsms[i];
             if (identity.Component == null)
             {
                 continue;
@@ -351,6 +378,11 @@ internal sealed class FsmGraphOverlay
     // line click handling.
     private int? _pendingScrollActionIndex;
 
+    // Set alongside _pendingScrollActionIndex when the request came from clicking a search-matched state,
+    // as opposed to an ordinary transition click. Synced and cleared with it. Tells the panel this action
+    // is the answer to a search and should be blinked, not just scrolled into view.
+    private bool _pendingScrollActionIsSearchMatch;
+
     // Endpoint drag-to-rebind state - null OwningStateName means the anchor being dragged is a global
     // transition's pseudo-node (no real originating state to relocate away from a plain retarget, only a
     // rebind onto another event node - see HandleTransitionDrag).
@@ -487,6 +519,51 @@ internal sealed class FsmGraphOverlay
         InvalidateGraphCaches();
     }
 
+    // Called by each loader's Fsm.Preprocess hook (FsmActivatedPatch/FsmActivationPatches.OnFsmPreprocess)
+    // the moment a brand-new FSM finishes initializing - closes the gap where an object instantiated
+    // mid-scene (e.g. a clone of a preloaded template) would otherwise sit invisible to the graph
+    // overlay/right panel/Open dropdown until the next full RefreshSnapshot (scene load, or a savestate
+    // rescan). Requires the initial scan to already have happened for this scene: _snapshot is null only
+    // between Awake starting and its own first RefreshSnapshot call, a window no gameplay FSM's Preprocess
+    // can fire within. Skips components already present rather than appending a duplicate entry - Preprocess
+    // is documented (FsmActivatedPatch's own comment) to run exactly once per Fsm, but this guards against
+    // ever double-adding if that ever changes.
+    //
+    // Must still invalidate this component's own FsmKey out of _fullInfoCache/_notFoundThisScene:
+    // ResolveFsmInfo (called every frame for whichever tab is active, and by the Open dropdown) caches
+    // both hits and misses per FsmKey for the rest of the scene visit. A clone sharing its source
+    // template's FsmKey (same GameObjectName - common for pooled/renamed-on-spawn objects) can easily
+    // already be cached, positively (as the stale template's own FsmInfo) or negatively (a lookup that
+    // ran before this Fsm went live), before this method ever runs - leaving either cache entry in place
+    // would mean the graph keeps "hooking" the old template or nothing at all, never this newly-live
+    // instance.
+    internal void TryAddFsm(PlayMakerFSM component)
+    {
+        if (_snapshot == null)
+        {
+            return;
+        }
+
+        foreach (FsmIdentityInfo existing in _snapshot.Fsms)
+        {
+            if (existing.Component == component)
+            {
+                return;
+            }
+        }
+
+        _snapshot.Fsms.Add(new FsmIdentityInfo
+        {
+            Component = component,
+            FsmName = component.FsmName,
+            GameObjectName = component.gameObject.name,
+        });
+
+        string fsmKey = FsmIdentity.GetFsmKey(component);
+        _fullInfoCache.Remove(fsmKey);
+        _notFoundThisScene.Remove(fsmKey);
+    }
+
     // Called only on the hidden -> visible edge (Show, and the toggle-overlay hotkey in Update) - opens
     // a graph tab for every FSM that currently has at least one edit in effect (see
     // FsmEditManager.GetEditedFsmKeys, tracked continuously regardless of overlay visibility) but isn't
@@ -604,6 +681,21 @@ internal sealed class FsmGraphOverlay
         if (activeFsm != null)
         {
             DrawGraph(activeFsm, activeTab!, canvasRect, interactive:true, dim: false);
+        }
+        else if (_draggingTransition != null)
+        {
+            // HandleTransitionDrag (which normally clears _draggingTransition on MouseUp) only ever
+            // runs from inside the DrawGraph(..., interactive:true, ...) call just above, which this
+            // branch means didn't happen this event - the active tab's own FSM briefly failed to
+            // resolve (ResolveFsmInfo returning null for a component mid-destroy, or IsLive/IsMinimized
+            // flipping for a frame during a scene reload or respawn - all routine on a combat FSM).
+            // Without this, a MouseUp landing on exactly that gap event is silently dropped, leaving
+            // _draggingTransition armed forever: the MouseDown arming check requires it to be null (see
+            // the action-zone block in DrawCachedGraph), so every later drag attempt on this tab would
+            // silently fail to arm at all - falling through to a plain node click or a background pan
+            // instead - until something else happened to reset it. Aborting the drag here the moment
+            // its own frame goes missing keeps a single dropped event from wedging every attempt after it.
+            _draggingTransition = null;
         }
 
         // Reconciles everything EnsureTracked/the StateChanged hook observed this frame - see
@@ -928,6 +1020,19 @@ internal sealed class FsmGraphOverlay
         _zoom = tab.Zoom;
         _selectedStateName = tab.SelectedStateName;
 
+        _highlightedEventName = tab.HighlightedEventName;
+        _searchMatchStateNames.Clear();
+        if (_highlightedEventName != null)
+        {
+            foreach (FsmStateInfo state in fsm.States)
+            {
+                if (FindActionIndexForEvent(fsm, state, _highlightedEventName) != null)
+                {
+                    _searchMatchStateNames.Add(state.Name);
+                }
+            }
+        }
+
         _activeStateTracker.EnsureTracked(tab.FsmKey, fsm.Fsm);
 
         // No background of its own here - GUIStyle.none - the full-screen dark vignette (when it's
@@ -1014,7 +1119,9 @@ internal sealed class FsmGraphOverlay
             if (_pendingScrollActionIndex.HasValue)
             {
                 tab.PendingScrollActionIndex = _pendingScrollActionIndex;
+                tab.PendingScrollActionIsSearchMatch = _pendingScrollActionIsSearchMatch;
                 _pendingScrollActionIndex = null;
+                _pendingScrollActionIsSearchMatch = false;
             }
         }
     }
@@ -1559,10 +1666,10 @@ internal sealed class FsmGraphOverlay
                         continue;
                     }
 
-                    // Base appearance only - active/selected/fade highlights are the dynamic overlay's
+                    // Base appearance only - active/selected/fade/search-match are the dynamic overlay's
                     // job below, deliberately kept out of this cached base geometry so a state change
                     // never invalidates and rebuilds it.
-                    GatherNodeChrome(node, isActive: false, isSelected: false, fadeT: null);
+                    GatherNodeChrome(node, isActive: false, isSelected: false, fadeT: null, isSearchMatch: false);
                 }
             }
 
@@ -1587,11 +1694,46 @@ internal sealed class FsmGraphOverlay
                 // frame, hence the !node.IsDisabled guard.
                 bool isActive = !node.IsDisabled && activeStateName != null && node.Name == activeStateName;
                 bool isSelected = _selectedStateName != null && node.Name == _selectedStateName;
+
+                // Selecting a match retires its ring: the ring exists to point at states the user hasn't
+                // looked at yet, and once they've clicked one, keeping it would only compete with the
+                // selection outline for the same edge of the same box.
+                bool isSearchMatch = !isSelected && _searchMatchStateNames.Contains(node.Name);
                 float? fadeT = node.IsDisabled ? null : _activeStateTracker.GetFadeProgress(fsmKey, node.Name);
 
-                if (isActive || isSelected || fadeT.HasValue)
+                if (isActive || isSelected || isSearchMatch || fadeT.HasValue)
                 {
-                    GatherNodeChrome(node, isActive, isSelected, fadeT);
+                    GatherNodeChrome(node, isActive, isSelected, fadeT, isSearchMatch);
+                }
+            }
+
+            // The pseudo-node whose event is being searched for is drawn as *the* selection: white body,
+            // and the same SelectedStateColor ring a selected state gets. Searching an event deselects
+            // whatever state was selected (see HighlightEventAcrossScene), so exactly one thing in the
+            // graph wears that outline at a time and this is it.
+            //
+            // Re-emits the whole pseudo-node, body included, not just a ring: this pass draws on top of
+            // the cached base mesh, so anything added here that's larger than the node covers the base
+            // version underneath rather than sitting behind it. Same reason GatherNodeChrome re-emits an
+            // entire node instead of only its rings.
+            if (_highlightedEventName != null && _currentCache.GlobalPseudoNodeCache != null)
+            {
+                foreach (GlobalPseudoNodeLayout pseudo in _currentCache.GlobalPseudoNodeCache)
+                {
+                    if (pseudo.EventName != _highlightedEventName || !pseudo.Rect.Overlaps(visibleRect))
+                    {
+                        continue;
+                    }
+
+                    float pseudoBorder = NodeBorderThickness * _zoom;
+                    float pseudoSelectedOffset = pseudoBorder + NodeSearchOutlineThickness * _zoom;
+                    var pseudoSelectedRect = new Rect(
+                        pseudo.Rect.x - pseudoSelectedOffset,
+                        pseudo.Rect.y - pseudoSelectedOffset,
+                        pseudo.Rect.width + pseudoSelectedOffset * 2f,
+                        pseudo.Rect.height + pseudoSelectedOffset * 2f);
+                    AddRoundedRectToChromeBuffer(pseudoSelectedRect, GetScreenCornerRadius(pseudo.Rect) + pseudoSelectedOffset, _colors.SelectedStateColor.Value);
+                    AddRoundedRectOutlineToChromeBuffer(pseudo.Rect, Color.white, _colors.GlobalPseudoNodeOutlineColor.Value, pseudoBorder);
                 }
             }
 
@@ -1834,6 +1976,23 @@ internal sealed class FsmGraphOverlay
         }
 
         _selectedStateName = stateName;
+
+        // While a search is active, clicking one of the ringed states also scrolls the Actions tab to the
+        // action that sends the event - same FindActionIndexForEvent lookup and _pendingScrollActionIndex
+        // handoff HandleTransitionLeftClick's per-state branch already uses - and flags it as the search's
+        // answer, so the panel blinks that one action rather than just quietly selecting it. Selecting the
+        // state has already taken its ring away (see the per-frame chrome pass), so without this the click
+        // would remove the only marker on screen and put nothing in its place.
+        if (_highlightedEventName != null)
+        {
+            FsmStateInfo? state = FindStateInfo(fsm, stateName);
+            int? actionIndex = state != null ? FindActionIndexForEvent(fsm, state, _highlightedEventName) : null;
+            if (actionIndex.HasValue)
+            {
+                _pendingScrollActionIndex = actionIndex;
+                _pendingScrollActionIsSearchMatch = true;
+            }
+        }
     }
 
     private void HandleNodeRightClick(FsmInfo fsm, string stateName)
@@ -1857,16 +2016,23 @@ internal sealed class FsmGraphOverlay
     // owningStateName == "" means a global transition's pseudo-node line. For a per-state transition,
     // selects that state and requests a scroll to whichever action sends this event (correlated against
     // the already-collected FsmActionInfo.Fields - no new reflection walk). For a global transition,
-    // scans every currently open tab (not the whole scene) for the first state with a matching action
-    // and focuses that tab.
+    // toggles the same cross-scene highlight/search an Events-tab row click does (see
+    // HighlightEventAcrossScene/ClearEventHighlightAcrossScene) - clicking the pseudo-node in the graph
+    // is just another entry point into that same feature, not a separate one, so it shares its "ring
+    // every sending state green, open/blink a tab per FSM, never steal focus" behavior rather than the
+    // old jump-straight-to-the-first-match-and-focus-it shortcut.
     private void HandleTransitionLeftClick(FsmInfo fsm, string owningStateName, string eventName)
     {
         if (owningStateName != "")
         {
             _selectedStateName = owningStateName;
 
+            // Deliberately the loose "names this event anywhere" lookup, not the search's sender/target
+            // filtering: the action that fires a state's own outgoing transition is normally an ordinary
+            // self-targeting one (a Wait's finishEvent, a test's isTrue), which is exactly what the search
+            // exists to exclude.
             FsmStateInfo? state = FindStateInfo(fsm, owningStateName);
-            int? actionIndex = state != null ? FindActionIndexForEvent(state, eventName) : null;
+            int? actionIndex = state != null ? FsmEventSenders.FindActionIndexNamingEvent(state, eventName) : null;
             if (actionIndex.HasValue)
             {
                 _pendingScrollActionIndex = actionIndex;
@@ -1875,27 +2041,13 @@ internal sealed class FsmGraphOverlay
             return;
         }
 
-        foreach (FsmTabState tab in _tabManager.Tabs)
+        if (_highlightedEventName == eventName)
         {
-            FsmInfo? candidateFsm = ResolveFsmInfo(tab.FsmKey);
-            if (candidateFsm == null)
-            {
-                continue;
-            }
-
-            foreach (FsmStateInfo state in candidateFsm.States)
-            {
-                int? actionIndex = FindActionIndexForEvent(state, eventName);
-                if (!actionIndex.HasValue)
-                {
-                    continue;
-                }
-
-                tab.SelectedStateName = state.Name;
-                tab.PendingScrollActionIndex = actionIndex;
-                _tabManager.Focus(tab);
-                return;
-            }
+            ClearEventHighlightAcrossScene(eventName);
+        }
+        else
+        {
+            HighlightEventAcrossScene(eventName);
         }
     }
 
@@ -1931,37 +2083,133 @@ internal sealed class FsmGraphOverlay
         return null;
     }
 
-    // Scans a state's already-collected FsmActionInfo.Fields (from FsmDataCollector - the same generic
-    // reflection walk it already does for read-only display, not a new one) for a field whose value is
-    // an FsmEvent with a matching .Name, or an FsmEvent[] containing one - compared by name, not
-    // reference, since FsmEvent.GetFsmEvent only interns while PlayMakerGlobals.IsPlaying and
-    // PlayMakerFsmOps.AddGlobalTransition builds events via `new FsmEvent(...)` instead of that interning path.
-    // First match wins, consistent with FsmEditManager.FindExitEvent's own first/last-match precedent.
-    private static int? FindActionIndexForEvent(FsmStateInfo state, string eventName)
+    // Index of the first action in state that could fire eventName at the FSM the current search started
+    // from, or null. Deliberately not "any action mentioning this event": see FsmEventSenders for what
+    // does and doesn't count, and why. Runs off the already-collected FsmActionInfo.Fields
+    // (FsmDataCollector's generic walk, which it does for read-only display anyway), so this adds no
+    // reflection of its own beyond a once-per-action-type sender test.
+    private int? FindActionIndexForEvent(FsmInfo owningFsm, FsmStateInfo state, string eventName)
     {
-        for (int actionIndex = 0; actionIndex < state.Actions.Count; actionIndex++)
-        {
-            foreach (FsmActionFieldInfo field in state.Actions[actionIndex].Fields)
-            {
-                if (field.FieldValue is FsmEvent fsmEvent && fsmEvent.Name == eventName)
-                {
-                    return actionIndex;
-                }
+        return FsmEventSenders.FindSendingActionIndex(state, owningFsm.Fsm, ResolveSearchOrigin(), eventName);
+    }
 
-                if (field.FieldValue is FsmEvent[] fsmEvents)
+    // The FSM the current search is being run on behalf of, or null if there isn't one (nothing searched
+    // for yet, or its object has since been destroyed - ResolveFsmInfo already returns null for a
+    // destroyed component, and FsmEventSenders treats a null origin as "don't filter by target").
+    private PlayMakerFSM? ResolveSearchOrigin()
+    {
+        return _searchOriginFsmKey == null ? null : ResolveFsmInfo(_searchOriginFsmKey)?.Component;
+    }
+
+    // ---- Cross-scene event search (Events tab row click) ----
+
+    // Called from the loader's own Update loop when an Events-tab row toggles a global event's search ON
+    // (see FsmActiveStatePanel.PendingEventHighlightToggle) - finds every live FSM in the current scene,
+    // not just already-open tabs (walks _snapshot.Fsms, resolving each one's full FsmInfo via
+    // ResolveFsmInfo, which memoizes so a tab that's already open pays no extra reflection cost here).
+    // For every FSM with at least one action that could send eventName *to the FSM the search started
+    // from* (the active tab's - see FsmEventSenders for how "could send to" is decided), opens a tab for
+    // it if one isn't already open (FsmTabManager.EnsureOpenReturning - never steals focus from whichever
+    // tab the player already had active) and sets that tab's own HighlightedEventName, so its graph rings
+    // the matching states in SearchColor whenever it's drawn. A tab this call had to newly open (or that
+    // was already open but not the active one) is additionally flagged EventHighlightBlink, so
+    // FsmTabStripPanel can pulse its select button until the player actually focuses it - the active tab
+    // itself never blinks, since the player is already looking at it.
+    //
+    // Every participating tab is also *deselected*. The searched event's own pseudo-node is what's
+    // selected now (it draws with the selection outline - see the pseudo-node pass in DrawCachedGraph),
+    // and the point of the rings is to send the player looking; pre-selecting a state for them would
+    // both fight that outline for "what's selected" and quietly pick one match out of however many.
+    internal void HighlightEventAcrossScene(string eventName)
+    {
+        if (_snapshot == null)
+        {
+            _logger.LogInfo($"[FsmMaster] Event search: '{eventName}' - no scene snapshot yet, nothing to search.");
+            return;
+        }
+
+        // Set before the first FindActionIndexForEvent call below, which reads it back through
+        // ResolveSearchOrigin to decide whether a candidate sender can actually reach the searcher.
+        string? activeFsmKey = _tabManager.GetActive()?.FsmKey;
+        _searchOriginFsmKey = activeFsmKey;
+
+        _logger.LogInfo($"[FsmMaster] Event search: searching {_snapshot.Fsms.Count} live FSM(s) in scene '{_snapshot.SceneName}' for one that can send '{eventName}' here...");
+
+        int matchCount = 0;
+
+        foreach (FsmIdentityInfo identity in _snapshot.Fsms)
+        {
+            if (identity.Component == null)
+            {
+                continue;
+            }
+
+            string fsmKey = FsmIdentity.GetFsmKey(identity.Component);
+            FsmInfo? info = ResolveFsmInfo(fsmKey);
+            if (info == null)
+            {
+                continue;
+            }
+
+            FsmStateInfo? firstMatch = null;
+            foreach (FsmStateInfo state in info.States)
+            {
+                if (FindActionIndexForEvent(info, state, eventName).HasValue)
                 {
-                    foreach (FsmEvent? candidate in fsmEvents)
-                    {
-                        if (candidate != null && candidate.Name == eventName)
-                        {
-                            return actionIndex;
-                        }
-                    }
+                    firstMatch = state;
+                    break;
                 }
+            }
+
+            if (firstMatch == null)
+            {
+                continue;
+            }
+
+            matchCount++;
+            _logger.LogInfo($"[FsmMaster] Event search: '{eventName}' sent by '{info.FsmName}' on '{info.GameObjectName}' (state '{firstMatch.Name}').");
+
+            FsmTabState tab = _tabManager.EnsureOpenReturning(identity);
+            tab.HighlightedEventName = eventName;
+            tab.SelectedStateName = null;
+
+            if (fsmKey != activeFsmKey)
+            {
+                tab.EventHighlightBlink = true;
             }
         }
 
-        return null;
+        // The searching FSM's own tab joins the search even when nothing on it sends the event, so its
+        // pseudo-node still draws selected and its own selection still clears - otherwise clicking an
+        // event that only other objects send would leave the tab the player is looking at unchanged.
+        FsmTabState? activeTab = _tabManager.GetActive();
+        if (activeTab != null && activeTab.HighlightedEventName != eventName)
+        {
+            activeTab.HighlightedEventName = eventName;
+            activeTab.SelectedStateName = null;
+        }
+
+        _logger.LogInfo($"[FsmMaster] Event search: '{eventName}' - {matchCount} matching FSM(s) found.");
+    }
+
+    // Toggle-off counterpart to HighlightEventAcrossScene above - clears HighlightedEventName/
+    // EventHighlightBlink from every open tab currently showing eventName's highlight. Never closes a
+    // tab HighlightEventAcrossScene opened - only the highlight/blink turn off, since auto-closing could
+    // discard a tab the player has since started using for something else.
+    internal void ClearEventHighlightAcrossScene(string eventName)
+    {
+        _logger.LogInfo($"[FsmMaster] Event search: '{eventName}' cleared.");
+
+        _searchOriginFsmKey = null;
+
+        foreach (FsmTabState tab in _tabManager.Tabs)
+        {
+            if (tab.HighlightedEventName == eventName)
+            {
+                tab.HighlightedEventName = null;
+                tab.EventHighlightBlink = false;
+            }
+        }
     }
 
     // ---- Transition hit-testing ----
@@ -2373,13 +2621,30 @@ internal sealed class FsmGraphOverlay
     // state for the per-frame highlight overlay (only the few affected nodes, into _dynamicChromeBuffer,
     // drawn on top). Splitting it this way is what keeps the base geometry cached across a boss's rapid
     // state changes - only the highlight redraws each frame. See DrawCachedGraph's two chrome passes.
-    private void GatherNodeChrome(NodeLayout node, bool isActive, bool isSelected, float? fadeT)
+    private void GatherNodeChrome(NodeLayout node, bool isActive, bool isSelected, float? fadeT, bool isSearchMatch)
     {
         // One shared radius for every rounded rect belonging to this node (rings, outline, title, last
         // row) - see GetNodeCornerRadius for why they must share one value rather than each clamping its
         // own (shorter) band down independently, which used to leave mismatched concentric curves.
         bool standardBoxStyle = _performance.BoxStyle.Value == GraphBoxStyle.Standard;
         float cornerRadius = standardBoxStyle ? 0f : GetNodeCornerRadius(node.ScreenRect);
+
+        // Search-match ring. Every ring here is a filled rect that the next one inward paints over, so a
+        // ring's visible band is the gap between its own offset and the offset of whatever is drawn
+        // beneath it - which is why this offset is built from only the rings that will actually be there
+        // (the active halo, if the node is active; the inner outline otherwise) plus its own thickness,
+        // rather than from the worst case. A caller never passes both this and isSelected: selecting a
+        // match retires its ring, so there's no selected ring to sit outside of.
+        if (isSearchMatch)
+        {
+            float searchOffset = (NodeBorderThickness + (isActive ? NodeActiveOutlineThickness : 0f) + NodeSearchOutlineThickness) * _zoom;
+            var searchRect = new Rect(
+                node.ScreenRect.x - searchOffset,
+                node.ScreenRect.y - searchOffset,
+                node.ScreenRect.width + searchOffset * 2f,
+                node.ScreenRect.height + searchOffset * 2f);
+            AddRoundedRectToChromeBuffer(searchRect, cornerRadius + searchOffset, _colors.SearchColor.Value);
+        }
 
         // Selected-state ring(s) are added first (outermost), so the active halo and inner ring below
         // still draw on top of them. A state that's both active and selected gets a third ring further
@@ -2434,7 +2699,10 @@ internal sealed class FsmGraphOverlay
                 : fadeT.HasValue
                     ? Color.Lerp(GetActiveOutlineColor(node.ColorIndex), _colors.NodeOutlineColor.Value, fadeT.Value)
                     : _colors.NodeOutlineColor.Value;
-        if (!standardBoxStyle || isActive || isSelected || fadeT.HasValue)
+        // isSearchMatch counts here even though it doesn't change the color: in the Standard box style a
+        // plain state draws no inner ring at all, and without one there'd be nothing to paint over the
+        // inside of the search ring above, leaving it a thick slab instead of a band.
+        if (!standardBoxStyle || isActive || isSelected || isSearchMatch || fadeT.HasValue)
         {
             float outlineThickness = NodeBorderThickness * _zoom;
             var outerRect = new Rect(

@@ -19,6 +19,7 @@ internal sealed class FsmMasterGraphColorConfig : IFsmGraphColorConfig
     public IFsmConfigValue<Color> ActiveTitleBackgroundColor { get; }
     public IFsmConfigValue<Color> ActiveTitleTextColor { get; }
     public IFsmConfigValue<Color> SelectedStateColor { get; }
+    public IFsmConfigValue<Color> SearchColor { get; }
     public IFsmConfigValue<Color> DisabledOutlineColor { get; }
     public IFsmConfigValue<Color> DisabledTitleTextColor { get; }
     public IFsmConfigValue<Color> DisabledEventTextColor { get; }
@@ -52,6 +53,7 @@ internal sealed class FsmMasterGraphColorConfig : IFsmGraphColorConfig
         ActiveTitleBackgroundColor = new FieldConfigValue<Color>(() => settings.ActiveTitleBackgroundColor, v => settings.ActiveTitleBackgroundColor = v);
         ActiveTitleTextColor = new FieldConfigValue<Color>(() => settings.ActiveTitleTextColor, v => settings.ActiveTitleTextColor = v);
         SelectedStateColor = new FieldConfigValue<Color>(() => settings.SelectedStateColor, v => settings.SelectedStateColor = v);
+        SearchColor = new FieldConfigValue<Color>(() => settings.SearchColor, v => settings.SearchColor = v);
         DisabledOutlineColor = new FieldConfigValue<Color>(() => settings.DisabledOutlineColor, v => settings.DisabledOutlineColor = v);
         DisabledTitleTextColor = new FieldConfigValue<Color>(() => settings.DisabledTitleTextColor, v => settings.DisabledTitleTextColor = v);
         DisabledEventTextColor = new FieldConfigValue<Color>(() => settings.DisabledEventTextColor, v => settings.DisabledEventTextColor = v);

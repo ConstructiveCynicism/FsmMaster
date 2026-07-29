@@ -27,6 +27,10 @@ internal sealed class FsmTabStripPanel : CanvasPanel
     // flush against the tab's own edges/border.
     private const float SelectedTabTextPadding = 16f;
 
+    // Radians/second for the sine wave driving a blinking tab's select-button tint - see Refresh's own
+    // FsmTabState.EventHighlightBlink handling.
+    private const float BlinkSpeed = 6f;
+
     public const float TabRowHeight = 40f;
     public const float TotalHeight = ScrollbarHeight + ScrollbarGap + TabRowHeight;
 
@@ -109,6 +113,18 @@ internal sealed class FsmTabStripPanel : CanvasPanel
             widget.SelectButton.Toggled = ReferenceEquals(widget.Tab, active);
             widget.PinDot.On = widget.Tab.IsPinned;
             widget.MinimizeButton.Toggled = widget.Tab.IsMinimized;
+
+            // Pulses this tab's select button between its normal tint and SuccessColor - drawing
+            // attention to a tab FsmGraphOverlay.HighlightEventAcrossScene opened (or found already
+            // open) for a live FSM other than the one the player was looking at when they clicked an
+            // event. Overwrites whatever the Toggled assignment above just set, so this always wins
+            // visually while the flag is set; FsmTabManager.Focus clears it the moment the player
+            // actually clicks through to this tab, so it never pulses the active tab itself for long.
+            if (widget.Tab.EventHighlightBlink)
+            {
+                float pulse = (Mathf.Sin(Time.unscaledTime * BlinkSpeed) + 1f) * 0.5f;
+                widget.SelectButton.Tint = Color.Lerp(widget.SelectButton.NormalTint, _ui.SuccessColor, pulse);
+            }
         }
 
         LayoutWidgets(active);
@@ -188,9 +204,9 @@ internal sealed class FsmTabStripPanel : CanvasPanel
         CanvasButton closeButton = root.Add(new CanvasButton("Close", _ui));
         closeButton.LocalPosition = new Vector2(TabWidth - CloseButtonSize - 2f, 2f);
         closeButton.Size = new Vector2(CloseButtonSize, CloseButtonSize);
-        closeButton.NormalTint = _ui.ErrorColor;
-        closeButton.ToggledTint = _ui.ErrorColor;
-        closeButton.Tint = _ui.ErrorColor;
+        closeButton.NormalTint = _ui.DestructiveColor;
+        closeButton.ToggledTint = _ui.DestructiveColor;
+        closeButton.Tint = _ui.DestructiveColor;
         closeButton.Text.Text = "x";
         closeButton.Text.Color = Color.white;
         closeButton.OnClicked += () => _tabManager.Close(tab);

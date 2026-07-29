@@ -54,6 +54,17 @@ internal static class FsmDataCollector
         };
     }
 
+    // Re-reads one already-collected state's live action array back into its FsmStateInfo. A collected
+    // FsmInfo is cached for a whole scene visit (see FsmGraphOverlay.ResolveFsmInfo) because a state's
+    // action list never changes on its own - but FsmEditManager's add/remove/reorder edits do change it,
+    // so anything displaying that cached list has to refresh it after one of those rather than keep
+    // drawing the action set the FSM had when the scene loaded. Only the actions are re-collected: a
+    // structural action edit never adds, removes, or renames a state or a transition.
+    public static void RefreshStateActions(FsmStateInfo state)
+    {
+        state.Actions = CollectActions(state.State.Actions);
+    }
+
     private static FsmStateInfo CollectStateInfo(FsmState state)
     {
         return new FsmStateInfo

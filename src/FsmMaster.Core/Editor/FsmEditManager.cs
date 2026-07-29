@@ -61,6 +61,26 @@ internal sealed class FsmEditManager
     // call is correct regardless of why the earlier attempt didn't stick.
     private readonly HashSet<string> _pendingActivationFsmKeys = new();
 
+    // One-shot "waiting for this instance to leave stateName" subscriptions - see
+    // RebuildStateActionsSafely's own comment for the one case (an active sequence state) where a
+    // structural action edit defers the actual state.Actions swap rather than doing it immediately.
+    // Same per-TFM split as FsmActiveStateTracker (net35's PlayMaker build has no Fsm.StateChanged
+    // field at all, and net472's Core.dll is shared by hk1432, which also lacks it, so both route through
+    // FsmStateChangeBridge instead - see that class's own header comment).
+    private sealed class PendingActionRebuild
+    {
+        public string StateName = "";
+    #if NET35 || NET472
+        // initialized to suppress CS0649 warning when the field isn't assigned in some build configs
+        public Action<Fsm, FsmState>? BridgeHandler = null;
+    #else
+        // initialized to suppress CS0649 warning when the field isn't assigned in some build configs
+        public Action<FsmState>? Handler = null;
+    #endif
+    }
+
+    private readonly Dictionary<Fsm, PendingActionRebuild> _pendingActionRebuilds = new();
+
     // Bumped by every method that actually mutates a live Fsm (variable/action-field overrides, state
     // neutering, transition retargeting, sequencer installs, and ResetFsm's restore) - FsmGraphOverlay
     // compares this against the value it last rebuilt its node/transition layout cache from, so a live
@@ -112,6 +132,28 @@ internal sealed class FsmEditManager
 
             entry.Value.InjectedExitActions.RemoveAll(action => !alive.Contains(action.State.Fsm));
             entry.Value.InstalledSequencers.RemoveAll(pair => !alive.Contains(pair.Sequencer.State.Fsm));
+
+            // Captured pristine action arrays are keyed by their owning Fsm and hold that instance's whole
+            // FsmStateAction graph, so a destroyed instance's entry would keep the whole thing alive for
+            // the rest of the session. Dropping it is also correct on its own terms: if this FSM comes
+            // back (a respawn, a re-entered room), the new instance starts unedited, and its own first
+            // structural edit captures its own pristine order fresh.
+            foreach (Dictionary<Fsm, FsmStateAction[]> perInstance in entry.Value.OriginalActionOrders.Values)
+            {
+                foreach (Fsm stale in perInstance.Keys.Where(instance => !alive.Contains(instance)).ToArray())
+                {
+                    perInstance.Remove(stale);
+                }
+            }
+        }
+
+        if (_pendingActionRebuilds.Count > 0)
+        {
+            var allAlive = new HashSet<Fsm>(_liveInstances.Values.SelectMany(list => list));
+            foreach (Fsm stale in _pendingActionRebuilds.Keys.Where(fsm => !allAlive.Contains(fsm)).ToArray())
+            {
+                UnsubscribePendingRebuild(stale);
+            }
         }
     }
 
@@ -142,6 +184,26 @@ internal sealed class FsmEditManager
         if (!instances.Contains(fsm))
         {
             instances.Add(fsm);
+        }
+    }
+
+    // Convenience wrapper for the two loader hooks that both need this exact pairing (Fsm.Preprocess and
+    // PlayMakerFSM.OnEnable - see each platform's own FsmActivationPatches.cs). Preprocess alone isn't a
+    // reliable enough signal to hang this on: Fsm.preprocessed is [SerializeField], so Unity's Instantiate
+    // clones it verbatim from the source object - a clone of an already-preprocessed template (e.g. a
+    // pooled prefab, or any "Preprocessed"-bucket template) starts with preprocessed already true and
+    // therefore never runs Preprocess() at all, ever, meaning FsmActivatedPatch's Postfix never fires for
+    // it either. OnEnable has no such gate and fires reliably regardless, so it calls this too. Safe to
+    // call from both/repeatedly: ReconcileLiveInstance already dedupes, and ApplyEditSet already tolerates
+    // repeat calls with the same edit set elsewhere (PollPendingActivations calls it every frame for
+    // exactly this class of "wasn't safe to touch yet" problem).
+    public void ReconcileAndApplyLiveInstance(string fsmKey, Fsm fsm)
+    {
+        ReconcileLiveInstance(fsmKey, fsm);
+
+        if (GetActiveEditSet(fsmKey) is { } editSet)
+        {
+            ApplyEditSet(editSet);
         }
     }
 
@@ -241,19 +303,57 @@ internal sealed class FsmEditManager
         var actionFieldOverrides = editSet.ActionFieldOverrides.ToArray();
         var actionEnabledOverrides = editSet.ActionEnabledOverrides.ToArray();
         var actionReorders = editSet.ActionReorders.ToArray();
+        var actionStructureOps = editSet.ActionStructureOps.ToArray();
         var disabledStates = editSet.DisabledStates.ToArray();
         var transitionRetargets = editSet.TransitionRetargets.ToArray();
         var sequencerOverrides = editSet.SequencerOverrides.ToArray();
 
+        // A reorder needs the exact same safe/deferred rebuild path as a structural insert/remove (see
+        // RebuildStateActions' own comment on why - both fold into the same replay now), so a state with
+        // either counts as "structurally edited" for this pass.
+        var structurallyEditedStates = new HashSet<string>();
+        foreach (ActionStructureOp op in actionStructureOps)
+        {
+            structurallyEditedStates.Add(op.StateName);
+        }
+
+        foreach (ActionReorder ov in actionReorders)
+        {
+            structurallyEditedStates.Add(ov.StateName);
+        }
+
+        // Structural ops and reorders have to be copied into the tracked active edit set before anything
+        // below runs, unlike every other override kind here: those are self-recording (ApplyVariableOverride
+        // and friends each add themselves to the active set as part of applying), but a structural op isn't
+        // applied item-by-item - RebuildStateActions replays the whole recorded op history for a state out
+        // of the active edit set. So an edit set that came from somewhere other than that set - a loaded
+        // save being the case that matters - would have its ops read back as an empty history and rebuild
+        // the state straight back to pristine, silently dropping every added, removed, and reordered action.
+        // Ops for a state the incoming set touches replace whatever was recorded for it rather than
+        // appending, so loading a save over hand-made edits to the same state yields the saved list, not
+        // both histories concatenated.
+        FsmEditSet activeSet = GetOrCreateActiveEditSet(editSet.FsmKey);
+        if (!ReferenceEquals(activeSet, editSet))
+        {
+            activeSet.ActionStructureOps.RemoveAll(op => structurallyEditedStates.Contains(op.StateName));
+            activeSet.ActionReorders.RemoveAll(r => structurallyEditedStates.Contains(r.StateName));
+            activeSet.ActionStructureOps.AddRange(actionStructureOps);
+            activeSet.ActionReorders.AddRange(actionReorders);
+        }
+
         foreach (Fsm fsm in instances)
         {
-            // Applied before every other per-action override below - those address an action by its
-            // *current* ActionIndex (kept in sync with any reorder via RemapActionIndicesForSwap at edit
+            // Replayed before every other per-action override below - those address an action by its
+            // *current* ActionIndex (kept in sync with any reorder via RemapActionIndicesForMove at edit
             // time), so the action array needs to already be in its final order before field/enabled
             // overrides or sequencer installs resolve their own indices against it.
-            foreach (ActionReorder ov in actionReorders)
+            foreach (string stateName in structurallyEditedStates)
             {
-                ApplyActionReorder(editSet.FsmKey, fsm, ov);
+                FsmState? structuralState = fsm.GetState(stateName);
+                if (structuralState != null)
+                {
+                    RebuildStateActionsSafely(editSet.FsmKey, fsm, stateName, structuralState);
+                }
             }
 
             foreach (VariableOverride ov in variableOverrides)
@@ -289,8 +389,8 @@ internal sealed class FsmEditManager
 
         _logger.LogInfo($"[FsmMaster] Applied edit set for fsm key '{editSet.FsmKey}' to {instances.Count} live instance(s): "
             + $"{variableOverrides.Length} variable, {actionFieldOverrides.Length} action-field, {actionEnabledOverrides.Length} action-enabled, "
-            + $"{actionReorders.Length} action-reorder, {disabledStates.Length} disabled-state, {transitionRetargets.Length} transition, "
-            + $"{sequencerOverrides.Length} sequencer override(s).");
+            + $"{actionReorders.Length} action-reorder, {actionStructureOps.Length} action-structure, {disabledStates.Length} disabled-state, "
+            + $"{transitionRetargets.Length} transition, {sequencerOverrides.Length} sequencer override(s).");
     }
 
     // Restores every live instance of fsmKey to its pristine snapshot and drops all edit/undo bookkeeping
@@ -318,6 +418,11 @@ internal sealed class FsmEditManager
         {
             _liveInstances.TryGetValue(entry.Key, out List<Fsm>? instances);
             RestoreSnapshot(entry.Value, instances ?? new List<Fsm>());
+        }
+
+        foreach (Fsm fsm in _pendingActionRebuilds.Keys.ToArray())
+        {
+            UnsubscribePendingRebuild(fsm);
         }
 
         _pristine.Clear();
@@ -439,30 +544,6 @@ internal sealed class FsmEditManager
         }
     }
 
-    // KNOWN BROKEN - confirmed in-game to both fail to persist and crash the game on Save. Root cause
-    // (see ApplyActionReorder below for the mechanism): reassigning FsmState.Actions to a reordered array
-    // fights PlayMaker's own FsmState.activeActionIndex, a raw int the engine's ActivateActions/state
-    // runner uses to resume at Actions[activeActionIndex] across frames (decompiled source:
-    // .claude/agent-context/silksong/Playmaker/decompiled/HutongGames.PlayMaker/FsmState.cs). If the
-    // state being reordered is currently active, that index now resolves to a DIFFERENT action than the
-    // one actually running the moment this runs, desyncing execution - which is consistent with both
-    // symptoms seen: actions silently reverting to original order (something re-reads Actions[i] against
-    // stale expectations) and an outright crash under Save specifically. FsmSaveDataStore's wire format
-    // (FsmEditSetWire/ToWire/FromWire) was also never updated for ActionReorder (ActionEnabledOverride's
-    // own wire gap has since been closed - see FsmEditModels.ActionEnabledOverride), so even setting the
-    // crash aside, a reorder still doesn't round-trip through Save/Load today.
-    //
-    // Recommended fix for a future pass, per feature_todo.md's "Rearrange actions" entry: don't reassign
-    // FsmState.Actions' order at all. Instead, follow this codebase's own existing pattern for
-    // engine-safe action-list surgery - DisableState installs a synthetic SendExitEventAction
-    // (PlayMakerFsmOps.AddAction) and InstallSequencer installs a synthetic SequenceSendEventAction
-    // (PlayMakerFsmOps.InsertActionAfter) rather than mutating any EXISTING action's position or identity.
-    // A reorder could do the same: install one custom FsmStateAction as a thin proxy/dispatcher that owns
-    // the desired execution order internally (forwarding OnEnter/OnUpdate/etc. to the real action objects
-    // in whatever sequence the user picked) while state.Actions itself keeps its original array order and
-    // indices untouched - sidestepping activeActionIndex entirely, and needing its own new wire format
-    // fields to actually persist.
-    //
     // Moves the action currently at fromIndex to sit at toIndex within stateName, shifting every action
     // in between by one - the Actions tab's drag-to-reorder gesture's commit step (FsmActiveStatePanel's
     // own live drag preview never touches FsmEditManager until the drop). Unlike SetVariable/
@@ -471,26 +552,42 @@ internal sealed class FsmEditManager
     // at least one live instance to read the state's current action count from - the Actions tab that
     // calls this only ever shows actions for an FSM that's currently live, so there's nothing meaningful
     // to record for a key with none.
-    public void MoveAction(string fsmKey, string stateName, int fromIndex, int toIndex)
+    //
+    // Used to reassign state.Actions directly to a reordered array on every live instance, unconditionally
+    // - that fought PlayMaker's own FsmState.activeActionIndex (a raw int the engine's ActivateActions
+    // keeps across frames while a state is active - decompiled source: .claude/agent-context/silksong/
+    // Playmaker/decompiled/HutongGames.PlayMaker/FsmState.cs), causing both a silent revert to original
+    // order and an outright crash under Save. Now this only ever records the reorder itself (an
+    // ActionReorder, same as before) and hands off to RebuildLiveStateActions - the same safe, deferred
+    // apply path AddAction/RemoveAction already use (see RebuildStateActionsSafely), which folds the
+    // reorder into RebuildStateActions' own replay instead of writing state.Actions out from under a
+    // currently-active state. OriginalIndices now indexes into that replay's post-structural-op "current"
+    // list rather than the raw pristine array, so a reorder composes correctly with any AddAction/
+    // RemoveAction already applied to the same state - see RebuildStateActions' own comment.
+    //
+    // Returns true if the move is recorded but not yet visible on the live action array because the state
+    // is mid-run (see RebuildLiveStateActions) - the Actions tab uses that to tell the user the reorder is
+    // waiting on the state rather than letting it look like the drag was simply ignored.
+    public bool MoveAction(string fsmKey, string stateName, int fromIndex, int toIndex)
     {
         Fsm? sample = GetLiveInstances(fsmKey).FirstOrDefault();
         FsmState? state = sample != null ? sample.GetState(stateName) : null;
         if (state == null)
         {
-            return;
+            return false;
         }
 
         int count = state.Actions.Length;
         if (count == 0)
         {
-            return;
+            return false;
         }
 
         fromIndex = Mathf.Clamp(fromIndex, 0, count - 1);
         toIndex = Mathf.Clamp(toIndex, 0, count - 1);
         if (fromIndex == toIndex)
         {
-            return;
+            return false;
         }
 
         // Every other override addressing an action in this state by ActionIndex (field/enabled overrides,
@@ -509,13 +606,420 @@ internal sealed class FsmEditManager
         order.RemoveAt(fromIndex);
         order.Insert(toIndex, moved);
 
-        var ov = new ActionReorder { StateName = stateName, OriginalIndices = order };
-        foreach (Fsm fsm in GetLiveInstances(fsmKey))
+        active.ActionReorders.RemoveAll(r => r.StateName == stateName);
+
+        // A move back to identity order (e.g. undo, or manually dragging an action back where it started)
+        // drops the reorder entry entirely rather than keeping a no-op one around - same convention as
+        // every other ad-hoc override collapsing back to "no edit" (see PruneActiveEditSetIfEmpty's own
+        // comment).
+        bool isIdentity = true;
+        for (int i = 0; i < order.Count; i++)
         {
-            ApplyActionReorder(fsmKey, fsm, ov);
+            if (order[i] != i)
+            {
+                isIdentity = false;
+                break;
+            }
         }
 
+        if (!isIdentity)
+        {
+            active.ActionReorders.Add(new ActionReorder { StateName = stateName, OriginalIndices = order });
+        }
+
+        bool deferred = RebuildLiveStateActions(fsmKey, stateName);
+        PruneActiveEditSetIfEmpty(fsmKey);
         PushUndo(fsmKey, () => MoveAction(fsmKey, stateName, toIndex, fromIndex));
+        return deferred;
+    }
+
+    // Every currently loaded, concrete, constructible FsmStateAction type - backs the Actions tab's "Add
+    // New Action" search box. DisplayName is what to show/filter against; TypeName is what to pass back
+    // into AddAction (and is what ends up serialized on ActionStructureOp.ActionTypeName).
+    public List<(string DisplayName, string TypeName)> GetAvailableActionTypes() =>
+        FsmActionTypeCatalog.GetAvailableActionTypes()
+            .Select(entry => (entry.DisplayName, entry.FullName))
+            .ToList();
+
+    // Inserts a brand-new actionTypeName instance into stateName's action list at index (current-array
+    // space, i.e. after every earlier ActionStructureOp for this state has already applied) on every live
+    // instance sharing fsmKey. Unlike MoveAction above, this is NOT applied by reassigning state.Actions
+    // to an arbitrary permutation - see RebuildStateActions for how add/remove instead replay an
+    // append-only op history onto the pristine action order, and RebuildStateActionsSafely for why the
+    // actual array swap is deferred rather than immediate when stateName is the instance's current active
+    // state (the same activeActionIndex hazard MoveAction's own comment documents, just avoided instead
+    // of accepted).
+    // Returns true if the insert is recorded but deferred, same meaning as MoveAction's own return.
+    public bool AddAction(string fsmKey, string stateName, int index, string actionTypeName)
+    {
+        FsmEditSet active = GetOrCreateActiveEditSet(fsmKey);
+        RemapActionIndicesForInsert(active, stateName, index);
+        active.ActionStructureOps.Add(new ActionStructureOp
+        {
+            StateName = stateName,
+            IsInsert = true,
+            Index = index,
+            ActionTypeName = actionTypeName,
+        });
+
+        bool deferred = RebuildLiveStateActions(fsmKey, stateName);
+        PushUndo(fsmKey, () => UndoLastActionStructureOp(fsmKey, stateName));
+        return deferred;
+    }
+
+    // Removes the action at index (current-array space) from stateName's action list - either an
+    // original action or one AddAction previously inserted. expectedActionTypeName guards against
+    // removing the wrong action if indices have drifted since the caller last read them, same convention
+    // as ActionFieldOverride/ActionEnabledOverride.
+    // Returns true if the removal is recorded but deferred, same meaning as MoveAction's own return.
+    public bool RemoveAction(string fsmKey, string stateName, int index, string expectedActionTypeName)
+    {
+        Fsm? sample = GetLiveInstances(fsmKey).FirstOrDefault();
+        FsmState? sampleState = sample != null ? sample.GetState(stateName) : null;
+        if (sampleState == null || index < 0 || index >= sampleState.Actions.Length
+            || sampleState.Actions[index].GetType().Name != expectedActionTypeName)
+        {
+            // Logged rather than silently dropped: from the user's side this is a delete button that did
+            // nothing, and the only way it can happen is a genuine drift between what the panel last drew
+            // and the live array (a pending deferred rebuild, or the FSM going away mid-click).
+            _logger.LogWarning($"[FsmMaster] No '{expectedActionTypeName}' action at index {index} of state '{stateName}' on fsm key '{fsmKey}'; nothing removed.");
+            return false;
+        }
+
+        FsmEditSet active = GetOrCreateActiveEditSet(fsmKey);
+        RemapActionIndicesForRemove(active, stateName, index);
+        active.ActionStructureOps.Add(new ActionStructureOp
+        {
+            StateName = stateName,
+            IsInsert = false,
+            Index = index,
+            ExpectedActionTypeName = expectedActionTypeName,
+        });
+
+        bool deferred = RebuildLiveStateActions(fsmKey, stateName);
+        PushUndo(fsmKey, () => UndoLastActionStructureOp(fsmKey, stateName));
+        return deferred;
+    }
+
+    // Both AddAction's and RemoveAction's undo reduce to the same operation: drop the most recent
+    // ActionStructureOp recorded for stateName (the LIFO undo stack guarantees it's the one this closure
+    // was pushed for - nothing else could have inserted a later same-state entry ahead of it) and rebuild
+    // every live instance from what remains. A removed original's fields come back intact this way,
+    // rebuilt straight from the pristine clone - no need to hand-reconstruct them; an inserted action just
+    // stops existing again. The index shift each forward op applied to any co-located field/enabled
+    // override gets un-shifted the same way, with roles swapped (undoing an insert shifts back down like a
+    // remove would; undoing a remove shifts back up like an insert would) - see RemapActionIndicesForInsert/
+    // RemapActionIndicesForRemove. One known, accepted gap: undoing a RemoveAction of an original action
+    // that itself had a field/enabled override recorded won't bring that override back (it was dropped, not
+    // remembered, when the removal first ran) - the action's fields still come back correct (pristine), just
+    // not any edit that had been layered on top of it before it was removed.
+    private void UndoLastActionStructureOp(string fsmKey, string stateName)
+    {
+        FsmEditSet active = GetOrCreateActiveEditSet(fsmKey);
+        int foundAt = -1;
+        for (int i = active.ActionStructureOps.Count - 1; i >= 0; i--)
+        {
+            if (active.ActionStructureOps[i].StateName == stateName)
+            {
+                foundAt = i;
+                break;
+            }
+        }
+
+        if (foundAt < 0)
+        {
+            return;
+        }
+
+        ActionStructureOp op = active.ActionStructureOps[foundAt];
+        active.ActionStructureOps.RemoveAt(foundAt);
+
+        if (op.IsInsert)
+        {
+            RemapActionIndicesForRemove(active, stateName, op.Index);
+        }
+        else
+        {
+            RemapActionIndicesForInsert(active, stateName, op.Index);
+        }
+
+        PruneActiveEditSetIfEmpty(fsmKey);
+        RebuildLiveStateActions(fsmKey, stateName);
+    }
+
+    // Returns true if at least one live instance couldn't apply the edit yet and is now waiting for that
+    // state to be left (see RebuildStateActionsSafely) - the edit is recorded either way, but the live
+    // action array, and so anything the UI reads back off it, won't reflect it until then. Callers use
+    // this to tell the user why the list they're looking at didn't change.
+    private bool RebuildLiveStateActions(string fsmKey, string stateName)
+    {
+        bool deferred = false;
+        foreach (Fsm fsm in GetLiveInstances(fsmKey))
+        {
+            FsmState? state = fsm.GetState(stateName);
+            if (state != null)
+            {
+                deferred |= RebuildStateActionsSafely(fsmKey, fsm, stateName, state);
+            }
+        }
+
+        return deferred;
+    }
+
+    // Shifts the recorded ActionIndex of every ActionFieldOverride/ActionEnabledOverride addressing
+    // stateName in the ACTIVE (current-array-space) edit set up by one, for every index >= insertIndex -
+    // the AddAction/RemoveAction counterpart to RemapActionIndicesForMove, below. Deliberately doesn't
+    // touch snapshot.OriginalValues.*/NeuteredActionIndices the way RemapActionIndicesForMove does for
+    // ActionReorder's own reasons - those address the PRISTINE array a Reset restores to (RestoreSnapshot
+    // reassigns state.Actions straight from OriginalActionOrders), which a structural insert/remove never
+    // touches (see RebuildStateActions), so they stay correct unshifted.
+    private static void RemapActionIndicesForInsert(FsmEditSet active, string stateName, int insertIndex)
+    {
+        foreach (ActionFieldOverride ov in active.ActionFieldOverrides)
+        {
+            if (ov.StateName == stateName && ov.ActionIndex >= insertIndex)
+            {
+                ov.ActionIndex++;
+            }
+        }
+
+        foreach (ActionEnabledOverride ov in active.ActionEnabledOverrides)
+        {
+            if (ov.StateName == stateName && ov.ActionIndex >= insertIndex)
+            {
+                ov.ActionIndex++;
+            }
+        }
+    }
+
+    // The remove-side counterpart - shifts every index > removeIndex down by one, and drops any override
+    // that addressed removeIndex itself (its target no longer exists).
+    private static void RemapActionIndicesForRemove(FsmEditSet active, string stateName, int removeIndex)
+    {
+        active.ActionFieldOverrides.RemoveAll(ov => ov.StateName == stateName && ov.ActionIndex == removeIndex);
+        active.ActionEnabledOverrides.RemoveAll(ov => ov.StateName == stateName && ov.ActionIndex == removeIndex);
+
+        foreach (ActionFieldOverride ov in active.ActionFieldOverrides)
+        {
+            if (ov.StateName == stateName && ov.ActionIndex > removeIndex)
+            {
+                ov.ActionIndex--;
+            }
+        }
+
+        foreach (ActionEnabledOverride ov in active.ActionEnabledOverrides)
+        {
+            if (ov.StateName == stateName && ov.ActionIndex > removeIndex)
+            {
+                ov.ActionIndex--;
+            }
+        }
+    }
+
+    // Rebuilds stateName's live action array on one instance by cloning the pristine order (see
+    // GetOrCaptureOriginalActionOrder), replaying every ActionStructureOp recorded for this state in
+    // order, then applying any recorded ActionReorder on top - never by reassigning state.Actions
+    // straight to caller-picked objects, so callers only ever reach this through RebuildStateActionsSafely,
+    // which defers the actual `state.Actions =` swap below until stateName isn't the instance's current
+    // active state (see that method's own comment for why - this is the same activeActionIndex hazard
+    // MoveAction's own comment documents). Newly inserted actions are constructed fresh every rebuild, so
+    // any ActionFieldOverride/ActionEnabledOverride already recorded against one has to be reapplied
+    // immediately after, or it'd revert to Reset() defaults - both are idempotent, so replaying them again
+    // for actions that weren't freshly recreated is harmless.
+    private void RebuildStateActions(string fsmKey, Fsm fsm, string stateName, FsmState state)
+    {
+        FsmStateAction[] pristine = GetOrCaptureOriginalActionOrder(fsmKey, fsm, stateName, state);
+        var current = new List<FsmStateAction>(pristine);
+        var newlyCreated = new List<FsmStateAction>();
+
+        FsmEditSet active = GetOrCreateActiveEditSet(fsmKey);
+        foreach (ActionStructureOp op in active.ActionStructureOps)
+        {
+            if (op.StateName != stateName)
+            {
+                continue;
+            }
+
+            if (op.IsInsert)
+            {
+                FsmStateAction? action = FsmActionTypeCatalog.TryCreateAction(op.ActionTypeName);
+                if (action == null)
+                {
+                    _logger.LogWarning($"[FsmMaster] Could not construct action type '{op.ActionTypeName}' for state '{stateName}' on fsm '{fsm.Name}'; skipping.");
+                    continue;
+                }
+
+                int insertAt = Mathf.Clamp(op.Index, 0, current.Count);
+                current.Insert(insertAt, action);
+                newlyCreated.Add(action);
+            }
+            else if (op.Index >= 0 && op.Index < current.Count)
+            {
+                current.RemoveAt(op.Index);
+            }
+        }
+
+        // OriginalIndices addresses this SAME post-structural-op list (MoveAction reads its starting
+        // `count` from the live, already-rebuilt action array), not the raw pristine array from above - a
+        // reorder recorded before a later AddAction/RemoveAction on the same state would only stay
+        // internally consistent if both were computed against the same space, and current-array space is
+        // what the Actions tab's drag-to-reorder gesture actually shows the user.
+        ActionReorder? reorder = active.ActionReorders.Find(r => r.StateName == stateName);
+        if (reorder != null)
+        {
+            if (reorder.OriginalIndices.Count == current.Count)
+            {
+                var reordered = new List<FsmStateAction>(current.Count);
+                foreach (int index in reorder.OriginalIndices)
+                {
+                    reordered.Add(current[index]);
+                }
+
+                current = reordered;
+            }
+            else
+            {
+                _logger.LogWarning($"[FsmMaster] Action reorder for state '{stateName}' on fsm '{fsm.Name}' expects {reorder.OriginalIndices.Count} action(s) but found {current.Count}; skipping.");
+            }
+        }
+
+        state.Actions = current.ToArray();
+        foreach (FsmStateAction action in newlyCreated)
+        {
+            action.Init(state);
+        }
+
+        // A state that's mid-run keeps its own list of actions still executing (FsmState.ActiveActions),
+        // held as direct object references and iterated by OnUpdate/OnEvent/OnGUI independently of the
+        // array just swapped in - so an action removed by this rebuild would otherwise keep running for
+        // the rest of the state's visit despite no longer existing in it. Dropping it here is equivalent
+        // to it having finished: the state's own CheckAllActionsFinished sees the shorter list on its
+        // next tick and finishes normally if nothing else is still blocking. Newly inserted actions are
+        // deliberately NOT entered mid-visit - they start participating the next time the state is
+        // entered, matching how PlayMaker itself only ever runs an action from OnEnter/ActivateActions.
+        if (state.Active)
+        {
+            for (int i = state.ActiveActions.Count - 1; i >= 0; i--)
+            {
+                if (Array.IndexOf(state.Actions, state.ActiveActions[i]) < 0)
+                {
+                    state.ActiveActions.RemoveAt(i);
+                }
+            }
+        }
+
+        // Snapshotted before iterating, not enumerated live - ApplyActionEnabledOverride (and, in
+        // principle, ApplyActionFieldOverride) mutates this exact active edit set's own override lists via
+        // RemoveAll+Add as part of its own "drop the edit once dialed back to pristine" bookkeeping, which
+        // throws InvalidOperationException on a live foreach the moment it runs. Same reasoning as
+        // ApplyEditSet's own top-of-method snapshotting.
+        foreach (ActionFieldOverride ov in active.ActionFieldOverrides.ToArray())
+        {
+            if (ov.StateName == stateName)
+            {
+                ApplyActionFieldOverride(fsmKey, fsm, ov);
+            }
+        }
+
+        foreach (ActionEnabledOverride ov in active.ActionEnabledOverrides.ToArray())
+        {
+            if (ov.StateName == stateName)
+            {
+                ApplyActionEnabledOverride(fsmKey, fsm, ov);
+            }
+        }
+
+        BumpEditGeneration();
+    }
+
+    // Guards RebuildStateActions against the activeActionIndex hazard MoveAction's own comment documents,
+    // but only where that hazard is real. FsmState's per-frame runner iterates its own ActiveActions list
+    // of live object references (OnUpdate/OnEvent/OnGUI/OnExit) and never indexes back into the Actions
+    // array; activeActionIndex is only ever dereferenced against that array for a SEQUENCE state, which
+    // resumes at Actions[activeActionIndex] as each action finishes (decompiled source:
+    // .claude/agent-context/silksong/Playmaker/decompiled/HutongGames.PlayMaker/FsmState.cs -
+    // CheckAllActionsFinished/ActivateActions). So the swap is safe to do immediately for any state
+    // that isn't both active right now and a sequence - which is the overwhelmingly common case, and
+    // notably the case the Actions tab is normally showing, since a user editing a state usually has
+    // that state selected precisely because it's the one currently running. Deferring it there made
+    // every add/delete/reorder on the running state look like it had done nothing at all.
+    //
+    // For the genuine active-sequence case the swap still waits for a one-shot "this instance changed
+    // state" signal (same per-TFM source FsmActiveStateTracker uses) and rebuilds once stateName is no
+    // longer the live cursor's target. The edit itself is already recorded either way, so the UI's own
+    // re-read of the live array (FsmDataCollector.RefreshStateActions) just keeps showing the old list
+    // until the state is next left - accepted, and far rarer than the case above.
+    //
+    // Returns true when the rebuild had to be deferred, so the caller can report the wait rather than
+    // leave the user looking at an unchanged action list with no explanation.
+    private bool RebuildStateActionsSafely(string fsmKey, Fsm fsm, string stateName, FsmState state)
+    {
+        if (fsm.ActiveStateName != stateName || !state.IsSequence)
+        {
+            RebuildStateActions(fsmKey, fsm, stateName, state);
+            return false;
+        }
+
+        _logger.LogInfo($"[FsmMaster] WAITING ON STATE EXIT: '{stateName}' on fsm '{fsm.Name}' is an active sequence state; "
+            + "its action-list rebuild is recorded and will apply the next time that state is left.");
+
+        if (_pendingActionRebuilds.TryGetValue(fsm, out PendingActionRebuild? existing))
+        {
+            // Already waiting for this instance to leave some state - RebuildStateActions itself always
+            // re-reads the active edit set fresh when it finally runs, so a second deferred edit queued
+            // for the same state before the first fires just rides along; a deferred edit for a
+            // *different* state needs its own wait, since the state that eventually changes might not be
+            // the one that unblocks it.
+            if (existing.StateName == stateName)
+            {
+                return true;
+            }
+
+            UnsubscribePendingRebuild(fsm);
+        }
+
+        var pending = new PendingActionRebuild { StateName = stateName };
+
+        void OnStateEntered()
+        {
+            UnsubscribePendingRebuild(fsm);
+            FsmState? currentState = fsm.GetState(stateName);
+            if (currentState != null)
+            {
+                RebuildStateActionsSafely(fsmKey, fsm, stateName, currentState);
+            }
+        }
+
+#if NET35 || NET472
+        pending.BridgeHandler = (changedFsm, _) =>
+        {
+            if (ReferenceEquals(changedFsm, fsm))
+            {
+                OnStateEntered();
+            }
+        };
+        FsmStateChangeBridge.StateEntered += pending.BridgeHandler;
+#else
+        pending.Handler = _ => OnStateEntered();
+        fsm.StateChanged += pending.Handler;
+#endif
+        _pendingActionRebuilds[fsm] = pending;
+        return true;
+    }
+
+    private void UnsubscribePendingRebuild(Fsm fsm)
+    {
+        if (!_pendingActionRebuilds.TryGetValue(fsm, out PendingActionRebuild? pending))
+        {
+            return;
+        }
+
+#if NET35 || NET472
+        FsmStateChangeBridge.StateEntered -= pending.BridgeHandler;
+#else
+        fsm.StateChanged -= pending.Handler;
+#endif
+        _pendingActionRebuilds.Remove(fsm);
     }
 
     // Same shape as SetVariable, for one element of an Array-typed variable - see
@@ -784,15 +1288,30 @@ internal sealed class FsmEditManager
             return;
         }
 
-        if (ov.ArrayIndex >= array.Length)
+        if (ov.ArrayIndex > array.Length)
         {
-            _logger.LogWarning($"[FsmMaster] Variable '{ov.Name}' on fsm '{fsm.Name}' array index {ov.ArrayIndex} is out of range (length {array.Length}); skipping.");
+            _logger.LogWarning($"[FsmMaster] Variable '{ov.Name}' on fsm '{fsm.Name}' array index {ov.ArrayIndex} would leave a gap (length {array.Length}); skipping.");
             return;
+        }
+
+        // ArrayIndex == array.Length (one past the end) is AddVariableArrayElement's own append path -
+        // both a fresh "+" click and a saved edit set being reapplied on scene load land here identically,
+        // since a persisted append override is otherwise indistinguishable from an ordinary element edit.
+        bool isNewElement = ov.ArrayIndex == array.Length;
+        if (isNewElement)
+        {
+            FsmPristineSnapshot growSnapshot = GetOrCreateSnapshot(fsmKey);
+            if (!growSnapshot.OriginalVariableArrayLengths.ContainsKey(ov.Name))
+            {
+                growSnapshot.OriginalVariableArrayLengths[ov.Name] = array.Length;
+            }
+
+            array.Resize(array.Length + 1);
         }
 
         FsmPristineSnapshot snapshot = GetOrCreateSnapshot(fsmKey);
         VariableOverride? pristineEntry = snapshot.OriginalValues.VariableOverrides.Find(v => v.Name == ov.Name && v.ArrayIndex == ov.ArrayIndex);
-        if (pristineEntry == null)
+        if (pristineEntry == null && !isNewElement)
         {
             pristineEntry = new VariableOverride
             {
@@ -808,9 +1327,12 @@ internal sealed class FsmEditManager
 
         // See ApplyVariableOverride's matching comment - compares through the canonical formatter rather
         // than ov.StringValue directly, so dialing an element back to its original value clears the edit.
+        // A newly appended element has no pristine value to compare against and is always kept: dropping
+        // it here would leave nothing recording that this slot should exist, silently shrinking the array
+        // back down the next time this override list is rebuilt from scratch.
         FsmEditSet active = GetOrCreateActiveEditSet(fsmKey);
         active.VariableOverrides.RemoveAll(v => v.Name == ov.Name && v.ArrayIndex == ov.ArrayIndex);
-        if (FormatArrayElement(array.ElementType, array.Get(ov.ArrayIndex)) != pristineEntry.StringValue)
+        if (isNewElement || pristineEntry == null || FormatArrayElement(array.ElementType, array.Get(ov.ArrayIndex)) != pristineEntry.StringValue)
         {
             active.VariableOverrides.Add(ov);
         }
@@ -818,6 +1340,132 @@ internal sealed class FsmEditManager
         PruneActiveEditSetIfEmpty(fsmKey);
         BumpEditGeneration();
     }
+
+    // The state panel's "+" button entry point for an FsmArray variable - appends one new element (the
+    // element type's default value) to every live instance sharing fsmKey. Routes through the same
+    // ApplyVariableOverride/ApplyVariableArrayElementOverride path SetVariableArrayElement uses, just
+    // addressed one index past the array's current end, which that method's own isNewElement branch
+    // treats as an append rather than an out-of-range edit.
+    public void AddVariableArrayElement(string fsmKey, string variableName)
+    {
+        Fsm? sample = GetLiveInstances(fsmKey).FirstOrDefault();
+        if (sample == null)
+        {
+            _logger.LogWarning($"[FsmMaster] Fsm key '{fsmKey}' has no live instances; can't add an element to '{variableName}'.");
+            return;
+        }
+
+        if (sample.Variables.FindVariable(variableName) is not FsmArray sampleArray)
+        {
+            _logger.LogWarning($"[FsmMaster] Variable '{variableName}' on fsm '{sample.Name}' is not an array; can't add an element.");
+            return;
+        }
+
+        if (!SupportedArrayElementTypes.Contains(sampleArray.ElementType))
+        {
+            _logger.LogWarning($"[FsmMaster] Variable '{variableName}' on fsm '{sample.Name}' has unsupported array element type '{sampleArray.ElementType}'; can't add an element.");
+            return;
+        }
+
+        int newIndex = sampleArray.Length;
+        var ov = new VariableOverride
+        {
+            VariableType = VariableType.Array.ToString(),
+            Name = variableName,
+            ArrayIndex = newIndex,
+            StringValue = DefaultArrayElementStringValue(sampleArray.ElementType),
+        };
+        foreach (Fsm fsm in GetLiveInstances(fsmKey))
+        {
+            ApplyVariableOverride(fsmKey, fsm, ov);
+        }
+
+        PushUndo(fsmKey, () => RemoveVariableArrayElementAt(fsmKey, variableName, newIndex));
+    }
+
+    // The state panel's "-" button entry point - removes the element at index from an FsmArray-typed
+    // variable, on every live instance sharing fsmKey. Unlike an ordinary value edit this works on ANY
+    // index, including one that existed before this session ever touched the array - every other
+    // per-element override recorded for this variable (both the active edit set and the pristine
+    // snapshot) is renumbered to match the shift (see RenumberVariableArrayIndices), and the tracked
+    // pristine length is adjusted down too if the removed slot was one of the array's original elements,
+    // since there's no value-diff way to "bring back" a deleted slot on Reset. Also AddVariableArrayElement's
+    // own undo target - removing the exact element index just appended is a special case of this same
+    // general removal. No undo counterpart of its own, matching RemoveSequencer's own precedent in this
+    // file: a removed element's value is really gone, the same way a removed sequencer pattern entry is.
+    public void RemoveVariableArrayElementAt(string fsmKey, string variableName, int index)
+    {
+        bool removedAny = false;
+        foreach (Fsm fsm in GetLiveInstances(fsmKey))
+        {
+            if (fsm.Variables.FindVariable(variableName) is FsmArray array && index >= 0 && index < array.Length)
+            {
+                for (int i = index; i < array.Length - 1; i++)
+                {
+                    array.Set(i, array.Get(i + 1));
+                }
+
+                array.Resize(array.Length - 1);
+                removedAny = true;
+            }
+        }
+
+        if (!removedAny)
+        {
+            _logger.LogWarning($"[FsmMaster] Variable '{variableName}' has no array element at index {index}; nothing removed.");
+            return;
+        }
+
+        RenumberVariableArrayIndices(fsmKey, variableName, index);
+        PruneActiveEditSetIfEmpty(fsmKey);
+        BumpEditGeneration();
+    }
+
+    private void RenumberVariableArrayIndices(string fsmKey, string variableName, int removedIndex)
+    {
+        if (_activeEdits.TryGetValue(fsmKey, out FsmEditSet? active))
+        {
+            active.VariableOverrides.RemoveAll(v => v.Name == variableName && v.ArrayIndex == removedIndex);
+            foreach (VariableOverride ov in active.VariableOverrides)
+            {
+                if (ov.Name == variableName && ov.ArrayIndex > removedIndex)
+                {
+                    ov.ArrayIndex--;
+                }
+            }
+        }
+
+        if (_pristine.TryGetValue(fsmKey, out FsmPristineSnapshot? snapshot))
+        {
+            snapshot.OriginalValues.VariableOverrides.RemoveAll(v => v.Name == variableName && v.ArrayIndex == removedIndex);
+            foreach (VariableOverride ov in snapshot.OriginalValues.VariableOverrides)
+            {
+                if (ov.Name == variableName && ov.ArrayIndex > removedIndex)
+                {
+                    ov.ArrayIndex--;
+                }
+            }
+
+            // A removed element below the tracked pristine length permanently changes the array's own
+            // baseline shape - there's no value-diff way to "bring back" a deleted original element, so
+            // the tracked length comes down to match instead of leaving Reset trying to restore a slot
+            // that's gone for good. A removed element at/above the tracked length is just undoing part
+            // of this session's own append and leaves the original baseline untouched.
+            if (snapshot.OriginalVariableArrayLengths.TryGetValue(variableName, out int originalLength) && removedIndex < originalLength)
+            {
+                snapshot.OriginalVariableArrayLengths[variableName] = originalLength - 1;
+            }
+        }
+    }
+
+    private static string DefaultArrayElementStringValue(VariableType elementType) => elementType switch
+    {
+        VariableType.Float => "0",
+        VariableType.Int => "0",
+        VariableType.Bool => false.ToString(CultureInfo.InvariantCulture),
+        VariableType.String => "",
+        _ => throw new NotSupportedException($"Array element type '{elementType}' is not supported for editing."),
+    };
 
     private static void AssignArrayElement(FsmArray array, int index, string stringValue)
     {
@@ -882,7 +1530,7 @@ internal sealed class FsmEditManager
 
         if (ov.ArrayIndex >= 0)
         {
-            ApplyActionFieldArrayElementOverride(fsmKey, ov, currentValue);
+            ApplyActionFieldArrayElementOverride(fsmKey, action, field, ov, currentValue);
             return;
         }
 
@@ -929,17 +1577,82 @@ internal sealed class FsmEditManager
     // expose a raw primitive array), so this reuses TryFormatValue/AssignNamedVariable exactly as the
     // whole-field path does, just applied to one element instead of the field itself - the field
     // reference never changes.
-    private void ApplyActionFieldArrayElementOverride(string fsmKey, ActionFieldOverride ov, object? fieldValue)
+    private void ApplyActionFieldArrayElementOverride(string fsmKey, FsmStateAction action, FieldInfo field, ActionFieldOverride ov, object? fieldValue)
     {
-        if (fieldValue is not Array array || ov.ArrayIndex >= array.Length)
+        if (fieldValue is not Array array)
         {
-            _logger.LogWarning($"[FsmMaster] Field '{ov.FieldName}' on '{ov.ExpectedActionTypeName}' has no array element at index {ov.ArrayIndex}; skipping.");
+            _logger.LogWarning($"[FsmMaster] Field '{ov.FieldName}' on '{ov.ExpectedActionTypeName}' is not an array; skipping element edit.");
             return;
         }
 
+        if (ov.ArrayIndex > array.Length)
+        {
+            _logger.LogWarning($"[FsmMaster] Field '{ov.FieldName}' on '{ov.ExpectedActionTypeName}' array index {ov.ArrayIndex} would leave a gap (length {array.Length}); skipping.");
+            return;
+        }
+
+        // See ApplyVariableArrayElementOverride's matching comment - ArrayIndex == array.Length is
+        // AddActionFieldArrayElement's append path. Unlike FsmArray, a Fsm<Type>[] field has no built-in
+        // growth helper (PlayMaker action fields expose arrays as a plain C# array of NamedVariable
+        // elements, not an FsmArray), so growing it means building a new, one-longer array by hand and
+        // reassigning the field to it.
+        bool isNewElement = ov.ArrayIndex == array.Length;
+        if (isNewElement)
+        {
+            Type? elementType = field.FieldType.GetElementType();
+            if (elementType == null)
+            {
+                _logger.LogWarning($"[FsmMaster] Field '{ov.FieldName}' on '{ov.ExpectedActionTypeName}' isn't an array field; skipping.");
+                return;
+            }
+
+            FsmPristineSnapshot growSnapshot = GetOrCreateSnapshot(fsmKey);
+            var lengthKey = (ov.StateName, ov.ActionIndex, ov.FieldName);
+            if (!growSnapshot.OriginalActionFieldArrayLengths.ContainsKey(lengthKey))
+            {
+                growSnapshot.OriginalActionFieldArrayLengths[lengthKey] = array.Length;
+            }
+
+            Array grown = Array.CreateInstance(elementType, array.Length + 1);
+            Array.Copy(array, grown, array.Length);
+
+            // Every element type a PlayMaker action-field array ever holds is a reference type (FsmEvent,
+            // FsmGameObject/FsmObject, every NamedVariable subtype) - Array.CreateInstance already
+            // defaults the new slot to null, which is exactly the right "nothing assigned yet" value for
+            // a type this class has no per-element editor for (FsmEvent is the concrete case that
+            // motivated this - it isn't even a NamedVariable). Only construct a real instance when it's
+            // actually something TryFormatValue/AssignNamedVariable can edit, so the new row comes up
+            // with a usable value instead of null for no reason.
+            if (typeof(NamedVariable).IsAssignableFrom(elementType) && TryFormatValue(Activator.CreateInstance(elementType), out _))
+            {
+                grown.SetValue(Activator.CreateInstance(elementType), array.Length);
+            }
+
+            field.SetValue(action, grown);
+            array = grown;
+        }
+
         object? element = array.GetValue(ov.ArrayIndex);
+        FsmEditSet active = GetOrCreateActiveEditSet(fsmKey);
+
         if (!TryFormatValue(element, out string formattedCurrent))
         {
+            // A newly appended slot of a type this class can't format (FsmEvent, or a NamedVariable type
+            // outside SupportedVariableTypes) - the append itself still needs to be recorded (there's no
+            // per-element value to assign or compare against pristine) so the array's new length survives
+            // Save/Load and Reset. An edit targeting an EXISTING index of an unsupported type should
+            // never reach here - the UI only ever wires a per-element setter for elements TryFormatValue
+            // already accepts - so that case stays a real warning-and-skip.
+            if (isNewElement)
+            {
+                active.ActionFieldOverrides.RemoveAll(f =>
+                    f.StateName == ov.StateName && f.ActionIndex == ov.ActionIndex && f.FieldName == ov.FieldName && f.ArrayIndex == ov.ArrayIndex);
+                active.ActionFieldOverrides.Add(ov);
+                PruneActiveEditSetIfEmpty(fsmKey);
+                BumpEditGeneration();
+                return;
+            }
+
             _logger.LogWarning($"[FsmMaster] Field '{ov.FieldName}[{ov.ArrayIndex}]' on '{ov.ExpectedActionTypeName}' has unsupported type '{element?.GetType().Name ?? "null"}'; skipping.");
             return;
         }
@@ -947,7 +1660,7 @@ internal sealed class FsmEditManager
         FsmPristineSnapshot snapshot = GetOrCreateSnapshot(fsmKey);
         ActionFieldOverride? pristineEntry = snapshot.OriginalValues.ActionFieldOverrides.Find(f =>
             f.StateName == ov.StateName && f.ActionIndex == ov.ActionIndex && f.FieldName == ov.FieldName && f.ArrayIndex == ov.ArrayIndex);
-        if (pristineEntry == null)
+        if (pristineEntry == null && !isNewElement)
         {
             pristineEntry = new ActionFieldOverride
             {
@@ -962,19 +1675,146 @@ internal sealed class FsmEditManager
         }
 
         // Guaranteed a NamedVariable of a supported type by the TryFormatValue check above.
-        AssignNamedVariable((NamedVariable)element, ov.StringValue);
+        AssignNamedVariable((NamedVariable)element!, ov.StringValue);
 
-        // See ApplyVariableOverride's matching comment.
-        FsmEditSet active = GetOrCreateActiveEditSet(fsmKey);
+        // See ApplyVariableArrayElementOverride's matching comment - a newly appended element has no
+        // pristine value to compare against and is always kept in the active set.
         active.ActionFieldOverrides.RemoveAll(f =>
             f.StateName == ov.StateName && f.ActionIndex == ov.ActionIndex && f.FieldName == ov.FieldName && f.ArrayIndex == ov.ArrayIndex);
-        if (!TryFormatValue(element, out string formattedAfter) || formattedAfter != pristineEntry.StringValue)
+        if (isNewElement || pristineEntry == null || !TryFormatValue(element, out string formattedAfter) || formattedAfter != pristineEntry.StringValue)
         {
             active.ActionFieldOverrides.Add(ov);
         }
 
         PruneActiveEditSetIfEmpty(fsmKey);
         BumpEditGeneration();
+    }
+
+    // The state panel's "+" button entry point for a Fsm<Type>[] action field - appends one new element
+    // (a freshly constructed default instance of the field's element type) to every live instance sharing
+    // fsmKey. Same isNewElement-append routing as AddVariableArrayElement, through
+    // ApplyActionFieldOverride/ApplyActionFieldArrayElementOverride.
+    public void AddActionFieldArrayElement(string fsmKey, string stateName, int actionIndex, string expectedActionTypeName, string fieldName)
+    {
+        Fsm? sample = GetLiveInstances(fsmKey).FirstOrDefault();
+        if (sample == null)
+        {
+            _logger.LogWarning($"[FsmMaster] Fsm key '{fsmKey}' has no live instances; can't add an element to '{stateName}'[{actionIndex}].{fieldName}.");
+            return;
+        }
+
+        if (!TryFindActionField(sample, stateName, actionIndex, expectedActionTypeName, fieldName, out FsmStateAction? sampleAction, out FieldInfo? sampleField))
+        {
+            _logger.LogWarning($"[FsmMaster] Action at '{stateName}'[{actionIndex}] on fsm '{sample.Name}' is not '{expectedActionTypeName}', or field '{fieldName}' doesn't exist; can't add an element.");
+            return;
+        }
+
+        if (sampleField.GetValue(sampleAction) is not Array sampleArray)
+        {
+            _logger.LogWarning($"[FsmMaster] Field '{fieldName}' on '{expectedActionTypeName}' is not an array; can't add an element.");
+            return;
+        }
+
+        // elementType being unsupported (not a NamedVariable, or a NamedVariable type TryFormatValue
+        // doesn't cover) no longer blocks the append - StringValue just stays "" and
+        // ApplyActionFieldArrayElementOverride's own growth branch leaves the new slot at that type's
+        // null default instead of trying to construct/format one (see its own comment).
+        Type? elementType = sampleField.FieldType.GetElementType();
+        if (elementType == null)
+        {
+            _logger.LogWarning($"[FsmMaster] Field '{fieldName}' on '{expectedActionTypeName}' isn't an array field; can't add an element.");
+            return;
+        }
+
+        string defaultValue = typeof(NamedVariable).IsAssignableFrom(elementType) && TryFormatValue(Activator.CreateInstance(elementType), out string formatted)
+            ? formatted
+            : "";
+
+        int newIndex = sampleArray.Length;
+        var ov = new ActionFieldOverride
+        {
+            StateName = stateName,
+            ActionIndex = actionIndex,
+            ExpectedActionTypeName = expectedActionTypeName,
+            FieldName = fieldName,
+            ArrayIndex = newIndex,
+            StringValue = defaultValue,
+        };
+        foreach (Fsm fsm in GetLiveInstances(fsmKey))
+        {
+            ApplyActionFieldOverride(fsmKey, fsm, ov);
+        }
+
+        PushUndo(fsmKey, () => RemoveActionFieldArrayElementAt(fsmKey, stateName, actionIndex, expectedActionTypeName, fieldName, newIndex));
+    }
+
+    // The state panel's "-" button entry point - removes the element at index from a Fsm<Type>[] action
+    // field, on every live instance sharing fsmKey. Same "works on any index, including one that existed
+    // before this session" and "no undo counterpart" reasoning as RemoveVariableArrayElementAt - see its
+    // own comment. Also AddActionFieldArrayElement's own undo target.
+    public void RemoveActionFieldArrayElementAt(string fsmKey, string stateName, int actionIndex, string expectedActionTypeName, string fieldName, int index)
+    {
+        bool removedAny = false;
+        foreach (Fsm fsm in GetLiveInstances(fsmKey))
+        {
+            if (TryFindActionField(fsm, stateName, actionIndex, expectedActionTypeName, fieldName, out FsmStateAction? action, out FieldInfo? field)
+                && field.GetValue(action) is Array array
+                && index >= 0 && index < array.Length)
+            {
+                Type elementType = array.GetType().GetElementType()!;
+                Array shrunk = Array.CreateInstance(elementType, array.Length - 1);
+                Array.Copy(array, 0, shrunk, 0, index);
+                Array.Copy(array, index + 1, shrunk, index, array.Length - index - 1);
+                field.SetValue(action, shrunk);
+                removedAny = true;
+            }
+        }
+
+        if (!removedAny)
+        {
+            _logger.LogWarning($"[FsmMaster] Field '{fieldName}' on '{expectedActionTypeName}' has no array element at index {index}; nothing removed.");
+            return;
+        }
+
+        RenumberActionFieldArrayIndices(fsmKey, stateName, actionIndex, fieldName, index);
+        PruneActiveEditSetIfEmpty(fsmKey);
+        BumpEditGeneration();
+    }
+
+    private void RenumberActionFieldArrayIndices(string fsmKey, string stateName, int actionIndex, string fieldName, int removedIndex)
+    {
+        if (_activeEdits.TryGetValue(fsmKey, out FsmEditSet? active))
+        {
+            active.ActionFieldOverrides.RemoveAll(f =>
+                f.StateName == stateName && f.ActionIndex == actionIndex && f.FieldName == fieldName && f.ArrayIndex == removedIndex);
+            foreach (ActionFieldOverride ov in active.ActionFieldOverrides)
+            {
+                if (ov.StateName == stateName && ov.ActionIndex == actionIndex && ov.FieldName == fieldName && ov.ArrayIndex > removedIndex)
+                {
+                    ov.ArrayIndex--;
+                }
+            }
+        }
+
+        if (_pristine.TryGetValue(fsmKey, out FsmPristineSnapshot? snapshot))
+        {
+            snapshot.OriginalValues.ActionFieldOverrides.RemoveAll(f =>
+                f.StateName == stateName && f.ActionIndex == actionIndex && f.FieldName == fieldName && f.ArrayIndex == removedIndex);
+            foreach (ActionFieldOverride ov in snapshot.OriginalValues.ActionFieldOverrides)
+            {
+                if (ov.StateName == stateName && ov.ActionIndex == actionIndex && ov.FieldName == fieldName && ov.ArrayIndex > removedIndex)
+                {
+                    ov.ArrayIndex--;
+                }
+            }
+
+            // See RenumberVariableArrayIndices's matching comment.
+            var lengthKey = (stateName, actionIndex, fieldName);
+            if (snapshot.OriginalActionFieldArrayLengths.TryGetValue(lengthKey, out int originalLength) && removedIndex < originalLength)
+            {
+                snapshot.OriginalActionFieldArrayLengths[lengthKey] = originalLength - 1;
+            }
+        }
     }
 
     // Writes ov's recorded pristine value back onto the live action field (or array element), undoing
@@ -1061,82 +1901,26 @@ internal sealed class FsmEditManager
         }
     }
 
-    // KNOWN BROKEN - see MoveAction's own comment above for the full diagnosis and recommended fix. The
-    // `state.Actions = reordered;` line below is the actual unsafe operation: FsmState.activeActionIndex
-    // (HutongGames.PlayMaker, decompiled at .claude/agent-context/silksong/Playmaker/decompiled/
-    // HutongGames.PlayMaker/FsmState.cs) is a raw index into this same array that PlayMaker's own engine
-    // keeps across frames while a state is active - swapping the array out from under it is what causes
-    // both the observed revert-to-original-order behavior and the Save-time crash.
-    //
-    // Rebuilds a single live Fsm instance's action order from its captured original array according to
-    // ov.OriginalIndices - always a full rebuild against that instance's own pristine array, never a
-    // relative move against whatever order it's currently in, so re-applying the same ActionReorder twice
-    // (e.g. a saved edit set reapplied on scene reload) is idempotent rather than compounding.
-    public void ApplyActionReorder(string fsmKey, Fsm fsm, ActionReorder ov)
-    {
-        FsmState? state = fsm.GetState(ov.StateName);
-        if (state == null)
-        {
-            _logger.LogWarning($"[FsmMaster] State '{ov.StateName}' not found on fsm '{fsm.Name}'; skipping action reorder.");
-            return;
-        }
 
-        FsmStateAction[] original = GetOrCaptureOriginalActionOrder(fsmKey, fsm, ov.StateName, state);
-        if (ov.OriginalIndices.Count != original.Length)
-        {
-            _logger.LogWarning($"[FsmMaster] Action reorder for state '{ov.StateName}' on fsm '{fsm.Name}' expects {ov.OriginalIndices.Count} action(s) but found {original.Length}; skipping.");
-            return;
-        }
-
-        var reordered = new FsmStateAction[original.Length];
-        for (int i = 0; i < original.Length; i++)
-        {
-            reordered[i] = original[ov.OriginalIndices[i]];
-        }
-
-        state.Actions = reordered;
-
-        FsmEditSet active = GetOrCreateActiveEditSet(fsmKey);
-        active.ActionReorders.RemoveAll(r => r.StateName == ov.StateName);
-
-        bool isIdentity = true;
-        for (int i = 0; i < ov.OriginalIndices.Count; i++)
-        {
-            if (ov.OriginalIndices[i] != i)
-            {
-                isIdentity = false;
-                break;
-            }
-        }
-
-        if (!isIdentity)
-        {
-            active.ActionReorders.Add(ov);
-        }
-
-        PruneActiveEditSetIfEmpty(fsmKey);
-        BumpEditGeneration();
-    }
-
-    // Returns this live instance's action array exactly as it stood before FsmMaster ever reordered it,
-    // capturing it lazily (once per instance) on that instance's first reorder - the same reasoning as
-    // every other Apply* method's pristine capture, just object-reference-keyed (via each action's own
-    // .State.Fsm back-reference) instead of value-keyed, since duplicate FSM instances don't share
-    // FsmStateAction objects.
+    // Returns this live instance's action array exactly as it stood before FsmMaster ever restructured it,
+    // capturing it lazily (once per instance) on that instance's first reorder/add/remove - the same
+    // reasoning as every other Apply* method's pristine capture, just keyed by the owning Fsm object
+    // instead of value-keyed, since duplicate FSM instances don't share FsmStateAction objects. See
+    // FsmPristineSnapshot.OriginalActionOrders for why the key is the Fsm itself rather than each
+    // action's own .State.Fsm back-reference.
     private FsmStateAction[] GetOrCaptureOriginalActionOrder(string fsmKey, Fsm fsm, string stateName, FsmState state)
     {
         FsmPristineSnapshot snapshot = GetOrCreateSnapshot(fsmKey);
-        if (!snapshot.OriginalActionOrders.TryGetValue(stateName, out List<FsmStateAction[]>? perInstance))
+        if (!snapshot.OriginalActionOrders.TryGetValue(stateName, out Dictionary<Fsm, FsmStateAction[]>? perInstance))
         {
-            perInstance = new List<FsmStateAction[]>();
+            perInstance = new Dictionary<Fsm, FsmStateAction[]>();
             snapshot.OriginalActionOrders[stateName] = perInstance;
         }
 
-        FsmStateAction[]? captured = perInstance.Find(arr => arr.Length > 0 && arr[0].State.Fsm == fsm);
-        if (captured == null)
+        if (!perInstance.TryGetValue(fsm, out FsmStateAction[]? captured))
         {
             captured = (FsmStateAction[])state.Actions.Clone();
-            perInstance.Add(captured);
+            perInstance[fsm] = captured;
         }
 
         return captured;
@@ -1192,27 +1976,22 @@ internal sealed class FsmEditManager
         // isn't corrected here - a pre-existing sequencer install on one of that group could end up
         // addressing a different one. Flagging this as a known limitation rather than guessing at a fix.
 
+        // snapshot.OriginalValues.ActionFieldOverrides/ActionEnabledOverrides are deliberately NOT
+        // remapped here, for the same reason RemapActionIndicesForInsert/RemapActionIndicesForRemove skip
+        // them: they address the PRISTINE array a Reset restores to (RestoreSnapshot reassigns
+        // state.Actions straight from OriginalActionOrders before applying any of them), and a reorder no
+        // longer permutes that array - it's folded into RebuildStateActions' replay on top of it instead
+        // (see MoveAction). Shifting them here would leave every recorded pristine value pointing at the
+        // wrong action the next time the FSM is reset.
+        //
+        // snapshot.OriginalValues.SequencerOverrides is never populated at all (sequencer pristine state
+        // lives in InstalledSequencers/InjectedExitActions' object-reference bookkeeping instead - see
+        // RemoveInstalledSequencerFor), so there's nothing to remap there either.
+        //
+        // NeuteredActionIndices IS remapped, unlike the two above: DisableState records it by scanning
+        // the CURRENT live array, and EnableState re-reads it against that same current array, so it
+        // moves with a reorder the way the active edit set's own indices do.
         FsmPristineSnapshot snapshot = GetOrCreateSnapshot(fsmKey);
-        foreach (ActionFieldOverride ov in snapshot.OriginalValues.ActionFieldOverrides)
-        {
-            if (ov.StateName == stateName)
-            {
-                ov.ActionIndex = Remap(ov.ActionIndex, fromIndex, toIndex);
-            }
-        }
-
-        foreach (ActionEnabledOverride ov in snapshot.OriginalValues.ActionEnabledOverrides)
-        {
-            if (ov.StateName == stateName)
-            {
-                ov.ActionIndex = Remap(ov.ActionIndex, fromIndex, toIndex);
-            }
-        }
-
-        // snapshot.OriginalValues.SequencerOverrides is never populated (sequencer pristine state lives in
-        // InstalledSequencers/InjectedExitActions' object-reference bookkeeping instead - see
-        // RemoveInstalledSequencerFor), so there's nothing to remap there.
-
         if (snapshot.NeuteredActionIndices.TryGetValue(stateName, out List<int>? neutered))
         {
             for (int i = 0; i < neutered.Count; i++)
@@ -1906,7 +2685,7 @@ internal sealed class FsmEditManager
             // Restored before every other per-action override below, mirroring ApplyEditSet's own
             // ordering (structural first) - reassigns the exact original array reference captured on
             // this instance's first reorder, so no recomputation is needed here at all.
-            foreach (KeyValuePair<string, List<FsmStateAction[]>> entry in snapshot.OriginalActionOrders)
+            foreach (KeyValuePair<string, Dictionary<Fsm, FsmStateAction[]>> entry in snapshot.OriginalActionOrders)
             {
                 FsmState? state = fsm.GetState(entry.Key);
                 if (state == null)
@@ -1914,11 +2693,57 @@ internal sealed class FsmEditManager
                     continue;
                 }
 
-                FsmStateAction[]? original = entry.Value.Find(arr => arr.Length > 0 && arr[0].State.Fsm == fsm);
-                if (original != null)
+                if (entry.Value.TryGetValue(fsm, out FsmStateAction[]? original))
                 {
                     state.Actions = original;
+
+                    // A state still mid-run holds its executing actions as direct references in its own
+                    // ActiveActions list (see RebuildStateActions' matching cleanup) - anything this
+                    // restore just took back out of the array has to stop running too, or a user-added
+                    // action would keep executing for the rest of the state's visit after a Reset.
+                    if (state.Active)
+                    {
+                        for (int i = state.ActiveActions.Count - 1; i >= 0; i--)
+                        {
+                            if (Array.IndexOf(original, state.ActiveActions[i]) < 0)
+                            {
+                                state.ActiveActions.RemoveAt(i);
+                            }
+                        }
+                    }
                 }
+            }
+
+            // Shrinks every array FsmMaster appended to this session back to its pristine length before
+            // the per-element restores below run - AddVariableArrayElement/AddActionFieldArrayElement's
+            // appended slots have no pristine VariableOverride/ActionFieldOverride entry of their own
+            // (see those methods' own comments), so nothing else here would ever remove them.
+            foreach (KeyValuePair<string, int> entry in snapshot.OriginalVariableArrayLengths)
+            {
+                if (fsm.Variables.FindVariable(entry.Key) is FsmArray array && array.Length > entry.Value)
+                {
+                    array.Resize(entry.Value);
+                }
+            }
+
+            foreach (KeyValuePair<(string StateName, int ActionIndex, string FieldName), int> entry in snapshot.OriginalActionFieldArrayLengths)
+            {
+                FsmState? fieldState = fsm.GetState(entry.Key.StateName);
+                if (fieldState == null || entry.Key.ActionIndex < 0 || entry.Key.ActionIndex >= fieldState.Actions.Length)
+                {
+                    continue;
+                }
+
+                FsmStateAction fieldAction = fieldState.Actions[entry.Key.ActionIndex];
+                FieldInfo? arrayField = fieldAction.GetType().GetField(entry.Key.FieldName, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+                if (arrayField?.GetValue(fieldAction) is not Array liveArray || liveArray.Length <= entry.Value)
+                {
+                    continue;
+                }
+
+                Array shrunk = Array.CreateInstance(liveArray.GetType().GetElementType()!, entry.Value);
+                Array.Copy(liveArray, shrunk, entry.Value);
+                arrayField.SetValue(fieldAction, shrunk);
             }
 
             foreach (VariableOverride ov in snapshot.OriginalValues.VariableOverrides)

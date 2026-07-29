@@ -101,6 +101,17 @@ internal sealed class UICommon
     // "still disabled" to the eye at the same time.
     public Color SectionBlockDraggingColor { get; } = new(52f / 255f, 62f / 255f, 86f / 255f, 1f);
 
+    // An action block blinked to say an edit couldn't be applied to it yet (see
+    // CanvasSectionBlock.FlashColor) - a muted, desaturated red rather than ErrorColor's brighter one,
+    // since this is a whole background rather than a line of text and has to stay readable with rows
+    // drawn on top of it.
+    public Color SectionBlockBlockedColor { get; } = new(96f / 255f, 44f / 255f, 48f / 255f, 0.9f);
+
+    // An action block blinked to point out that this is the action a search was looking for. Green to
+    // match the graph's own default search ring, and muted to the same degree as the blocked red above
+    // for the same reason - it's a background with text on it, not a label.
+    public Color SectionBlockSearchColor { get; } = new(44f / 255f, 92f / 255f, 52f / 255f, 0.9f);
+
     // Label color for an action field PlayMaker never serializes/shows in its own editor (private
     // runtime bookkeeping like Wait's startTime/timer) - see FsmActionFieldInfo.IsHidden. A muted
     // violet rather than ReadOnlyColor's gray, since these fields aren't read-only (they use the same
@@ -113,9 +124,17 @@ internal sealed class UICommon
     public Color SuccessColor { get; } = new(130f / 255f, 205f / 255f, 140f / 255f, 1f);
     public Color ErrorColor { get; } = new(225f / 255f, 120f / 255f, 120f / 255f, 1f);
 
-    // Tab strip's per-tab minimize "-" / close "x" glyphs (FsmTabStripPanel) - WarningColor reuses
-    // ErrorColor's saturation/lightness so the two read as a matched pair of controls rather than one
-    // looking like an afterthought next to the other.
+    // Backgrounds for the white-glyph action buttons that create or destroy something: the tab strip's
+    // and Sequencer block's close "x", each action header's delete "x", the Add-action box's "+".
+    // Deliberately deeper/less saturated than the Success/Error status-text pair above - those are read
+    // as small colored text against the panel background and need the extra lightness, while these are
+    // filled button backgrounds carrying white text, where the same lightness reads as glaring.
+    public Color DestructiveColor { get; } = new(150f / 255f, 58f / 255f, 58f / 255f, 1f);
+    public Color ConstructiveColor { get; } = new(62f / 255f, 128f / 255f, 74f / 255f, 1f);
+
+    // Tab strip's per-tab minimize "-" glyph (FsmTabStripPanel), sitting immediately left of that tab's
+    // own close "x" - a filled background with white text, same as the close button beside it, so the
+    // two read as a matched pair of controls rather than one looking like an afterthought.
     public Color WarningColor { get; } = new(225f / 255f, 205f / 255f, 90f / 255f, 1f);
 
     public int FontSize => ScaleHeight(13);

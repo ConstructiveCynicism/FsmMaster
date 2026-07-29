@@ -42,4 +42,27 @@ internal sealed class FsmTabState
     // called FsmActiveStatePanel.ScrollToAction, the same one-shot "request" shape SelectedStateName's own
     // producer/consumer split already uses.
     public int? PendingScrollActionIndex;
+
+    // Set alongside PendingScrollActionIndex when that request came from clicking a search-matched state
+    // rather than from an ordinary transition click - makes the panel blink that action as the search's
+    // answer instead of only scrolling to it. Consumed and cleared together with the index above.
+    public bool PendingScrollActionIsSearchMatch;
+
+    // Name of the event whose Events-tab row was last clicked, or null if none is highlighted. Read by
+    // FsmGraphOverlay (see its own _highlightedEventName) to ring every state whose action sends this
+    // event, and by FsmActiveStatePanel.Refresh to draw that same event's row Toggled. Set on every tab
+    // whose FSM sends the clicked event (own tab and every other live FSM in the scene alike - see
+    // FsmGraphOverlay.HighlightEventAcrossScene), toggled off the same way by
+    // FsmGraphOverlay.ClearEventHighlightAcrossScene - persisted here rather than only in
+    // FsmActiveStatePanel/FsmGraphOverlay so it survives a tab switch and away-and-back the same way
+    // SelectedStateName does.
+    public string? HighlightedEventName;
+
+    // True for a tab HighlightEventAcrossScene opened (or found already open) for a live FSM other than
+    // the one the player was looking at when they clicked the event - drives FsmTabStripPanel's pulsing-
+    // attention animation on that tab's own select button. Cleared the moment this tab is actually
+    // focused (FsmTabManager.Focus), whichever way that happens - a manual tab-strip click included.
+    // Never causes the tab itself to close; only the animation and (via ClearEventHighlightAcrossScene)
+    // the event ring stop.
+    public bool EventHighlightBlink;
 }

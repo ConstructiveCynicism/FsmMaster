@@ -44,7 +44,21 @@ internal sealed class CanvasTextField : CanvasNode
     public string Text
     {
         get => _label.Text;
-        set => _label.Text = value;
+        set
+        {
+            _label.Text = value;
+
+            // Keeps the live InputField buffer in sync with a programmatic assignment (e.g. a picker
+            // selection callback writing the chosen display name into this field) - without this, if the
+            // field is still focused when the assignment happens, the InputField's own internal buffer
+            // still holds whatever was typed and can stomp this value back onto the shared Text component
+            // (see the class header comment on why Text and _inputField share one Text component) the
+            // next time it redraws.
+            if (_inputField != null)
+            {
+                _inputField.text = value;
+            }
+        }
     }
 
     // Backed by _baseColor rather than reading _label.Color directly - the label's actual displayed
@@ -228,6 +242,13 @@ internal sealed class CanvasTextField : CanvasNode
     }
 
     public bool IsFocused() => _inputField != null && _inputField.enabled;
+
+    // Unity's InputField writes keystrokes straight into its own live text buffer, bypassing this
+    // wrapper's cached Text field entirely until a commit (onSubmit/onEndEdit) reassigns it - see the
+    // onEndEdit listener's own comment in Build(). A caller that needs to react to text AS the user types
+    // (e.g. a live-filtered results dropdown) has to read that live buffer directly instead of the Text
+    // property, which is a frame or more stale while the field is focused.
+    public string LiveText => IsFocused() && _inputField != null ? _inputField.text : Text;
 
     public override void Destroy()
     {

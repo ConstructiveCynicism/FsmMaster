@@ -54,6 +54,7 @@ public partial class FsmMasterPlugin : BaseUnityPlugin
 
     // Static holders for awaiting harmony patches, isolated for hot reloading
     internal static FsmEditManager? ActiveEditManagerForPatches { get; private set; }
+    internal static FsmGraphOverlay? ActiveGraphOverlayForPatches { get; private set; }
     internal static FsmMasterPlugin? ActiveInstanceForPatches { get; private set; }
     internal static bool ForceCursorVisible { get; private set; }
 
@@ -124,6 +125,7 @@ public partial class FsmMasterPlugin : BaseUnityPlugin
         _log = new BepInExLog(Logger);
 
         _harmony = Harmony.CreateAndPatchAll(typeof(FsmActivatedPatch));
+        _harmony.PatchAll(typeof(FsmEnabledPatch));
         _harmony.PatchAll(typeof(GameFileLoadedPatch));
         _harmony.PatchAll(typeof(FocusOnHoverSuppressionPatch));
 
@@ -178,6 +180,7 @@ public partial class FsmMasterPlugin : BaseUnityPlugin
             new BepInExHotkey(toggleMinimalViewHotkey),
             graphColors,
             graphPerformance);
+        ActiveGraphOverlayForPatches = _graphOverlay;
 
         //SceneName exception handling, important for custom scenes/errors
         string sceneName = FsmSceneNaming.GetSafeSceneName(() => SceneManager.GetActiveScene().name, _log);
@@ -202,7 +205,10 @@ public partial class FsmMasterPlugin : BaseUnityPlugin
             return;
         }
 
-        InputHandler? inputHandler = GameManager.instance?.inputHandler;
+        // SilentInstance, not instance - this runs every Update() until it succeeds once (see the
+        // _uiInputUnlocked guard), and instance falls back to a FindObjectOfType search that logs
+        // "Couldn't find a Game Manager" on every call before the GameManager exists yet.
+        InputHandler? inputHandler = GameManager.SilentInstance?.inputHandler;
         if (inputHandler == null)
         {
             return;
@@ -241,6 +247,7 @@ public partial class FsmMasterPlugin : BaseUnityPlugin
 
         _graphOverlay?.Shutdown();
         _graphOverlay = null;
+        ActiveGraphOverlayForPatches = null;
         ForceCursorVisible = false;
 
         DestroyRightPanel();
@@ -329,15 +336,36 @@ public partial class FsmMasterPlugin : BaseUnityPlugin
             {
                 FsmTabState? activeTab = _tabManager?.GetActive();
                 FsmInfo? activeFsm = activeTab is { IsLive: true } ? _graphOverlay?.ResolveFsmInfo(activeTab.FsmKey) : null;
-                _rightPanel.ActiveStatePanel.Refresh(activeFsm, activeTab?.SelectedStateName, activeTab?.FsmKey);
+
+                // One-shot report of an Events-tab row click (see FsmActiveStatePanel.AddEventRow) -
+                // resolved and cleared before Refresh below so the toggled highlight is reflected in this
+                // same frame's row rebuild and the graph overlay's next DrawGraph. Toggling on searches
+                // every live FSM in the scene, not just the active tab's own (see
+                // FsmGraphOverlay.HighlightEventAcrossScene); toggling off only clears the highlight, it
+                // never closes whatever tabs that search opened.
+                if (activeTab != null && _rightPanel.ActiveStatePanel.PendingEventHighlightToggle is { } clickedEventName)
+                {
+                    _rightPanel.ActiveStatePanel.PendingEventHighlightToggle = null;
+                    if (activeTab.HighlightedEventName == clickedEventName)
+                    {
+                        _graphOverlay?.ClearEventHighlightAcrossScene(clickedEventName);
+                    }
+                    else
+                    {
+                        _graphOverlay?.HighlightEventAcrossScene(clickedEventName);
+                    }
+                }
+
+                _rightPanel.ActiveStatePanel.Refresh(activeFsm, activeTab?.SelectedStateName, activeTab?.FsmKey, activeTab?.HighlightedEventName);
 
                 // One-shot request from a transition click in the graph overlay (see
                 // FsmGraphOverlay.HandleTransitionLeftClick) - consumed and cleared here rather than left on
                 // the tab, so it doesn't re-fire on every subsequent frame this tab stays active.
                 if (activeTab?.PendingScrollActionIndex is { } pendingScrollActionIndex)
                 {
-                    _rightPanel.ActiveStatePanel.ScrollToAction(pendingScrollActionIndex);
+                    _rightPanel.ActiveStatePanel.ScrollToAction(pendingScrollActionIndex, activeTab.PendingScrollActionIsSearchMatch);
                     activeTab.PendingScrollActionIndex = null;
+                    activeTab.PendingScrollActionIsSearchMatch = false;
                 }
 
                 // Refresh's own fsm/state/subtab cache only gates rebuilding row *structure* - it must not
@@ -549,6 +577,31 @@ public partial class FsmMasterPlugin : BaseUnityPlugin
         _editManager?.ResetFsm(fsmKey);
         FsmSaveDataStore.ClearAllSavesForFsm(sceneName, fsmKey);
     }
+
+    // Same "Auto-Load Last Configuration" reapplication ApplyPersistedEditsForScene does, but for one
+    // FsmKey that just went live outside of a scene load (FsmEnabledPatch below) - that method's own
+    // scan only ever runs at Awake/OnSceneLoaded, so a clone or pooled reactivation that appears mid-scene
+    // (this feature's whole reason for existing - see FsmEnabledPatch's own comment) never got its last-
+    // chosen preset reapplied at all until now. Still restricted to fsmKeys with an open tab already, same
+    // as the scene-wide pass - see that method's own comment for why.
+    internal void TryAutoLoadForFsmKey(string fsmKey)
+    {
+        if (_editManager == null || _tabManager == null || _autoLoadConfig is not { Value: true })
+        {
+            return;
+        }
+
+        if (!_tabManager.Tabs.Any(tab => tab.FsmKey == fsmKey))
+        {
+            return;
+        }
+
+        string sceneName = FsmSceneNaming.GetSafeSceneName(() => SceneManager.GetActiveScene().name, _log);
+        foreach (FsmEditSet editSet in FsmSaveDataStore.LoadLastChosenForScene(sceneName, new[] { fsmKey }))
+        {
+            _editManager.ApplyEditSet(editSet);
+        }
+    }
 }
 
 // Hook preprocess to apply edits to inactive objects
@@ -572,11 +625,41 @@ internal static class FsmActivatedPatch
         string fsmKey = FsmIdentity.GetFsmKey(component);
 
         // Playmaker can hold a stale reference to an FSM
-        editManager.ReconcileLiveInstance(fsmKey, __instance);
+        editManager.ReconcileAndApplyLiveInstance(fsmKey, __instance);
+    }
+}
 
-        if (editManager.GetActiveEditSet(fsmKey) is { } editSet)
+// PlayMakerFSM.OnEnable (not just Fsm.Preprocess above) is what actually catches every FSM that
+// becomes live. Two separate reasons Preprocess alone isn't enough:
+//  - Pooled objects (common for enemies/projectiles in this game) get SetActive(false)'d and later
+//    reactivated without ever re-running Awake()/Preprocess(), since Unity only calls Awake() once per
+//    object's lifetime.
+//  - Fsm.preprocessed is [SerializeField] (confirmed via decompiled PlayMaker source), so Unity's
+//    Instantiate clones it verbatim from the source object - cloning an already-preprocessed template
+//    (e.g. any "Preprocessed"-bucket object) produces a clone that starts with preprocessed already
+//    true and therefore never runs Preprocess() at all, not even once.
+// OnEnable has no such gate and fires reliably regardless - the initial activation (right after
+// Preprocess, since Unity always runs Awake before OnEnable, when Preprocess does run) and every
+// subsequent pooled reuse or preprocessed-clone case alike - matching what PlayMakerFSM's own static
+// FsmList registry relies on for the same reason (see fsmList.Add(this) in its own OnEnable). Redoes
+// the same reconcile-and-apply pairing FsmActivatedPatch does above, not just the snapshot add - a
+// clone that never runs Preprocess also never registers itself into FsmEditManager's live-instance
+// tracking any other way, which otherwise means every edit against it silently no-ops (GetLiveInstances
+// returns empty).
+[HarmonyPatch(typeof(PlayMakerFSM), "OnEnable")]
+internal static class FsmEnabledPatch
+{
+    [HarmonyPostfix]
+    private static void Postfix(PlayMakerFSM __instance)
+    {
+        FsmMasterPlugin.ActiveGraphOverlayForPatches?.TryAddFsm(__instance);
+
+        if (FsmMasterPlugin.ActiveEditManagerForPatches is { } editManager && __instance.Fsm is { } fsm)
         {
-            editManager.ApplyEditSet(editSet);
+            string fsmKey = FsmIdentity.GetFsmKey(__instance);
+            editManager.ReconcileAndApplyLiveInstance(fsmKey, fsm);
+
+            FsmMasterPlugin.ActiveInstanceForPatches?.TryAutoLoadForFsmKey(fsmKey);
         }
     }
 }

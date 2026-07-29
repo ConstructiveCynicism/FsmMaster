@@ -154,6 +154,22 @@ internal static class PlayMakerFsmOps
         return true;
     }
 
+    // Splices newAction into state.Actions at index, shifting every action currently at or after that
+    // position one slot later - the arbitrary-index counterpart to AddAction (always appends) and
+    // InsertActionAfter (always relative to an existing action), for callers that need to land a new
+    // action at a caller-computed position instead.
+    public static void InsertActionAt(this FsmState state, int index, FsmStateAction newAction)
+    {
+        FsmStateAction[] actions = state.Actions;
+        index = index < 0 ? 0 : index > actions.Length ? actions.Length : index;
+        var newActions = new FsmStateAction[actions.Length + 1];
+        Array.Copy(actions, 0, newActions, 0, index);
+        newActions[index] = newAction;
+        Array.Copy(actions, index, newActions, index + 1, actions.Length - index);
+        state.Actions = newActions;
+        newAction.Init(state);
+    }
+
     public static void InsertActionAfter(this FsmStateAction action, FsmStateAction newAction)
     {
         FsmState state = action.State;

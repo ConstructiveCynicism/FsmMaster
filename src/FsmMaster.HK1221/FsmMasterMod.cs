@@ -66,6 +66,7 @@ public class FsmMaster : Mod<FsmMasterSaveSettings, FsmMasterGlobalSettings>, IM
         // lifetime - unlike FsmStateEnteredPatch, which FsmMasterDriver installs/uninstalls on demand
         // (see FsmMasterDriver.Update).
         HarmonyInstance = Harmony.CreateAndPatchAll(typeof(FsmActivatedPatch));
+        HarmonyInstance.PatchAll(typeof(FsmEnabledPatch));
         HarmonyInstance.PatchAll(typeof(ForceCursorVisiblePatch));
         HarmonyInstance.PatchAll(typeof(FocusOnHoverSuppressionPatch));
 

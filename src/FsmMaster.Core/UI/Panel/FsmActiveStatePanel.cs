@@ -1,4 +1,4 @@
-﻿// SPDX-License-Identifier: EUPL-1.2
+// SPDX-License-Identifier: EUPL-1.2
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -75,6 +75,16 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
     private const float LoopToggleWidthDesign = 70f;
     private const float DragGhostWidthDesign = 140f;
 
+    // The pinned, non-scrolling "Add New Action" box under the Actions tab - a sibling of _scrollView/
+    // _scrollbar rather than content inside them, so it never scrolls out of view (see Layout).
+    private const float AddActionBoxHeightDesign = 24f;
+    private const float AddActionArrowWidthDesign = 20f;
+    private const float AddActionAppendWidthDesign = 24f;
+
+    // Upper bound accepted by an array's editable length field (see AddArrayLengthRow) - a typed count
+    // above this is clamped rather than rejected, since the intent (grow the array) is still clear.
+    private const int MaxEditableArrayLength = 1024;
+
     private static float HeaderHeight => UICommon.ScaleHeight(HeaderHeightDesign);
     private static float SubTabButtonHeight => UICommon.ScaleHeight(SubTabButtonHeightDesign);
     private static float RowHeight => UICommon.ScaleHeight(RowHeightDesign);
@@ -95,6 +105,9 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
     private static float SeqRowGap => UICommon.ScaleHeight(SeqRowGapDesign);
     private static float LoopToggleWidth => UICommon.ScaleWidth(LoopToggleWidthDesign);
     private static float DragGhostWidth => UICommon.ScaleWidth(DragGhostWidthDesign);
+    private static float AddActionBoxHeight => UICommon.ScaleHeight(AddActionBoxHeightDesign);
+    private static float AddActionArrowWidth => UICommon.ScaleWidth(AddActionArrowWidthDesign);
+    private static float AddActionAppendWidth => UICommon.ScaleWidth(AddActionAppendWidthDesign);
 
     private enum SubTabKind
     {
@@ -108,7 +121,9 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
     private readonly FsmEditManager _editManager;
     private readonly FsmVariableTracker _tracker;
     private readonly IFsmLog _logger;
-    private readonly Action<string> _showStatus;
+    // Takes the color as well as the text: most messages here are confirmations, but a structural edit
+    // that couldn't be applied yet needs to read as a warning rather than another green "done".
+    private readonly Action<string, Color> _showStatus;
     private readonly CanvasText _header;
     private readonly CanvasToggleDot _stateHeaderDot;
     private readonly CanvasButton _actionsTab;
@@ -127,6 +142,17 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
     // exact tab just went not-live" (freeze, see Refresh) apart from "a different tab, also not live,
     // is now active" (still needs a real clear so the wrong tab's stale content doesn't linger).
     private string? _cachedTabFsmKey;
+
+    // Whichever event's Events-tab row is currently drawn Toggled - mirrors FsmTabState.HighlightedEventName
+    // (see Refresh), included in the same change-detection as _cachedStateName/_cachedSubTab so toggling
+    // the highlight rebuilds the Events tab's rows.
+    private string? _cachedHighlightedEventName;
+
+    // One-shot report of an Events-tab row click, consumed by the loader's own Update loop (mirrors
+    // PendingScrollActionIndex's producer/consumer split) - this panel has no reference to the active
+    // FsmTabState to toggle FsmTabState.HighlightedEventName itself, only whatever Refresh() was last
+    // called with.
+    public string? PendingEventHighlightToggle;
 
     // Matches the current body font size (see UICommon.DotSize) rather than an arbitrary fixed pixel
     // value, so every toggle dot in this panel reads as part of the same line of text it sits beside.
@@ -177,6 +203,52 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
     private float _actionDragGrabOffsetY;
     private readonly List<float> _actionDragHeights = new();
 
+    // ---- action blink ----
+    // Action indices to blink, the color to blink them, and the unscaled time the blink stops at. Two
+    // things arm this, both cases where the panel would otherwise appear not to have reacted:
+    //   - red, when an edit comes back deferred (FsmEditManager.MoveAction/AddAction/RemoveAction return
+    //     true) - the edit is recorded but the live action array can't change until the state is left, so
+    //     the list the user is looking at genuinely doesn't move and needs to say why rather than read as
+    //     a dropped input;
+    //   - green, for the action a search resolved to (see ScrollToAction) - the graph ring that led the
+    //     user here disappears the moment they select the state, so the answer has to reappear over here.
+    // Kept as panel state rather than on the blocks themselves because the RebuildContent that follows
+    // both cases destroys and recreates every block; BuildActionsRows re-attaches the blink to whichever
+    // new block lands on the same index. Unscaled time, so the blink still runs while the game is paused -
+    // which is exactly when someone is likely to be editing or reading the graph.
+    private readonly HashSet<int> _actionFlashIndices = new();
+    private Color _actionFlashColor;
+    private float _actionFlashUntil;
+    private const float ActionFlashDuration = 1.2f;
+    private const float ActionFlashPeriod = 0.3f;
+
+    // ---- "Add New Action" box (pinned, non-scrolling) ----
+    private readonly CanvasPanel _addActionBox;
+    private readonly CanvasTextField _addActionSearchField;
+    private readonly CanvasButton _addActionArrowButton;
+    private readonly CanvasButton _addActionAppendButton;
+    private readonly FsmActionTypePicker _addActionPicker;
+
+    // Set only by an explicit picker-row click - typing freely (without picking a row) still resolves to
+    // an addable type at commit time if the typed text exactly matches exactly one available action's
+    // DisplayName (see ResolveAddActionSelection), but doesn't populate these until/unless the user picks
+    // a row, so a half-typed ambiguous prefix never silently "sticks" to whatever it last matched.
+    private string? _addActionSelectedTypeName;
+    private string? _addActionSelectedDisplayName;
+    private string _addActionLastSearchText = "";
+
+    // ---- Actions tab insert-drag (dragging the Add box's "+" into the list to pick a position) ----
+    // Same "others slide to fill" visual as the reorder drag below, minus the "exclude the source action"
+    // step - every current block participates and slides to open a same-sized gap at the drop index,
+    // while the shared _dragGhost label follows the pointer directly since there's no existing block
+    // being dragged.
+    private bool _actionInsertDragActive;
+    private string? _actionInsertFsmKey;
+    private string? _actionInsertStateName;
+    private string? _actionInsertActionTypeName;
+    private int _actionInsertPreviewIndex;
+    private readonly List<float> _actionInsertHeights = new();
+
     // Currently-selected section block, if any - cleared (without a Selected=false, since RebuildContent
     // already destroyed the old block along with every other row) on every rebuild, since a rebuild
     // tears down and recreates every block from scratch (see RebuildContent's ClearChildren).
@@ -220,7 +292,7 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
     private readonly CanvasPanel _dragGhost;
     private readonly CanvasText _dragGhostText;
 
-    public FsmActiveStatePanel(UICommon ui, FsmEditManager editManager, FsmVariableTracker tracker, IFsmLog logger, Action<string> showStatus) : base("ActiveStatePanel")
+    public FsmActiveStatePanel(UICommon ui, FsmEditManager editManager, FsmVariableTracker tracker, IFsmLog logger, Action<string, Color> showStatus) : base("ActiveStatePanel")
     {
         _ui = ui;
         _editManager = editManager;
@@ -288,6 +360,60 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
 
         _scrollbar = Add(new CanvasScrollbar("Scrollbar", ui) { ScrollView = _scrollView });
 
+        _addActionBox = Add(new CanvasPanel("AddActionBox"));
+        CanvasImage addActionBackground = _addActionBox.Add(new CanvasImage("Background", ui) { IsBackground = true, Tint = ui.PanelBackground });
+        addActionBackground.AddBorder(ui.PanelBorder);
+
+        _addActionSearchField = _addActionBox.Add(new CanvasTextField("Search", ui));
+
+        _addActionPicker = Add(new FsmActionTypePicker(ui, _addActionBox, () => _editManager.GetAvailableActionTypes(), selection =>
+        {
+            _addActionSelectedTypeName = selection.TypeName;
+            _addActionSelectedDisplayName = selection.DisplayName;
+            _addActionSearchField.Text = selection.DisplayName;
+            _addActionLastSearchText = selection.DisplayName;
+        }));
+
+        // The picker drops down over the action list, so without this the same wheel tick scrolls both
+        // the open dropdown and the list behind it. While the pointer is inside the dropdown it's the
+        // only thing that scrolls; the moment it closes (or the pointer leaves it) the list takes the
+        // wheel back.
+        _scrollView.ScrollSuppressed = () => _addActionPicker.OwnsPointer;
+
+        _addActionArrowButton = _addActionBox.Add(new CanvasButton("Arrow", ui));
+        _addActionArrowButton.Text.Text = "v";
+        _addActionArrowButton.OnClicked += () =>
+        {
+            if (_addActionPicker.IsOpen)
+            {
+                _addActionPicker.Hide();
+            }
+            else
+            {
+                _addActionPicker.ShowAll();
+            }
+        };
+
+        // Green background with a white "+", the mirror of each action header's own red "x" delete
+        // button (see AddActionHeaderRow) - both tints pinned to the same color so the button never
+        // swaps to the shared blue toggled/normal palette, which means something else in this panel.
+        _addActionAppendButton = _addActionBox.Add(new CanvasButton("Append", ui));
+        _addActionAppendButton.NormalTint = ui.ConstructiveColor;
+        _addActionAppendButton.ToggledTint = ui.ConstructiveColor;
+        _addActionAppendButton.Tint = ui.ConstructiveColor;
+        _addActionAppendButton.Text.Text = "+";
+        _addActionAppendButton.Text.Color = Color.white;
+        _addActionAppendButton.OnClicked += () => CommitAddAction(_actionBlocks.Count);
+
+        // Dragging the append button into the list picks where the new action lands instead of always
+        // appending it at the end - see the "Actions tab insert-drag" region below. Wired from the Build()
+        // override, not here - AddEventTrigger needs its target's GameObject to already exist (see
+        // CanvasNode.AddEventTrigger), which for a node built via the normal Build() cascade (like this
+        // one - it's just a plain child added in the constructor, not force-built early) isn't true yet
+        // this early in construction.
+
+        OnUpdate += UpdateAddActionSearch;
+
         // Added last so its whole subtree renders/hit-tests on top of the scroll view and scrollbar -
         // matching the "later-added sibling renders in front" convention used throughout this codebase.
         _dragGhost = Add(new CanvasPanel("DragGhost"));
@@ -311,6 +437,19 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
     {
         Layout();
         base.Build(rootParent);
+
+        // See _addActionAppendButton's own construction-time comment - deferred until its GameObject
+        // actually exists, which the Build() cascade above just guaranteed. Wired on the search field too
+        // (not just the "+" button) so starting the insert-drag doesn't require first clicking over to the
+        // append button - a drag-move on the search field itself (its own PointerDown just focuses the
+        // field for typing, a separate gesture from BeginDrag/Drag/EndDrag) picks the same insert point.
+        _addActionAppendButton.AddEventTrigger(EventTriggerType.BeginDrag, BeginActionInsertDrag);
+        _addActionAppendButton.AddEventTrigger(EventTriggerType.Drag, DragActionInsert);
+        _addActionAppendButton.AddEventTrigger(EventTriggerType.EndDrag, EndActionInsertDrag);
+
+        _addActionSearchField.AddEventTrigger(EventTriggerType.BeginDrag, BeginActionInsertDrag);
+        _addActionSearchField.AddEventTrigger(EventTriggerType.Drag, DragActionInsert);
+        _addActionSearchField.AddEventTrigger(EventTriggerType.EndDrag, EndActionInsertDrag);
     }
 
     protected override void OnUpdateSize()
@@ -338,7 +477,13 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
         _sequencerTab.LocalPosition = new Vector2(tabWidth * 3f, tabY);
         _sequencerTab.Size = new Vector2(Size.x - tabWidth * 3f, SubTabButtonHeight);
 
-        float scrollY = tabY + SubTabButtonHeight + 4f;
+        // The Add box only makes sense (and only reserves room) on the Actions tab - every other subtab
+        // leaves the scroll view the full remaining height, same as before this box existed. It sits
+        // directly beneath the sub-tab strip, above the action list rather than below it, so it reads as
+        // part of the tab's own chrome and stays put whichever end of a long action list is scrolled to.
+        bool showAddActionBox = _activeSubTab == SubTabKind.Actions;
+        float addActionY = tabY + SubTabButtonHeight + 4f;
+        float scrollY = addActionY + (showAddActionBox ? AddActionBoxHeight + 4f : 0f);
         float scrollHeight = Mathf.Max(0f, Size.y - scrollY);
 
         // Every tab's blocks/rows reach this panel's own right edge - lining up with the tab strip's own
@@ -354,6 +499,32 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
 
         _scrollbar.LocalPosition = new Vector2(Size.x - ScrollbarWidth, scrollY);
         _scrollbar.Size = new Vector2(ScrollbarWidth, scrollHeight);
+
+        _addActionBox.ActiveSelf = showAddActionBox;
+        if (showAddActionBox)
+        {
+            _addActionBox.LocalPosition = new Vector2(0f, addActionY);
+            _addActionBox.Size = new Vector2(Size.x, AddActionBoxHeight);
+
+            float appendX = Size.x - AddActionAppendWidth;
+            float arrowX = Mathf.Max(0f, appendX - AddActionArrowWidth - 2f);
+            float searchWidth = Mathf.Max(0f, arrowX - 2f);
+
+            _addActionSearchField.LocalPosition = Vector2.zero;
+            _addActionSearchField.Size = new Vector2(searchWidth, AddActionBoxHeight);
+
+            _addActionArrowButton.LocalPosition = new Vector2(arrowX, 0f);
+            _addActionArrowButton.Size = new Vector2(AddActionArrowWidth, AddActionBoxHeight);
+
+            _addActionAppendButton.LocalPosition = new Vector2(appendX, 0f);
+            _addActionAppendButton.Size = new Vector2(AddActionAppendWidth, AddActionBoxHeight);
+
+            _addActionPicker.LocalPosition = new Vector2(0f, addActionY + AddActionBoxHeight + 2f);
+        }
+        else
+        {
+            _addActionPicker.Hide();
+        }
 
         _dragGhost.Size = new Vector2(DragGhostWidth, RowHeight);
         _dragGhostText.Size = _dragGhost.Size;
@@ -398,6 +569,11 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
 
         _activeSubTab = kind;
         UpdateSubTabToggles();
+
+        // Only the Actions tab shows the Add box, and the scroll view starts lower when it does - so the
+        // sub-tab is part of this panel's layout, not just its content, and switching tabs has to re-run
+        // Layout rather than wait for the next resize (which may never come).
+        Layout();
         _scrollView.ScrollToTop();
     }
 
@@ -424,11 +600,11 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
     // into a room containing this FSM. A large FSM's Variables/Events rows are built for the whole
     // FSM, not just one state (see BuildVariableRows/BuildEventsRows), so ClearChildren destroying
     // all of them on every disconnect was a real, avoidable per-room-transition stall.
-    public void Refresh(FsmInfo? fsm, string? stateName, string? tabFsmKey)
+    public void Refresh(FsmInfo? fsm, string? stateName, string? tabFsmKey, string? highlightedEventName = null)
     {
         if (fsm == null)
         {
-            if (tabFsmKey == _cachedTabFsmKey)
+            if (tabFsmKey == _cachedTabFsmKey && highlightedEventName == _cachedHighlightedEventName)
             {
                 return;
             }
@@ -437,12 +613,14 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
             _cachedStateName = stateName;
             _cachedSubTab = _activeSubTab;
             _cachedTabFsmKey = tabFsmKey;
+            _cachedHighlightedEventName = highlightedEventName;
 
             RebuildContent(null, stateName);
             return;
         }
 
-        if (ReferenceEquals(_cachedFsm, fsm) && _cachedStateName == stateName && _cachedSubTab == _activeSubTab)
+        if (ReferenceEquals(_cachedFsm, fsm) && _cachedStateName == stateName && _cachedSubTab == _activeSubTab
+            && _cachedHighlightedEventName == highlightedEventName)
         {
             return;
         }
@@ -451,19 +629,39 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
         _cachedStateName = stateName;
         _cachedSubTab = _activeSubTab;
         _cachedTabFsmKey = tabFsmKey;
+        _cachedHighlightedEventName = highlightedEventName;
 
         RebuildContent(fsm, stateName);
     }
 
-    // Called by FsmMasterPlugin.Update right after Refresh(), once per request, whenever a transition
+    // Called by the loader's Update loop right after Refresh(), once per request, whenever a transition
     // click in the graph overlay resolves to a specific action (see FsmTabState.PendingScrollActionIndex).
     // Forces the Actions subtab if a different one was showing - the whole point of this call is to bring
     // that action's fields into view, so a stale Events/Variables tab would defeat it.
-    public void ScrollToAction(int actionIndex)
+    //
+    // isSearchMatch means this action is what an event search was looking for, in which case it also
+    // blinks green: selecting the state took its ring off the graph (see FsmGraphOverlay's per-frame
+    // chrome pass), so this is what replaces it, and a scroll on its own is easy to miss on a state whose
+    // actions already fit on screen without moving.
+    public void ScrollToAction(int actionIndex, bool isSearchMatch)
     {
-        if (_activeSubTab != SubTabKind.Actions)
+        bool needsRebuild = _activeSubTab != SubTabKind.Actions;
+        if (needsRebuild)
         {
             SetActiveSubTab(SubTabKind.Actions);
+        }
+
+        // Armed before the rebuild, not after: BuildActionsRows is what attaches the blink to a block, so
+        // a rebuild has to follow. When the sub-tab was already Actions there'd otherwise be none, hence
+        // rebuilding for the blink's sake alone.
+        if (isSearchMatch)
+        {
+            FlashActions(_ui.SectionBlockSearchColor, null, actionIndex);
+            needsRebuild = true;
+        }
+
+        if (needsRebuild)
+        {
             RebuildContent(_cachedFsm, _cachedStateName);
             _cachedSubTab = _activeSubTab;
         }
@@ -492,6 +690,18 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
         _openSequencerBlocks.Remove(fsmKey);
         RebuildContent(_cachedFsm, _cachedStateName);
     }
+
+    // Called after an edit this panel didn't make itself - loading a saved configuration being the case
+    // that matters. Refresh() deliberately no-ops unless the (fsm, state, sub-tab) triple changed, and a
+    // load changes none of them, so rows built before it kept showing the pre-load action list until some
+    // unrelated rebuild happened to run (switching sub-tabs and back was the usual way to see the loaded
+    // list appear). Every edit made through this panel's own buttons already ends in a direct
+    // RebuildContent for exactly this reason; this is the same call for edits arriving from outside.
+    //
+    // Only the rows are rebuilt, not the cached identity - the FSM, state, and sub-tab really haven't
+    // changed, so leaving _cachedFsm/_cachedStateName/_cachedSubTab alone keeps the next Refresh() a
+    // no-op the way it should be.
+    public void RebuildAfterExternalEdit() => RebuildContent(_cachedFsm, _cachedStateName);
 
     // Called every frame regardless of whether Refresh() just rebuilt anything - see _valueRefreshers.
     public void RefreshLiveValues()
@@ -551,6 +761,15 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
         switch (_activeSubTab)
         {
             case SubTabKind.Actions:
+                // The FsmInfo this panel draws from is collected once per FSM per scene visit and cached
+                // (FsmGraphOverlay.ResolveFsmInfo), which is correct for everything except a structural
+                // action edit - AddAction/RemoveAction/MoveAction replace the live FsmState.Actions array
+                // outright, and without this the tab would keep listing whatever actions the state had
+                // when the scene loaded, so an add/delete/reorder looked like it had silently done
+                // nothing. Cheap enough to do on every rebuild (per-action-type field lists are memoized
+                // - see FsmDataCollector.GetRelevantFields) and a rebuild only happens on an actual
+                // state/tab/edit change, never per frame.
+                FsmDataCollector.RefreshStateActions(state!);
                 BuildActionsRows(content, cursor, fsmKey, state!);
                 break;
             case SubTabKind.Events:
@@ -585,6 +804,14 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
         // addressable Sequencer buttons/blocks. -1 for any action that isn't itself a Random-event
         // action (AddActionHeaderRow only reads it when isRandom is true).
         int randomActionRank = -1;
+
+        // Dropped once the blink has run its course so a much later rebuild doesn't re-attach a refresher
+        // that would only ever evaluate to "off".
+        if (Time.unscaledTime > _actionFlashUntil)
+        {
+            _actionFlashIndices.Clear();
+        }
+
         for (int actionIndex = 0; actionIndex < state.Actions.Count; actionIndex++)
         {
             FsmActionInfo action = state.Actions[actionIndex];
@@ -610,6 +837,22 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
             block.OnRightClicked += () =>
                 _editManager.SetActionEnabled(fsmKey, capturedStateName, capturedActionIndex, capturedExpectedActionTypeName, !liveAction.Enabled);
             _valueRefreshers.Add(() => block.Disabled = !liveAction.Enabled);
+
+            // Driven from the shared per-frame refresher list rather than a coroutine - this panel has no
+            // MonoBehaviour of its own to start one on, and RefreshLiveValues already runs every frame
+            // whether or not anything rebuilt. FlashColor outranks Disabled/Selected in the block's own
+            // tint, so the two refreshers can't fight each other regardless of which runs first.
+            if (_actionFlashIndices.Contains(actionIndex))
+            {
+                CanvasSectionBlock flashBlock = block;
+                Color flashColor = _actionFlashColor;
+                _valueRefreshers.Add(() =>
+                {
+                    float remaining = _actionFlashUntil - Time.unscaledTime;
+                    bool on = remaining > 0f && Mathf.Repeat(remaining, ActionFlashPeriod) > ActionFlashPeriod / 2f;
+                    flashBlock.FlashColor = on ? flashColor : (Color?)null;
+                });
+            }
             block.AddEventTrigger(EventTriggerType.BeginDrag, e => BeginActionDrag(fsmKey, capturedStateName, capturedActionIndex, e));
             block.AddEventTrigger(EventTriggerType.Drag, DragAction);
             block.AddEventTrigger(EventTriggerType.EndDrag, EndActionDrag);
@@ -722,7 +965,33 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
         // See AddActionFieldRow's own comment on why this is re-read every frame rather than captured.
         bool IsActionDisabled() => !action.Action.Enabled;
 
-        AddLabelOnlyRow(content, cursor, array.Length > 0 ? $"{arrayLabel} [{array.Length}]" : $"{arrayLabel} (empty)", labelColor ?? _ui.TextColor, FieldIndent, IsActionDisabled);
+        AddArrayLengthRow(content, cursor, arrayLabel, labelColor ?? _ui.TextColor, FieldIndent, () => array.Length, targetLength =>
+        {
+            try
+            {
+                // AddActionFieldArrayElement grows a Fsm<Type>[] field by replacing its array with a new,
+                // one-longer instance (a plain array can't grow in place), which leaves this cached
+                // FsmActionFieldInfo pointing at the old, shorter one - hence counting up from the
+                // captured length rather than re-reading it each iteration. RebuildContent re-collects
+                // the whole state's actions before drawing them (see its Actions case), so the appended
+                // rows are picked up from the live field rather than from this stale reference.
+                for (int length = array.Length; length < targetLength; length++)
+                {
+                    _editManager.AddActionFieldArrayElement(fsmKey, stateName, actionIndex, expectedActionTypeName, fieldName);
+                }
+
+                for (int length = array.Length; length > targetLength; length--)
+                {
+                    _editManager.RemoveActionFieldArrayElementAt(fsmKey, stateName, actionIndex, expectedActionTypeName, fieldName, length - 1);
+                }
+            }
+            catch (Exception e)
+            {
+                _logger.LogWarning($"[FsmMaster] Failed to resize array '{stateName}'[{actionIndex}].{fieldName}: {e.Message}");
+            }
+
+            RebuildContent(_cachedFsm, _cachedStateName);
+        }, IsActionDisabled);
 
         for (int elementIndex = 0; elementIndex < array.Length; elementIndex++)
         {
@@ -802,7 +1071,8 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
             field.Field.GetValue(action.Action) is Array refreshed && i < refreshed.Length ? refreshed.GetValue(i) : null;
     }
 
-    // ---------------- Events tab (read-only - no per-event "value" exists to attach an editor to) ----------------
+    // ---------------- Events tab (no per-event "value" - clicking a row instead requests the graph
+    // overlay highlight every state whose action sends it, see AddEventRow) ----------------
 
     private void BuildEventsRows(CanvasPanel content, RowCursor cursor, FsmInfo fsm)
     {
@@ -817,10 +1087,34 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
 
         foreach (FsmEvent fsmEvent in fsm.Fsm.Events)
         {
-            AddLabelOnlyRow(content, cursor, fsmEvent.Name, _ui.TextColor, FieldIndent);
+            AddEventRow(content, cursor, fsmEvent.Name);
         }
 
         EndBlock(block, cursor);
+    }
+
+    // Toggled reflects _cachedHighlightedEventName (set from FsmTabState.HighlightedEventName via
+    // Refresh) rather than tracking its own click state - clicking just reports the click
+    // (PendingEventHighlightToggle); the loader's Update loop decides whether that's a new highlight or
+    // a toggle-off and writes the result back onto the active tab, which the next Refresh().
+    private void AddEventRow(CanvasPanel content, RowCursor cursor, string eventName)
+    {
+        CanvasButton row = content.Add(new CanvasButton($"Row{cursor.Count++}", _ui));
+        row.Text.Text = eventName;
+        row.Text.Alignment = TextAnchor.MiddleLeft;
+        row.Text.Overflow = HorizontalWrapMode.Overflow;
+        row.LocalPosition = new Vector2(FieldIndent, cursor.Y);
+        row.Size = new Vector2(Mathf.Max(0f, _scrollView.Size.x - FieldIndent - BlockRightGap), RowHeight);
+
+        // Green rather than CanvasButton's default toggled blue - matches the graph's search ring
+        // (SearchColor), the blink on the action a search resolves to, and FsmTabStripPanel's own blink,
+        // so a search reads as the same green indicator everywhere it shows up.
+        row.ToggledTint = _ui.SuccessColor;
+        row.Toggled = eventName == _cachedHighlightedEventName;
+        row.Build();
+        row.OnClicked += () => PendingEventHighlightToggle = eventName;
+
+        cursor.Y += RowHeight;
     }
 
     // ---------------- Variables tab ----------------
@@ -883,7 +1177,30 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
             return;
         }
 
-        AddLabelOnlyRow(content, cursor, array.Length > 0 ? $"{variableName} ({array.ElementType}[{array.Length}])" : $"{variableName} (empty)", _ui.TextColor, FieldIndent);
+        AddArrayLengthRow(content, cursor, $"{variableName} ({array.ElementType})", _ui.TextColor, FieldIndent, () => array.Length, targetLength =>
+        {
+            try
+            {
+                // Counted from the starting length rather than looping until array.Length reaches the
+                // target: both calls log-and-return instead of throwing when they can't apply the change
+                // (no live instance, unsupported element type), which a length-driven loop would spin on.
+                for (int length = array.Length; length < targetLength; length++)
+                {
+                    _editManager.AddVariableArrayElement(fsmKey, variableName);
+                }
+
+                for (int length = array.Length; length > targetLength; length--)
+                {
+                    _editManager.RemoveVariableArrayElementAt(fsmKey, variableName, length - 1);
+                }
+            }
+            catch (Exception e)
+            {
+                _logger.LogWarning($"[FsmMaster] Failed to resize array '{variableName}': {e.Message}");
+            }
+
+            RebuildContent(_cachedFsm, _cachedStateName);
+        });
 
         for (int elementIndex = 0; elementIndex < array.Length; elementIndex++)
         {
@@ -1158,9 +1475,9 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
         header.Build();
 
         CanvasButton closeButton = content.Add(new CanvasButton($"Row{cursor.Count++}", _ui));
-        closeButton.NormalTint = _ui.ErrorColor;
-        closeButton.ToggledTint = _ui.ErrorColor;
-        closeButton.Tint = _ui.ErrorColor;
+        closeButton.NormalTint = _ui.DestructiveColor;
+        closeButton.ToggledTint = _ui.DestructiveColor;
+        closeButton.Tint = _ui.DestructiveColor;
         closeButton.Text.Text = "x";
         closeButton.Text.Color = Color.white;
         closeButton.LocalPosition = new Vector2(RowIndent + headerWidth + gap, cursor.Y);
@@ -1243,9 +1560,9 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
             // Added after the drag surface, so it renders/hit-tests on top - same layering
             // FsmTabStripPanel's own close-button-over-select-button uses.
             CanvasButton deleteButton = content.Add(new CanvasButton($"Row{cursor.Count++}", _ui));
-            deleteButton.NormalTint = _ui.ErrorColor;
-            deleteButton.ToggledTint = _ui.ErrorColor;
-            deleteButton.Tint = _ui.ErrorColor;
+            deleteButton.NormalTint = _ui.DestructiveColor;
+            deleteButton.ToggledTint = _ui.DestructiveColor;
+            deleteButton.Tint = _ui.DestructiveColor;
             deleteButton.Text.Text = "x";
             deleteButton.Text.Color = Color.white;
             deleteButton.LocalPosition = new Vector2(x + dragWidth + SeqRowGap, y);
@@ -1456,7 +1773,7 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
             opened.Remove((stateName, actionRank));
         }
 
-        _showStatus("Sequencer Removed");
+        _showStatus("Sequencer Removed", _ui.SuccessColor);
 
         RebuildContent(_cachedFsm, _cachedStateName);
     }
@@ -1642,14 +1959,44 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
             return;
         }
 
-        if (targetIndex != sourceIndex)
+        if (targetIndex != sourceIndex && _editManager.MoveAction(fsmKey, stateName, sourceIndex, targetIndex))
         {
-            _editManager.MoveAction(fsmKey, stateName, sourceIndex, targetIndex);
+            // The reorder is recorded, but the state is a sequence that's running right now, so its action
+            // array can't be swapped until it's next left (see FsmEditManager.RebuildStateActionsSafely).
+            // Both ends of the attempted move blink: the action that didn't move, and the slot it didn't
+            // move into.
+            FlashActions(_ui.SectionBlockBlockedColor, "WAITING ON STATE EXIT", sourceIndex, targetIndex);
         }
 
         // Unconditional, even on a same-index drop - RebuildContent is what undoes DragAction's own live
         // reposition of every block back to its real, laid-out-from-scratch position.
         RebuildContent(_cachedFsm, _cachedStateName);
+    }
+
+    // Arms the blink on the given action indices, in color, and puts message at the top of the right panel
+    // unless it's null. The caller is expected to rebuild content afterwards (every structural edit
+    // already does) - the flash set is read by BuildActionsRows, so arming it before the rebuild is what
+    // makes the new blocks pick it up. Indices are in current-array space, i.e. the same space the rows on
+    // screen are drawn in - for a deferred edit that's still the pre-edit order, precisely because the
+    // edit hasn't been applied yet.
+    private void FlashActions(Color color, string? message, params int[] actionIndices)
+    {
+        _actionFlashIndices.Clear();
+        foreach (int index in actionIndices)
+        {
+            if (index >= 0)
+            {
+                _actionFlashIndices.Add(index);
+            }
+        }
+
+        _actionFlashColor = color;
+        _actionFlashUntil = Time.unscaledTime + ActionFlashDuration;
+
+        if (message != null)
+        {
+            _showStatus(message, _ui.ErrorColor);
+        }
     }
 
     // Content-space Y (same coordinate system as every block's own LocalPosition.y) for a drag pointer
@@ -1745,6 +2092,235 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
         foreach ((CanvasNode node, Vector2 restPosition) in widgets)
         {
             node.LocalPosition = new Vector2(restPosition.x, restPosition.y + delta);
+        }
+    }
+
+    // ---- "Add New Action" box ----
+
+    // A picker-row click always wins over free-typed text (see the field's own comment); otherwise the
+    // typed text only resolves if it's an exact, unambiguous match against exactly one available action's
+    // DisplayName - a half-typed prefix with several matches (or none) resolves to nothing rather than
+    // guessing which one was meant.
+    private (string DisplayName, string TypeName)? ResolveAddActionSelection()
+    {
+        if (_addActionSelectedTypeName != null && _addActionSelectedDisplayName != null)
+        {
+            return (_addActionSelectedDisplayName, _addActionSelectedTypeName);
+        }
+
+        string text = _addActionSearchField.LiveText.Trim();
+        if (text.Length == 0)
+        {
+            return null;
+        }
+
+        (string DisplayName, string TypeName)? match = null;
+        int matchCount = 0;
+        foreach ((string displayName, string typeName) in _editManager.GetAvailableActionTypes())
+        {
+            if (string.Equals(displayName, text, StringComparison.OrdinalIgnoreCase))
+            {
+                match = (displayName, typeName);
+                matchCount++;
+            }
+        }
+
+        return matchCount == 1 ? match : null;
+    }
+
+    private void CommitAddAction(int index)
+    {
+        if (_cachedFsm?.Component == null || _cachedStateName == null)
+        {
+            return;
+        }
+
+        (string DisplayName, string TypeName)? selection = ResolveAddActionSelection();
+        if (selection == null)
+        {
+            _showStatus("Pick An Action Type First", _ui.ErrorColor);
+            return;
+        }
+
+        string fsmKey = FsmIdentity.GetFsmKey(_cachedFsm.Component);
+        if (_editManager.AddAction(fsmKey, _cachedStateName, index, selection.Value.TypeName))
+        {
+            // Recorded, but the running sequence state won't take the new array until it's left - blink
+            // the neighbours the insert would have landed between so it's clear where it's queued up.
+            FlashActions(_ui.SectionBlockBlockedColor, "WAITING ON STATE EXIT", index - 1, index);
+        }
+        else
+        {
+            _showStatus("Action Added", _ui.SuccessColor);
+        }
+
+        _addActionSelectedTypeName = null;
+        _addActionSelectedDisplayName = null;
+        _addActionSearchField.Text = "";
+        _addActionLastSearchText = "";
+        _addActionPicker.Hide();
+
+        RebuildContent(_cachedFsm, _cachedStateName);
+    }
+
+    // Polled every frame (CanvasTextField has no "changed" event, only OnSubmit on Enter/click-away - see
+    // its own header comment) rather than only on submit, so the results dropdown narrows live as the
+    // user types instead of only after they finish. A no-op unless the text actually changed since last
+    // frame, and only shows the dropdown while the field is genuinely focused, so switching tabs or
+    // clicking elsewhere doesn't keep reopening it.
+    private void UpdateAddActionSearch()
+    {
+        if (_activeSubTab != SubTabKind.Actions)
+        {
+            return;
+        }
+
+        string text = _addActionSearchField.LiveText;
+        if (text == _addActionLastSearchText)
+        {
+            return;
+        }
+
+        _addActionLastSearchText = text;
+
+        // Typing away from a previously picked row's exact display name drops that selection - free
+        // typing should re-resolve at commit time (see ResolveAddActionSelection), not silently keep
+        // targeting whatever the user picked before they started editing the text again.
+        if (_addActionSelectedDisplayName != null && text != _addActionSelectedDisplayName)
+        {
+            _addActionSelectedTypeName = null;
+            _addActionSelectedDisplayName = null;
+        }
+
+        if (_addActionSearchField.IsFocused())
+        {
+            _addActionPicker.ShowFiltered(text);
+        }
+    }
+
+    // ---- Actions tab insert-drag (dragging the Add box's "+" into the list) ----
+
+    private void BeginActionInsertDrag(PointerEventData e)
+    {
+        if (_cachedFsm?.Component == null || _cachedStateName == null)
+        {
+            return;
+        }
+
+        (string DisplayName, string TypeName)? selection = ResolveAddActionSelection();
+        if (selection == null)
+        {
+            _showStatus("Pick An Action Type First", _ui.ErrorColor);
+            return;
+        }
+
+        _actionInsertDragActive = true;
+        _actionInsertFsmKey = FsmIdentity.GetFsmKey(_cachedFsm.Component);
+        _actionInsertStateName = _cachedStateName;
+        _actionInsertActionTypeName = selection.Value.TypeName;
+        _actionInsertPreviewIndex = _actionBlocks.Count;
+
+        _actionInsertHeights.Clear();
+        for (int i = 0; i < _actionBlocks.Count; i++)
+        {
+            _actionInsertHeights.Add(_actionBlocks[i].Size.y);
+        }
+
+        ShowDragGhost(selection.Value.DisplayName, e);
+    }
+
+    private void DragActionInsert(PointerEventData e)
+    {
+        if (!_actionInsertDragActive)
+        {
+            return;
+        }
+
+        MoveDragGhost(e);
+
+        float pointerContentY = ScreenToContentY(e.position);
+        _actionInsertPreviewIndex = ComputeActionInsertDropIndex(pointerContentY);
+        ReflowActionBlocksForInsertDrag();
+
+        _scrollView.ScrollToShow(pointerContentY, RowHeight);
+    }
+
+    private void EndActionInsertDrag(PointerEventData e)
+    {
+        bool wasActive = _actionInsertDragActive;
+        string? fsmKey = _actionInsertFsmKey;
+        string? stateName = _actionInsertStateName;
+        string? actionTypeName = _actionInsertActionTypeName;
+        int dropIndex = _actionInsertPreviewIndex;
+
+        _actionInsertDragActive = false;
+        _actionInsertFsmKey = null;
+        _actionInsertStateName = null;
+        _actionInsertActionTypeName = null;
+        _actionInsertHeights.Clear();
+        _dragGhost.ActiveSelf = false;
+
+        if (!wasActive || fsmKey == null || stateName == null || actionTypeName == null)
+        {
+            return;
+        }
+
+        if (_editManager.AddAction(fsmKey, stateName, dropIndex, actionTypeName))
+        {
+            FlashActions(_ui.SectionBlockBlockedColor, "WAITING ON STATE EXIT", dropIndex - 1, dropIndex);
+        }
+        else
+        {
+            _showStatus("Action Added", _ui.SuccessColor);
+        }
+
+        _addActionSelectedTypeName = null;
+        _addActionSelectedDisplayName = null;
+        _addActionSearchField.Text = "";
+        _addActionLastSearchText = "";
+        _addActionPicker.Hide();
+
+        RebuildContent(_cachedFsm, _cachedStateName);
+    }
+
+    // Same "compare against each candidate slot's own midpoint" approach as ComputeActionDropIndex above,
+    // minus the "exclude the source" step - every current block participates, since there's no existing
+    // block being dragged here, just a new one about to be inserted.
+    private int ComputeActionInsertDropIndex(float pointerContentY)
+    {
+        float y = 0f;
+        int index = 0;
+        for (int i = 0; i < _actionInsertHeights.Count; i++)
+        {
+            float height = _actionInsertHeights[i];
+            if (pointerContentY < y + height / 2f)
+            {
+                return index;
+            }
+
+            y += height + BlockGap;
+            index++;
+        }
+
+        return index;
+    }
+
+    // Same "pack tightly, leave a gap at the preview index" reflow as ReflowActionBlocksForDrag above,
+    // minus the "dragged block follows the pointer" step - nothing here is an existing block, so every
+    // block just packs around the reserved gap; the shared _dragGhost label is what actually follows the
+    // pointer (see DragActionInsert).
+    private void ReflowActionBlocksForInsertDrag()
+    {
+        float y = 0f;
+        for (int i = 0; i < _actionInsertHeights.Count; i++)
+        {
+            if (i == _actionInsertPreviewIndex)
+            {
+                y += RowHeight + BlockGap;
+            }
+
+            MoveActionGroup(i, y);
+            y += _actionInsertHeights[i] + BlockGap;
         }
     }
 
@@ -1884,15 +2460,16 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
         // keeps TypeBadgeColor's normal teal, exactly as every other section header does.
         Color HeaderColor() => action.Action.Enabled ? _ui.TypeBadgeColor : _ui.ActionNameColor;
 
-        if (!isRandom)
-        {
-            AddSectionHeaderRow(content, cursor, action.ActionType.Name, RowIndent, HeaderColor);
-            return;
-        }
-
         float gap = UICommon.ScaleWidth(4f);
         float available = Mathf.Max(0f, _scrollView.Size.x - RowIndent - BlockRightGap);
-        float headerWidth = Mathf.Max(0f, available - SequencerButtonWidth - gap);
+
+        // Every action's header row reserves a small "x" delete button on its own right edge (same
+        // styling as BuildSequencerBlock's own close button) - a Random-event-family action additionally
+        // reserves its Sequencer button just to the left of that, matching the layout this method already
+        // had before delete existed.
+        float headerWidth = isRandom
+            ? Mathf.Max(0f, available - SequencerButtonWidth - gap - CloseButtonSize - gap)
+            : Mathf.Max(0f, available - CloseButtonSize - gap);
 
         CanvasText header = content.Add(new CanvasText($"Row{cursor.Count++}", _ui));
         header.Text = action.ActionType.Name;
@@ -1904,6 +2481,35 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
         header.Size = new Vector2(headerWidth, HeaderRowHeight);
         header.Build();
         _valueRefreshers.Add(() => header.Color = HeaderColor());
+
+        CanvasButton deleteButton = content.Add(new CanvasButton($"Row{cursor.Count++}", _ui));
+        deleteButton.NormalTint = _ui.DestructiveColor;
+        deleteButton.ToggledTint = _ui.DestructiveColor;
+        deleteButton.Tint = _ui.DestructiveColor;
+        deleteButton.Text.Text = "x";
+        deleteButton.Text.Color = Color.white;
+        deleteButton.LocalPosition = new Vector2(RowIndent + available - CloseButtonSize, cursor.Y);
+        deleteButton.Size = new Vector2(CloseButtonSize, HeaderRowHeight);
+        deleteButton.Build();
+        string capturedDeleteTypeName = action.ActionType.Name;
+        int capturedDeleteActionIndex = actionIndex;
+        deleteButton.OnClicked += () =>
+        {
+            if (_editManager.RemoveAction(fsmKey, stateName, capturedDeleteActionIndex, capturedDeleteTypeName))
+            {
+                // Recorded, but the running sequence state keeps this action until it's next left - blink
+                // the action that's still there rather than let the delete look like it did nothing.
+                FlashActions(_ui.SectionBlockBlockedColor, "WAITING ON STATE EXIT", capturedDeleteActionIndex);
+            }
+
+            RebuildContent(_cachedFsm, _cachedStateName);
+        };
+
+        if (!isRandom)
+        {
+            cursor.Y += HeaderRowHeight;
+            return;
+        }
 
         CanvasButton sequencerButton = content.Add(new CanvasButton($"Row{cursor.Count++}", _ui));
         sequencerButton.Text.Text = "Sequencer";
@@ -1960,7 +2566,7 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
         // (not just re-revealing one that was already open) counts as "inserting a sequencer."
         if (opened.Add((stateName, actionRank)))
         {
-            _showStatus("Sequencer Added");
+            _showStatus("Sequencer Added", _ui.SuccessColor);
         }
 
         SetActiveSubTab(SubTabKind.Sequencer);
@@ -2051,6 +2657,77 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
         line.Build();
 
         cursor.Y += ArraySeparatorHeight + ArraySeparatorGap;
+    }
+
+    // An array's own name label, with its element count as an editable field in the value column (the
+    // same input box every other editable row uses - see AddTextFieldRow) - the "Add new elements to
+    // existing arrays" feature's entry point. Submitting a count grows or shrinks the array by the
+    // difference; onSetLength is expected to call FsmEditManager's Add/RemoveVariableArrayElement(At) or
+    // Add/RemoveActionFieldArrayElement(At) once per element of that difference and then RebuildContent -
+    // changing the element count can't be reflected via a _valueRefreshers update alone the way an
+    // in-place value edit can. Rebuilding from inside a submit handler is the same thing the Sequencer
+    // block's loop-count field does (see SubmitLoopCount).
+    private void AddArrayLengthRow(CanvasPanel content, RowCursor cursor, string label, Color labelColor, float indent, Func<int> readLength, Action<int> onSetLength, Func<bool>? isDisabled = null)
+    {
+        (float labelWidth, float valueX, float valueWidth) = ComputeColumns(indent);
+
+        CanvasText labelText = content.Add(new CanvasText($"Row{cursor.Count++}", _ui));
+        labelText.Text = label;
+        labelText.Color = isDisabled != null && isDisabled() ? _ui.ActionDisabledTextColor : labelColor;
+        labelText.Overflow = HorizontalWrapMode.Overflow;
+        labelText.LocalPosition = new Vector2(indent, cursor.Y);
+        labelText.Size = new Vector2(labelWidth, RowHeight);
+        labelText.Build();
+
+        bool startsDisabled = isDisabled != null && isDisabled();
+        CanvasImage background = content.Add(new CanvasImage($"Row{cursor.Count++}", _ui) { Tint = startsDisabled ? _ui.ActionDisabledFieldBackgroundColor : _ui.ButtonNormal });
+        background.LocalPosition = new Vector2(valueX, cursor.Y);
+        background.Size = new Vector2(valueWidth, RowHeight);
+        background.AddBorder(_ui.PanelBorder);
+        background.Build();
+
+        CanvasTextField lengthField = content.Add(new CanvasTextField($"Row{cursor.Count++}", _ui));
+        lengthField.Text = readLength().ToString(CultureInfo.InvariantCulture);
+        lengthField.Color = startsDisabled ? _ui.ActionDisabledTextColor : _ui.NumericValueColor;
+        lengthField.Overflow = HorizontalWrapMode.Overflow;
+        lengthField.LocalPosition = new Vector2(valueX + 3f, cursor.Y);
+        lengthField.Size = new Vector2(Mathf.Max(0f, valueWidth - 6f), RowHeight);
+        lengthField.Build();
+        lengthField.OnSubmit += text =>
+        {
+            // Unparseable/negative input is redisplayed as the current count rather than clamped to 0 -
+            // a typo shouldn't silently empty an array. Plain Text setter, not UpdateDefaultText, for the
+            // reason given in AddTextFieldRow.
+            if (!int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out int target) || target < 0)
+            {
+                lengthField.Text = readLength().ToString(CultureInfo.InvariantCulture);
+                return;
+            }
+
+            // Every element is appended one at a time, each append reallocating the whole array, so a
+            // mistyped extra digit would otherwise stall the game mid-frame growing an array nothing can
+            // meaningfully use anyway.
+            if (target > MaxEditableArrayLength)
+            {
+                target = MaxEditableArrayLength;
+            }
+
+            onSetLength(target);
+        };
+
+        _valueRefreshers.Add(() => lengthField.UpdateDefaultText(readLength().ToString(CultureInfo.InvariantCulture)));
+        if (isDisabled != null)
+        {
+            _valueRefreshers.Add(() =>
+            {
+                bool disabled = isDisabled();
+                labelText.Color = disabled ? _ui.ActionDisabledTextColor : labelColor;
+                background.Tint = disabled ? _ui.ActionDisabledFieldBackgroundColor : _ui.ButtonNormal;
+                lengthField.Color = disabled ? _ui.ActionDisabledTextColor : _ui.NumericValueColor;
+            });
+        }
+
+        cursor.Y += RowHeight;
     }
 
     // isDisabled, when given, is re-read every frame via _valueRefreshers (see AddActionFieldRow/

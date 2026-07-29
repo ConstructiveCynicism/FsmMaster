@@ -111,7 +111,7 @@ internal sealed class FsmRightPanel : CanvasPanel
         // overlay is on. Added after _dragSurface (built above) so it renders/hit-tests on top of it -
         // otherwise the drag surface's own full-title-bar-width hit area would swallow the click.
         _closeAllButton = Add(new CanvasButton("CloseAllButton", ui));
-        _closeAllButton.Tint = ui.ErrorColor;
+        _closeAllButton.Tint = ui.DestructiveColor;
         _closeAllButton.Text.Text = "x";
         _closeAllButton.Text.Color = Color.white;
         _closeAllButton.OnClicked += () => onCloseAll();
@@ -155,7 +155,7 @@ internal sealed class FsmRightPanel : CanvasPanel
         TabStrip = Add(new FsmTabStripPanel(ui, tabManager));
         LayoutTabStrip();
 
-        ActiveStatePanel = Add(new FsmActiveStatePanel(ui, editManager, tracker, logger, msg => ShowStatus(msg, _ui.SuccessColor)));
+        ActiveStatePanel = Add(new FsmActiveStatePanel(ui, editManager, tracker, logger, (msg, color) => ShowStatus(msg, color)));
         LayoutActiveStatePanel();
 
         // Added last so it renders/hit-tests on top of the tab strip and active-state panel below it
@@ -330,6 +330,13 @@ internal sealed class FsmRightPanel : CanvasPanel
             }
 
             editManager.ApplyEditSet(editSet);
+
+            // The rows currently on screen were built from the pre-load action list and nothing about the
+            // panel's own selection changed, so without this the loaded configuration stays invisible
+            // until something else forces a rebuild. Structural edits are what make this obvious - a
+            // field override reads its value live every frame and updates itself, but an added, removed,
+            // or reordered action only exists as a row that has to be rebuilt.
+            ActiveStatePanel.RebuildAfterExternalEdit();
             FsmSaveDataStore.SetLastChosenSaveName(sceneName, fsmKey, saveName);
             logger.LogInfo($"[FsmMaster] Loaded '{saveName}' for '{fsmKey}' in scene '{sceneName}' from '{filePath}'.");
             ShowStatus("Config Loaded", _ui.SuccessColor);

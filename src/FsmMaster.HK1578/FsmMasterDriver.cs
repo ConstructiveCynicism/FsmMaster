@@ -26,6 +26,11 @@ internal class FsmMasterDriver : MonoBehaviour
 
     internal FsmEditManager? EditManager { get; private set; }
 
+    // Read by FsmActivationPatches.OnFsmPreprocess (a static hook, which can't reach an instance's own
+    // fields) to add a newly-activated FSM to the live snapshot the moment it Preprocesses - see
+    // FsmGraphOverlay.TryAddFsm's own comment.
+    internal FsmGraphOverlay? GraphOverlay => _graphOverlay;
+
     private IFsmLog? _log;
     private FsmVariableTracker? _variableTracker;
     private FsmTabManager? _tabManager;
@@ -172,15 +177,36 @@ internal class FsmMasterDriver : MonoBehaviour
             {
                 FsmTabState? activeTab = _tabManager?.GetActive();
                 FsmInfo? activeFsm = activeTab is { IsLive: true } ? _graphOverlay?.ResolveFsmInfo(activeTab.FsmKey) : null;
-                _rightPanel.ActiveStatePanel.Refresh(activeFsm, activeTab?.SelectedStateName, activeTab?.FsmKey);
+
+                // One-shot report of an Events-tab row click (see FsmActiveStatePanel.AddEventRow) -
+                // resolved and cleared before Refresh below so the toggled highlight is reflected in this
+                // same frame's row rebuild and the graph overlay's next DrawGraph. Toggling on searches
+                // every live FSM in the scene, not just the active tab's own (see
+                // FsmGraphOverlay.HighlightEventAcrossScene); toggling off only clears the highlight, it
+                // never closes whatever tabs that search opened.
+                if (activeTab != null && _rightPanel.ActiveStatePanel.PendingEventHighlightToggle is { } clickedEventName)
+                {
+                    _rightPanel.ActiveStatePanel.PendingEventHighlightToggle = null;
+                    if (activeTab.HighlightedEventName == clickedEventName)
+                    {
+                        _graphOverlay?.ClearEventHighlightAcrossScene(clickedEventName);
+                    }
+                    else
+                    {
+                        _graphOverlay?.HighlightEventAcrossScene(clickedEventName);
+                    }
+                }
+
+                _rightPanel.ActiveStatePanel.Refresh(activeFsm, activeTab?.SelectedStateName, activeTab?.FsmKey, activeTab?.HighlightedEventName);
 
                 // One-shot request from a transition click in the graph overlay - consumed and cleared here
                 // rather than left on the tab, so it doesn't re-fire on every subsequent frame this tab
                 // stays active.
                 if (activeTab?.PendingScrollActionIndex is { } pendingScrollActionIndex)
                 {
-                    _rightPanel.ActiveStatePanel.ScrollToAction(pendingScrollActionIndex);
+                    _rightPanel.ActiveStatePanel.ScrollToAction(pendingScrollActionIndex, activeTab.PendingScrollActionIsSearchMatch);
                     activeTab.PendingScrollActionIndex = null;
+                    activeTab.PendingScrollActionIsSearchMatch = false;
                 }
 
                 // Refresh's own fsm/state/subtab cache only gates rebuilding row *structure* - it must not
@@ -471,5 +497,40 @@ internal class FsmMasterDriver : MonoBehaviour
         }
 
         return groups;
+    }
+
+    // Same "Auto-Load Last Configuration" reapplication ApplyPersistedEditsForScene does above, but for
+    // one FsmKey that just went live outside of a scene load (OnFsmEnable) - that method's own scan only
+    // ever runs at Awake/OnSceneLoaded, so a clone or pooled reactivation that appears mid-scene (this
+    // feature's whole reason for existing - see OnFsmEnable's own comment in FsmActivationPatches.cs)
+    // never got its last-chosen preset reapplied at all until now. Still restricted to fsmKeys with an
+    // open tab already, same as the scene-wide pass above - see that method's own comment for why.
+    internal void TryAutoLoadForFsmKey(string fsmKey)
+    {
+        if (EditManager == null || _tabManager == null || _settings is not { AutoLoadLastConfiguration: true })
+        {
+            return;
+        }
+
+        bool hasOpenTab = false;
+        foreach (FsmTabState tab in _tabManager.Tabs)
+        {
+            if (tab.FsmKey == fsmKey)
+            {
+                hasOpenTab = true;
+                break;
+            }
+        }
+
+        if (!hasOpenTab)
+        {
+            return;
+        }
+
+        string sceneName = FsmSceneNaming.GetSafeSceneName(() => UnityEngine.SceneManagement.SceneManager.GetActiveScene().name, _log);
+        foreach (FsmEditSet editSet in FsmSaveDataStore.LoadLastChosenForScene(sceneName, new List<string> { fsmKey }))
+        {
+            EditManager.ApplyEditSet(editSet);
+        }
     }
 }

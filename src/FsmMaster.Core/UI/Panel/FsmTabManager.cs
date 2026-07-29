@@ -30,12 +30,36 @@ internal sealed class FsmTabManager
             if (_tabs[i].FsmKey == fsmKey)
             {
                 ActiveTabIndex = i;
+                _tabs[i].EventHighlightBlink = false;
                 return _tabs[i];
             }
         }
 
         FsmTabState tab = AddTab(fsm, fsmKey);
         ActiveTabIndex = _tabs.Count - 1;
+        return tab;
+    }
+
+    // Opens (or returns the already-open) tab for one FSM without stealing focus, unless nothing was
+    // active yet - same non-stealing semantics as EnsureOpen below, but returns the tab so a caller can
+    // decorate it further. Used by FsmGraphOverlay.HighlightEventAcrossScene to open a tab for every live
+    // FSM that sends a clicked event, without yanking focus away from whichever tab the player already
+    // had active.
+    public FsmTabState EnsureOpenReturning(FsmIdentityInfo fsm)
+    {
+        string fsmKey = FsmIdentity.GetFsmKey(fsm.Component);
+        FsmTabState? existing = _tabs.Find(tab => tab.FsmKey == fsmKey);
+        if (existing != null)
+        {
+            return existing;
+        }
+
+        FsmTabState tab = AddTab(fsm, fsmKey);
+        if (ActiveTabIndex < 0)
+        {
+            ActiveTabIndex = _tabs.Count - 1;
+        }
+
         return tab;
     }
 
@@ -86,6 +110,7 @@ internal sealed class FsmTabManager
         if (index >= 0)
         {
             ActiveTabIndex = index;
+            tab.EventHighlightBlink = false;
         }
     }
 

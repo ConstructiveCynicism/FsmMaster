@@ -34,6 +34,13 @@ public interface IFsmGraphColorConfig
 
     IFsmConfigValue<Color> SelectedStateColor { get; }
 
+    // Outer node ring drawn on every state a search matched - currently the Events-tab / global
+    // pseudo-node "who sends this event" search, see FsmGraphOverlay's _highlightedEventName/
+    // _searchMatchStateNames. Deliberately its own entry rather than reusing SelectedStateColor: the
+    // ring is what leads the user to a state, and it clears the moment they select that state, so the
+    // two must read as visually distinct.
+    IFsmConfigValue<Color> SearchColor { get; }
+
     IFsmConfigValue<Color> DisabledOutlineColor { get; }
 
     IFsmConfigValue<Color> DisabledTitleTextColor { get; }
