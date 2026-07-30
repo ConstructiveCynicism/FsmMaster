@@ -48,6 +48,12 @@ internal sealed class UICommon
     public Color StringValueColor { get; } = new(210f / 255f, 160f / 255f, 120f / 255f, 1f);
     public Color ReadOnlyColor { get; } = new(140f / 255f, 140f / 255f, 145f / 255f, 0.75f);
 
+    // The "(VariableName)" tag drawn at the right end of an action field's value line when that field
+    // reads one of the FSM's own named variables (FsmActiveStatePanel.AddVariableReferenceOverlay) - a
+    // muted violet, deliberately not any of the per-type value colors above, since it labels where the
+    // value beside it comes from rather than being part of the value itself.
+    public Color VariableReferenceColor { get; } = new(185f / 255f, 155f / 255f, 220f / 255f, 1f);
+
     // Everything below this point is FsmActiveStatePanel's right-click-disabled-action look
     // (FsmEditManager.SetActionEnabled) - applied ONLY to a disabled action's own header/rows, never to
     // an enabled action or to the Variables tab, which keep the normal palette above untouched.
@@ -107,9 +113,14 @@ internal sealed class UICommon
     // drawn on top of it.
     public Color SectionBlockBlockedColor { get; } = new(96f / 255f, 44f / 255f, 48f / 255f, 0.9f);
 
-    // An action block blinked to point out that this is the action a search was looking for. Green to
-    // match the graph's own default search ring, and muted to the same degree as the blocked red above
-    // for the same reason - it's a background with text on it, not a label.
+    // The single green every part of an event search marks with: a matched state's pulsing body on the
+    // graph (IFsmGraphColorConfig.SearchBackgroundColor's default is this same value), the select button
+    // of a tab a search opened, and the action block below. Dark and muted rather than a bright green
+    // because in all three places it's a background carrying text, not a label.
+    public Color SearchHighlightColor { get; } = new(44f / 255f, 92f / 255f, 52f / 255f, 1f);
+
+    // An action block pulsed to point out that this is the action a search was looking for - the same
+    // green, at the alpha the blocked red above uses, since both sit behind the same rows.
     public Color SectionBlockSearchColor { get; } = new(44f / 255f, 92f / 255f, 52f / 255f, 0.9f);
 
     // Label color for an action field PlayMaker never serializes/shows in its own editor (private
@@ -155,6 +166,11 @@ internal sealed class UICommon
         SolidSprite.hideFlags = HideFlags.HideAndDontSave;
 
         (DotFilledTexture, DotFilledSprite, DotRingTexture, DotRingSprite) = CreateDotSprites();
+
+        // The six owned UnityEngine.Objects: the solid texture/sprite pair above and the two dot
+        // texture/sprite pairs just created. Counted as one group since they are created and destroyed
+        // together; Destroy below decrements each individually.
+        LeakCounters.UiCommonObjectsCreated += 6;
 
         // Unity's own built-in font, guaranteed present in every player regardless of what fonts the
         // host game ships - safer than guessing which of Silksong's own loaded font asset names to
@@ -235,31 +251,37 @@ internal sealed class UICommon
         if (SolidSprite != null)
         {
             Object.Destroy(SolidSprite);
+            LeakCounters.UiCommonObjectsDestroyed++;
         }
 
         if (SolidTexture != null)
         {
             Object.Destroy(SolidTexture);
+            LeakCounters.UiCommonObjectsDestroyed++;
         }
 
         if (DotFilledSprite != null)
         {
             Object.Destroy(DotFilledSprite);
+            LeakCounters.UiCommonObjectsDestroyed++;
         }
 
         if (DotFilledTexture != null)
         {
             Object.Destroy(DotFilledTexture);
+            LeakCounters.UiCommonObjectsDestroyed++;
         }
 
         if (DotRingSprite != null)
         {
             Object.Destroy(DotRingSprite);
+            LeakCounters.UiCommonObjectsDestroyed++;
         }
 
         if (DotRingTexture != null)
         {
             Object.Destroy(DotRingTexture);
+            LeakCounters.UiCommonObjectsDestroyed++;
         }
     }
 }

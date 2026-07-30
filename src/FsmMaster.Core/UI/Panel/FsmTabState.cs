@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: EUPL-1.2
+using System.Collections.Generic;
 using HutongGames.PlayMaker;
 using UnityEngine;
 
@@ -65,4 +66,26 @@ internal sealed class FsmTabState
     // Never causes the tab itself to close; only the animation and (via ClearEventHighlightAcrossScene)
     // the event ring stop.
     public bool EventHighlightBlink;
+
+    // States on this tab the player has already selected during the current search - permanently retired
+    // from the search highlight, not merely suppressed while they stay selected. The highlight marks
+    // matches the player hasn't looked at yet, so once one has been opened it should stay quiet even
+    // after they move on to another state; without this the whole set relights the moment the selection
+    // moves, since FsmGraphOverlay rebuilds its match list from the FSM's own actions every frame.
+    // Emptied whenever HighlightedEventName changes, so a fresh search starts with every match live again.
+    public readonly HashSet<string> VisitedSearchMatches = new();
+
+    // Name of the event this tab searched for whose scan finished having matched nothing, or null. Set
+    // only on the tab the search was started from, and alongside HighlightedEventName rather than
+    // instead of it - an empty search stays armed and its pseudo-node stays selected exactly like a
+    // successful one, this only adds the report that nothing came back. FsmGraphOverlay flashes that
+    // pseudo-node's fill in SearchNoResultColor a few times, starting at NoResultBlinkStartTime, then
+    // leaves it looking like any other selected pseudo-node. Cleared by anything that supersedes the
+    // answer: starting another search, selecting a state, or toggling the event off.
+    public string? NoResultEventName;
+
+    // Time.unscaledTime at which NoResultEventName was set - the flash is a fixed number of pulses from
+    // this point (see FsmGraphOverlay.NoResultBlinkCount), not a permanent animation, so it reads as the
+    // search reporting back rather than as a persistent error state on the graph.
+    public float NoResultBlinkStartTime;
 }

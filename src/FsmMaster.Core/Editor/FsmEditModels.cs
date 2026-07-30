@@ -26,13 +26,16 @@ internal sealed class SceneEdits
 internal sealed class FsmEditSet
 {
     public string FsmKey = "";
+    public List<VariableAddition> VariableAdditions = new();
     public List<VariableOverride> VariableOverrides = new();
     public List<ActionFieldOverride> ActionFieldOverrides = new();
+    public List<ActionFieldBinding> ActionFieldBindings = new();
     public List<ActionEnabledOverride> ActionEnabledOverrides = new();
     public List<ActionReorder> ActionReorders = new();
     public List<ActionStructureOp> ActionStructureOps = new();
     public List<string> DisabledStates = new();
     public List<TransitionRetarget> TransitionRetargets = new();
+    public List<GlobalEventAddition> GlobalEventAdditions = new();
     public List<SequencerOverride> SequencerOverrides = new();
 
     // True once every override list has been emptied out again (EnableState/EnableTransition/
@@ -40,14 +43,33 @@ internal sealed class FsmEditSet
     // its _activeEdits entry once this goes true, rather than leaving a stale empty set that would keep
     // reporting this FsmKey as "edited" (GetEditedFsmKeys) forever.
     public bool IsEmpty =>
-        VariableOverrides.Count == 0
+        VariableAdditions.Count == 0
+        && VariableOverrides.Count == 0
         && ActionFieldOverrides.Count == 0
+        && ActionFieldBindings.Count == 0
         && ActionEnabledOverrides.Count == 0
         && ActionReorders.Count == 0
         && ActionStructureOps.Count == 0
         && DisabledStates.Count == 0
         && TransitionRetargets.Count == 0
+        && GlobalEventAdditions.Count == 0
         && SequencerOverrides.Count == 0;
+}
+
+// A brand-new variable FsmMaster declared on an FSM that never had one, so actions can be re-pointed at it
+// (see ActionFieldBinding) or its value driven by hand. Kept separate from VariableOverride for the same
+// reason GlobalEventAddition is kept separate from TransitionRetarget: an override edits a value that was
+// already there and can be undone by writing the old one back, while this has no original at all, so
+// reverting it means deleting the variable outright (see FsmPristineSnapshot.AddedVariables).
+//
+// A rename rewrites Name in place rather than being recorded as its own edit - an added variable's name is
+// only ever FsmMaster's own choice, so there's no original name for a reset to restore. Every other edit
+// that addresses the variable by name is rewritten alongside it (see FsmEditManager.RenameVariable).
+[Serializable]
+internal sealed class VariableAddition
+{
+    public string VariableType = "";
+    public string Name = "";
 }
 
 // A live-edited value for a single FSM variable (or one array element of it).
@@ -77,6 +99,34 @@ internal sealed class ActionFieldOverride
     // raw primitive array or an Array-typed FsmVariable, which is a distinct, variable-only shape).
     public int ArrayIndex = -1;
     public string StringValue = "";
+}
+
+// Which of the FSM's own named variables a single action field (or one element of an array-typed one)
+// reads and writes through - the "reference a variable instead of holding a value" choice PlayMaker's own
+// editor exposes per parameter, as opposed to ActionFieldOverride's "what value does this field hold".
+// Kept separate because the two aren't the same kind of change: a referencing field IS the FSM's variable
+// object (see FsmDataCollector.DescribeBinding), so re-pointing one replaces the object the field holds
+// rather than writing a value into it, which no string-valued ActionFieldOverride could express.
+[Serializable]
+internal sealed class ActionFieldBinding
+{
+    public string StateName = "";
+    public int ActionIndex;
+    public string ExpectedActionTypeName = "";
+    public string FieldName = "";
+
+    // -1 = the field itself; >= 0 = this one element of a Fsm<Type>[]-typed field, same convention as
+    // ActionFieldOverride.ArrayIndex. An action with one element per tested variable (BoolTestMulti and
+    // friends) references a different variable from each element, so elements need addressing separately.
+    public int ArrayIndex = -1;
+
+    // The variable to reference; "" = reference nothing and hold LiteralValue inline instead.
+    public string VariableName = "";
+
+    // The inline value the field holds while VariableName is "" - carried so dropping a reference leaves
+    // the field holding the value it was last showing rather than its type's default. Ignored whenever
+    // VariableName names a variable, since the variable owns the value then.
+    public string LiteralValue = "";
 }
 
 // A live-edited Enabled flag for a single state's action - separate from ActionFieldOverride because
@@ -156,6 +206,20 @@ internal sealed class TransitionRetarget
     // drag-onto-an-existing-event-node rebind (see FsmEditManager.RetargetTransitionEvent) ever sets
     // this to something different from EventName.
     public string NewEventName = "";
+}
+
+// A brand-new global event installed on an FSM that never declared one: a global transition (event ->
+// ToState) plus, where the FSM didn't already declare the event, an entry in its own event list. Kept
+// separate from TransitionRetarget even though both end up as a global transition - a retarget always
+// moves a transition that already exists somewhere on the FSM and can be undone by putting it back,
+// while this one has no original to restore, so reverting it means deleting the transition outright
+// (see FsmPristineSnapshot.AddedGlobalEvents). Retargeting or disabling an added global event
+// afterwards still records a normal TransitionRetarget on top of this, exactly like an original one.
+[Serializable]
+internal sealed class GlobalEventAddition
+{
+    public string EventName = "";
+    public string ToState = "";
 }
 
 // A custom ordered event sequence installed in place of a RandomEvent-family action on a specific

@@ -50,6 +50,12 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
     private const float ArraySeparatorHeightDesign = 2f;
     private const float ArraySeparatorGapDesign = 3f;
 
+    // Divider between an action's public parameters and its private runtime fields - see
+    // AddPrivateFieldSeparatorRow. Deliberately heavier and more generously spaced than the array
+    // divider above, since it separates two kinds of field rather than capping off one list.
+    private const float PrivateFieldSeparatorHeightDesign = 3f;
+    private const float PrivateFieldSeparatorGapDesign = 5f;
+
     // Inner top/bottom padding within a section block (CanvasSectionBlock) and the vertical gap left
     // between one block and the next - see BeginBlock/EndBlock. Blocks themselves still span the
     // section's full width (no horizontal inset, matching the divider they replace) - it's each block's
@@ -76,10 +82,29 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
     private const float DragGhostWidthDesign = 140f;
 
     // The pinned, non-scrolling "Add New Action" box under the Actions tab - a sibling of _scrollView/
-    // _scrollbar rather than content inside them, so it never scrolls out of view (see Layout).
+    // _scrollbar rather than content inside them, so it never scrolls out of view (see Layout). The
+    // Events tab's own "add global event" box occupies the same slot and reuses these same metrics, so
+    // switching between the two tabs never shifts the list below them.
     private const float AddActionBoxHeightDesign = 24f;
     private const float AddActionArrowWidthDesign = 20f;
     private const float AddActionAppendWidthDesign = 24f;
+
+    // The right end of a variable-capable field's value line: the "(VariableName)" tag naming whichever
+    // FSM variable the field reads, and the dropdown arrow that opens the reference picker, which only
+    // appears while that value line is focused (see AddVariableReferenceOverlay). Both sit inside the value
+    // box itself, in space only the value's own text gives up, so the two never overlap and the tag reads
+    // as part of the same box as the value it labels.
+    private const float VariableNameWidthDesign = 84f;
+    private const float VariableArrowWidthDesign = 16f;
+
+    // Left/right margin between an editable value's box and whatever it holds - the value text itself
+    // (see AddTextFieldRow) and, at the other end, the variable-reference tag and arrow.
+    private const float ValueBoxInset = 3f;
+
+    // How far past its own field name a value that didn't fit its column is indented once dropped onto
+    // its own lines below that name (see StackedValueColumn) - enough to read as belonging to the name
+    // above it rather than as another field row, without giving up much of the width the drop was for.
+    private const float StackedValueIndentDesign = 10f;
 
     // Upper bound accepted by an array's editable length field (see AddArrayLengthRow) - a typed count
     // above this is clamped rather than rejected, since the intent (grow the array) is still clear.
@@ -95,6 +120,8 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
     private static float ArrayElementIndent => FieldIndent + UICommon.ScaleWidth(12f);
     private static float ArraySeparatorHeight => UICommon.ScaleHeight(ArraySeparatorHeightDesign);
     private static float ArraySeparatorGap => UICommon.ScaleHeight(ArraySeparatorGapDesign);
+    private static float PrivateFieldSeparatorHeight => UICommon.ScaleHeight(PrivateFieldSeparatorHeightDesign);
+    private static float PrivateFieldSeparatorGap => UICommon.ScaleHeight(PrivateFieldSeparatorGapDesign);
     private static float BlockPadding => UICommon.ScaleHeight(BlockPaddingDesign);
     private static float BlockGap => UICommon.ScaleHeight(BlockGapDesign);
     private static float BlockRightGap => UICommon.ScaleWidth(BlockRightGapDesign);
@@ -108,6 +135,9 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
     private static float AddActionBoxHeight => UICommon.ScaleHeight(AddActionBoxHeightDesign);
     private static float AddActionArrowWidth => UICommon.ScaleWidth(AddActionArrowWidthDesign);
     private static float AddActionAppendWidth => UICommon.ScaleWidth(AddActionAppendWidthDesign);
+    private static float VariableNameWidth => UICommon.ScaleWidth(VariableNameWidthDesign);
+    private static float VariableArrowWidth => UICommon.ScaleWidth(VariableArrowWidthDesign);
+    private static float StackedValueIndent => UICommon.ScaleWidth(StackedValueIndentDesign);
 
     private enum SubTabKind
     {
@@ -173,6 +203,13 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
     // in-progress edit (CanvasTextField.UpdateDefaultText already no-ops while focused).
     private readonly List<Action> _valueRefreshers = new();
 
+    // Raised from inside a live-value refresher to ask for a full rebuild once the current refresh pass
+    // is over - a refresher can't call RebuildContent itself, since that clears the very list
+    // RefreshLiveValues is iterating. Only stacked values use this (see TrackStackedValueHeight): a value
+    // laid out on its own lines is the one thing here whose *height* depends on its text, so it's the one
+    // thing a plain text refresh can't keep correct on its own.
+    private bool _rebuildRequested;
+
     // Each action's own outline block (header + fields), keyed by action index - rebuilt every
     // RebuildContent call alongside the rows themselves, so ScrollToAction always has an up-to-date
     // block to scroll to and select even after a state/tab switch changes every row's position.
@@ -203,8 +240,8 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
     private float _actionDragGrabOffsetY;
     private readonly List<float> _actionDragHeights = new();
 
-    // ---- action blink ----
-    // Action indices to blink, the color to blink them, and the unscaled time the blink stops at. Two
+    // ---- action pulse ----
+    // Action indices to pulse, the color to pulse them toward, and the unscaled time it stops at. Two
     // things arm this, both cases where the panel would otherwise appear not to have reacted:
     //   - red, when an edit comes back deferred (FsmEditManager.MoveAction/AddAction/RemoveAction return
     //     true) - the edit is recorded but the live action array can't change until the state is left, so
@@ -219,15 +256,19 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
     private readonly HashSet<int> _actionFlashIndices = new();
     private Color _actionFlashColor;
     private float _actionFlashUntil;
-    private const float ActionFlashDuration = 1.2f;
-    private const float ActionFlashPeriod = 0.3f;
+    // Three pulses, at the same period the graph's own search animations use (see
+    // FsmGraphOverlay.SearchPulsePeriodSeconds) - the action this points at is very often the answer to
+    // a search whose matched states are pulsing at that rate on the graph beside this panel.
+    private const float ActionFlashPeriod = FsmGraphOverlay.SearchPulsePeriodSeconds;
+    private const float ActionFlashDuration = ActionFlashPeriod * 3f;
 
     // ---- "Add New Action" box (pinned, non-scrolling) ----
     private readonly CanvasPanel _addActionBox;
+    private readonly CanvasImage _addActionSearchBackground;
     private readonly CanvasTextField _addActionSearchField;
     private readonly CanvasButton _addActionArrowButton;
     private readonly CanvasButton _addActionAppendButton;
-    private readonly FsmActionTypePicker _addActionPicker;
+    private readonly FsmFlatListPicker _addActionPicker;
 
     // Set only by an explicit picker-row click - typing freely (without picking a row) still resolves to
     // an addable type at commit time if the typed text exactly matches exactly one available action's
@@ -235,7 +276,37 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
     // a row, so a half-typed ambiguous prefix never silently "sticks" to whatever it last matched.
     private string? _addActionSelectedTypeName;
     private string? _addActionSelectedDisplayName;
+
+    // ---- Action field variable-reference picker (shared by every field row - see OpenVariablePicker) ----
+    private readonly FsmFlatListPicker _variablePicker;
     private string _addActionLastSearchText = "";
+
+    // ---- "Add Global Event" box (pinned, non-scrolling - shares the Add Action box's slot) ----
+    // The new event's destination is always whichever state the panel currently has selected, so there's
+    // no state picker here: the graph already has one gesture for choosing where a global transition
+    // leads (drag its pseudo-node's arrow onto another state), and reusing that keeps this box down to
+    // the one thing it alone can do - naming the event.
+    private readonly CanvasPanel _addEventBox;
+    private readonly CanvasImage _addEventNameBackground;
+    private readonly CanvasTextField _addEventNameField;
+    private readonly CanvasButton _addEventAddButton;
+
+    // ---- "Add Variable" box (pinned, non-scrolling - shares the Add Action box's slot) ----
+    // A name field, a button naming the type the new variable will have (which opens a picker over every
+    // type FsmEditManager can declare), and the same green "+" the other two boxes use. This is the only way
+    // to declare the first variable of a given type: each type block's own "+" (see
+    // AddVariableTypeHeaderRow) can only exist once that block does, and a block is only drawn for a type
+    // the FSM already has at least one variable of.
+    private readonly CanvasPanel _addVariableBox;
+    private readonly CanvasImage _addVariableNameBackground;
+    private readonly CanvasTextField _addVariableNameField;
+    private readonly CanvasButton _addVariableTypeButton;
+    private readonly CanvasButton _addVariableAddButton;
+    private readonly FsmFlatListPicker _addVariableTypePicker;
+
+    // Whichever type the picker last settled on - the first entry FsmEditManager offers to start with,
+    // rather than nothing, so the box is usable without opening the picker at all.
+    private string _addVariableTypeName = "Float";
 
     // ---- Actions tab insert-drag (dragging the Add box's "+" into the list to pick a position) ----
     // Same "others slide to fill" visual as the reorder drag below, minus the "exclude the source action"
@@ -364,21 +435,29 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
         CanvasImage addActionBackground = _addActionBox.Add(new CanvasImage("Background", ui) { IsBackground = true, Tint = ui.PanelBackground });
         addActionBackground.AddBorder(ui.PanelBorder);
 
+        // Same visible input box every editable value row gets (see AddTextFieldRow) - without one, a
+        // field that can be typed into renders as bare text on the box's own background and reads as a
+        // label. Added as a sibling before the field so it renders behind it; positioned/sized alongside
+        // it in OnUpdateSize.
+        _addActionSearchBackground = _addActionBox.Add(new CanvasImage("SearchBackground", ui) { Tint = ui.ButtonNormal });
+        _addActionSearchBackground.AddBorder(ui.PanelBorder);
+
         _addActionSearchField = _addActionBox.Add(new CanvasTextField("Search", ui));
 
-        _addActionPicker = Add(new FsmActionTypePicker(ui, _addActionBox, () => _editManager.GetAvailableActionTypes(), selection =>
+        _addActionPicker = Add(new FsmFlatListPicker(ui, "ActionTypePicker", _addActionBox, () => _editManager.GetAvailableActionTypes(), selection =>
         {
-            _addActionSelectedTypeName = selection.TypeName;
+            _addActionSelectedTypeName = selection.Value;
             _addActionSelectedDisplayName = selection.DisplayName;
             _addActionSearchField.Text = selection.DisplayName;
             _addActionLastSearchText = selection.DisplayName;
         }));
 
-        // The picker drops down over the action list, so without this the same wheel tick scrolls both
-        // the open dropdown and the list behind it. While the pointer is inside the dropdown it's the
-        // only thing that scrolls; the moment it closes (or the pointer leaves it) the list takes the
-        // wheel back.
-        _scrollView.ScrollSuppressed = () => _addActionPicker.OwnsPointer;
+        // One shared popup for every action field row's variable-reference arrow rather than one per row -
+        // only one can be open at a time, and a field row is torn down and rebuilt constantly (see
+        // RebuildContent), which a per-row popup would have to be rebuilt along with. Anchored and wired to
+        // whichever row opens it at that moment - see OpenVariablePicker. Added after the Add-box picker so
+        // it renders on top of it in the one case both could overlap.
+        _variablePicker = Add(new FsmFlatListPicker(ui, "VariablePicker", this, () => new List<(string, string)>(), _ => { }));
 
         _addActionArrowButton = _addActionBox.Add(new CanvasButton("Arrow", ui));
         _addActionArrowButton.Text.Text = "v";
@@ -413,6 +492,78 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
         // this early in construction.
 
         OnUpdate += UpdateAddActionSearch;
+
+        _addEventBox = Add(new CanvasPanel("AddEventBox"));
+        CanvasImage addEventBackground = _addEventBox.Add(new CanvasImage("Background", ui) { IsBackground = true, Tint = ui.PanelBackground });
+        addEventBackground.AddBorder(ui.PanelBorder);
+
+        // Same input box as the Add Action box's search field above, for the same reason.
+        _addEventNameBackground = _addEventBox.Add(new CanvasImage("EventNameBackground", ui) { Tint = ui.ButtonNormal });
+        _addEventNameBackground.AddBorder(ui.PanelBorder);
+
+        _addEventNameField = _addEventBox.Add(new CanvasTextField("EventName", ui));
+        _addEventNameField.OnSubmit += _ => CommitAddGlobalEvent();
+
+        // Same green "+" as the Add Action box's own append button, for the same reason - see its
+        // construction above.
+        _addEventAddButton = _addEventBox.Add(new CanvasButton("Add", ui));
+        _addEventAddButton.NormalTint = ui.ConstructiveColor;
+        _addEventAddButton.ToggledTint = ui.ConstructiveColor;
+        _addEventAddButton.Tint = ui.ConstructiveColor;
+        _addEventAddButton.Text.Text = "+";
+        _addEventAddButton.Text.Color = Color.white;
+        _addEventAddButton.OnClicked += CommitAddGlobalEvent;
+
+        _addVariableBox = Add(new CanvasPanel("AddVariableBox"));
+        CanvasImage addVariableBackground = _addVariableBox.Add(new CanvasImage("Background", ui) { IsBackground = true, Tint = ui.PanelBackground });
+        addVariableBackground.AddBorder(ui.PanelBorder);
+
+        // Same input box as the other two add boxes, for the same reason.
+        _addVariableNameBackground = _addVariableBox.Add(new CanvasImage("VariableNameBackground", ui) { Tint = ui.ButtonNormal });
+        _addVariableNameBackground.AddBorder(ui.PanelBorder);
+
+        _addVariableNameField = _addVariableBox.Add(new CanvasTextField("VariableName", ui));
+        _addVariableNameField.OnSubmit += _ => CommitAddVariable();
+
+        _addVariableTypeButton = _addVariableBox.Add(new CanvasButton("VariableType", ui));
+        _addVariableTypeButton.Text.Text = _addVariableTypeName;
+        _addVariableTypeButton.Text.Overflow = HorizontalWrapMode.Overflow;
+
+        _addVariableTypePicker = Add(new FsmFlatListPicker(ui, "VariableTypePicker", _addVariableTypeButton,
+            () => _editManager.GetAddableVariableTypes(), selection =>
+            {
+                _addVariableTypeName = selection.Value;
+                _addVariableTypeButton.Text.Text = selection.DisplayName;
+            }));
+
+        _addVariableTypeButton.OnClicked += () =>
+        {
+            if (_addVariableTypePicker.IsOpen)
+            {
+                _addVariableTypePicker.Hide();
+            }
+            else
+            {
+                _addVariableTypePicker.ShowAll();
+            }
+        };
+
+        // Same green "+" as the other two add boxes, for the same reason - see the Add Action box's own
+        // append button.
+        _addVariableAddButton = _addVariableBox.Add(new CanvasButton("Add", ui));
+        _addVariableAddButton.NormalTint = ui.ConstructiveColor;
+        _addVariableAddButton.ToggledTint = ui.ConstructiveColor;
+        _addVariableAddButton.Tint = ui.ConstructiveColor;
+        _addVariableAddButton.Text.Text = "+";
+        _addVariableAddButton.Text.Color = Color.white;
+        _addVariableAddButton.OnClicked += CommitAddVariable;
+
+        // A picker drops down over the list behind it, so without this the same wheel tick scrolls both.
+        // While the pointer is inside the dropdown it's the only thing that scrolls; the moment it closes
+        // (or the pointer leaves it) the list takes the wheel back. Assigned here rather than beside the
+        // scroll view's own construction so every picker it names already exists.
+        _scrollView.ScrollSuppressed = () =>
+            _addActionPicker.OwnsPointer || _variablePicker.OwnsPointer || _addVariableTypePicker.OwnsPointer;
 
         // Added last so its whole subtree renders/hit-tests on top of the scroll view and scrollbar -
         // matching the "later-added sibling renders in front" convention used throughout this codebase.
@@ -477,13 +628,15 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
         _sequencerTab.LocalPosition = new Vector2(tabWidth * 3f, tabY);
         _sequencerTab.Size = new Vector2(Size.x - tabWidth * 3f, SubTabButtonHeight);
 
-        // The Add box only makes sense (and only reserves room) on the Actions tab - every other subtab
-        // leaves the scroll view the full remaining height, same as before this box existed. It sits
-        // directly beneath the sub-tab strip, above the action list rather than below it, so it reads as
-        // part of the tab's own chrome and stays put whichever end of a long action list is scrolled to.
+        // The Actions, Events and Variables tabs each get an Add box (only the Sequencer tab reserves no room
+        // for one and leaves the scroll view the full remaining height). All three sit in the same place,
+        // directly beneath the sub-tab strip and above the list rather than below it, so a box reads as part
+        // of its tab's own chrome and stays put whichever end of a long list is scrolled to.
         bool showAddActionBox = _activeSubTab == SubTabKind.Actions;
+        bool showAddEventBox = _activeSubTab == SubTabKind.Events;
+        bool showAddVariableBox = _activeSubTab == SubTabKind.Variables;
         float addActionY = tabY + SubTabButtonHeight + 4f;
-        float scrollY = addActionY + (showAddActionBox ? AddActionBoxHeight + 4f : 0f);
+        float scrollY = addActionY + (showAddActionBox || showAddEventBox || showAddVariableBox ? AddActionBoxHeight + 4f : 0f);
         float scrollHeight = Mathf.Max(0f, Size.y - scrollY);
 
         // Every tab's blocks/rows reach this panel's own right edge - lining up with the tab strip's own
@@ -510,8 +663,13 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
             float arrowX = Mathf.Max(0f, appendX - AddActionArrowWidth - 2f);
             float searchWidth = Mathf.Max(0f, arrowX - 2f);
 
-            _addActionSearchField.LocalPosition = Vector2.zero;
-            _addActionSearchField.Size = new Vector2(searchWidth, AddActionBoxHeight);
+            _addActionSearchBackground.LocalPosition = Vector2.zero;
+            _addActionSearchBackground.Size = new Vector2(searchWidth, AddActionBoxHeight);
+
+            // Inset inside its box by the same margin an editable value row's text gets (see
+            // AddTextFieldRow), so the caret and the first glyph don't sit on the border.
+            _addActionSearchField.LocalPosition = new Vector2(ValueBoxInset, 0f);
+            _addActionSearchField.Size = new Vector2(Mathf.Max(0f, searchWidth - ValueBoxInset * 2f), AddActionBoxHeight);
 
             _addActionArrowButton.LocalPosition = new Vector2(arrowX, 0f);
             _addActionArrowButton.Size = new Vector2(AddActionArrowWidth, AddActionBoxHeight);
@@ -524,6 +682,59 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
         else
         {
             _addActionPicker.Hide();
+        }
+
+        _addEventBox.ActiveSelf = showAddEventBox;
+        if (showAddEventBox)
+        {
+            _addEventBox.LocalPosition = new Vector2(0f, addActionY);
+            _addEventBox.Size = new Vector2(Size.x, AddActionBoxHeight);
+
+            float addX = Size.x - AddActionAppendWidth;
+
+            float eventNameWidth = Mathf.Max(0f, addX - 2f);
+            _addEventNameBackground.LocalPosition = Vector2.zero;
+            _addEventNameBackground.Size = new Vector2(eventNameWidth, AddActionBoxHeight);
+
+            _addEventNameField.LocalPosition = new Vector2(ValueBoxInset, 0f);
+            _addEventNameField.Size = new Vector2(Mathf.Max(0f, eventNameWidth - ValueBoxInset * 2f), AddActionBoxHeight);
+
+            _addEventAddButton.LocalPosition = new Vector2(addX, 0f);
+            _addEventAddButton.Size = new Vector2(AddActionAppendWidth, AddActionBoxHeight);
+        }
+
+        _addVariableBox.ActiveSelf = showAddVariableBox;
+        if (showAddVariableBox)
+        {
+            _addVariableBox.LocalPosition = new Vector2(0f, addActionY);
+            _addVariableBox.Size = new Vector2(Size.x, AddActionBoxHeight);
+
+            float addX = Size.x - AddActionAppendWidth;
+            float typeX = Mathf.Max(0f, addX - VariableNameWidth - 2f);
+
+            float variableNameFieldWidth = Mathf.Max(0f, typeX - 2f);
+            _addVariableNameBackground.LocalPosition = Vector2.zero;
+            _addVariableNameBackground.Size = new Vector2(variableNameFieldWidth, AddActionBoxHeight);
+
+            _addVariableNameField.LocalPosition = new Vector2(ValueBoxInset, 0f);
+            _addVariableNameField.Size = new Vector2(Mathf.Max(0f, variableNameFieldWidth - ValueBoxInset * 2f), AddActionBoxHeight);
+
+            _addVariableTypeButton.LocalPosition = new Vector2(typeX, 0f);
+            _addVariableTypeButton.Size = new Vector2(VariableNameWidth, AddActionBoxHeight);
+
+            _addVariableAddButton.LocalPosition = new Vector2(addX, 0f);
+            _addVariableAddButton.Size = new Vector2(AddActionAppendWidth, AddActionBoxHeight);
+
+            // Right-aligned with the type button that opens it, same reasoning as the field rows' own
+            // reference picker (see OpenVariablePicker) - the button sits near the panel's right edge, so a
+            // popup growing rightward from there would hang off the panel.
+            _addVariableTypePicker.LocalPosition = new Vector2(
+                Mathf.Max(0f, typeX + VariableNameWidth - _addVariableTypePicker.Size.x),
+                addActionY + AddActionBoxHeight + 2f);
+        }
+        else
+        {
+            _addVariableTypePicker.Hide();
         }
 
         _dragGhost.Size = new Vector2(DragGhostWidth, RowHeight);
@@ -545,9 +756,14 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
     // through Layout() at all (e.g. RebuildContent adding/removing rows in response to a sequencer edit),
     // so this is re-checked every frame rather than only on resize. A changed width forces an immediate
     // RebuildContent, since block/row widths are only computed once, at RebuildContent time, from
-    // whatever _scrollView.Size.x was then - row/block HEIGHT never depends on width in this panel (no
-    // text wrapping), so this can never oscillate: forcing a rebuild at the new width never changes
-    // content height, so it never flips scrollbarNeeded back the other way.
+    // whatever _scrollView.Size.x was then.
+    //
+    // This can't oscillate between the two widths. Content height does depend on width - a value too long
+    // for its column wraps onto lines of its own below it (see StackedValueColumn), and a narrower panel
+    // means more of those lines - but only monotonically: a *wider* panel can never make content taller.
+    // So reserving the gutter (the narrower width) can only ever push height further above the threshold
+    // that asked for it, and giving the gutter back can only ever push height further below it; either way
+    // the rebuild at the new width lands on the same answer that caused it.
     private void RecheckScrollWidth()
     {
         float desiredWidth = ComputeScrollWidth(_scrollView.Size.y);
@@ -640,9 +856,9 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
     // that action's fields into view, so a stale Events/Variables tab would defeat it.
     //
     // isSearchMatch means this action is what an event search was looking for, in which case it also
-    // blinks green: selecting the state took its ring off the graph (see FsmGraphOverlay's per-frame
-    // chrome pass), so this is what replaces it, and a scroll on its own is easy to miss on a state whose
-    // actions already fit on screen without moving.
+    // pulses green: selecting the state took its ring and its pulsing body off the graph (see
+    // FsmGraphOverlay's per-frame chrome pass), so this is what replaces both, and a scroll on its own is
+    // easy to miss on a state whose actions already fit on screen without moving.
     public void ScrollToAction(int actionIndex, bool isSearchMatch)
     {
         bool needsRebuild = _activeSubTab != SubTabKind.Actions;
@@ -715,13 +931,27 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
         {
             refresh();
         }
+
+        // Outside both loops on purpose - see _rebuildRequested.
+        if (_rebuildRequested)
+        {
+            _rebuildRequested = false;
+            RebuildContent(_cachedFsm, _cachedStateName);
+        }
     }
 
     private void RebuildContent(FsmInfo? fsm, string? stateName)
     {
         var content = (CanvasPanel)_scrollView.Content!;
+
+        // The variable picker anchors to the row arrow that opened it, and every one of those is about to
+        // be destroyed - leaving it open would leave it hit-testing against a torn-down anchor, and pointing
+        // at a row that no longer exists.
+        _variablePicker.Hide();
+
         content.ClearChildren();
         _valueRefreshers.Clear();
+        _rebuildRequested = false;
         _actionBlocks.Clear();
         _actionRowWidgets.Clear();
         _selectedBlock = null;
@@ -745,11 +975,12 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
         _header.Text = state != null ? $"State: {state.Name}" : "No state selected";
         _stateHeaderDot.ActiveSelf = fsm != null && state != null;
 
-        // Every other subtab needs a specific selected state (Actions shows that state's own actions;
-        // Events/Variables happen to be FSM-wide but have always required a selection too, for
-        // consistency) - Sequencer is the one exception, since its blocks can span every state in the
-        // FSM that has one open, independent of whichever state happens to be selected right now.
-        if (fsm == null || (state == null && _activeSubTab != SubTabKind.Sequencer))
+        // Only the Actions tab needs a specific selected state, since it shows that one state's actions.
+        // Events, Variables and Sequencer are all FSM-wide, so they stay usable with nothing selected -
+        // which matters most for Events, whose own rows start a search that deliberately clears the
+        // selection (see FsmGraphOverlay.HighlightEventAcrossScene); requiring a selection there emptied
+        // the very tab the search was started from.
+        if (fsm == null || (state == null && _activeSubTab == SubTabKind.Actions))
         {
             content.Size = new Vector2(_scrollView.Size.x, 0f);
             return;
@@ -770,10 +1001,20 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
                 // - see FsmDataCollector.GetRelevantFields) and a rebuild only happens on an actual
                 // state/tab/edit change, never per frame.
                 FsmDataCollector.RefreshStateActions(state!);
+
+                // An FSM whose object has never been active can't have its actions read at all yet (see
+                // FsmDataCollector.CollectStateActions) - say so rather than draw an empty list that looks
+                // like a state with no actions in it. States and transitions are still shown as normal.
+                if (fsm.ActionsUnavailable)
+                {
+                    AddSectionHeaderRow(content, cursor, "Actions unavailable until this object activates", RowIndent);
+                    break;
+                }
+
                 BuildActionsRows(content, cursor, fsmKey, state!);
                 break;
             case SubTabKind.Events:
-                BuildEventsRows(content, cursor, fsm);
+                BuildEventsRows(content, cursor, fsmKey, fsm);
                 break;
             case SubTabKind.Variables:
                 BuildVariableRows(content, cursor, fsmKey, fsm);
@@ -848,9 +1089,20 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
                 Color flashColor = _actionFlashColor;
                 _valueRefreshers.Add(() =>
                 {
+                    // Smooth cosine pulse rather than the square wave this used to be: the block fades up
+                    // to flashColor and back down, which reads as the panel pointing something out, where
+                    // a hard on/off at the same rate read as a rendering fault. Cosine specifically so
+                    // every pulse starts and ends on the block's own resting tint - including the last
+                    // one, which lands exactly on it as the window closes, so nothing snaps at the end.
                     float remaining = _actionFlashUntil - Time.unscaledTime;
-                    bool on = remaining > 0f && Mathf.Repeat(remaining, ActionFlashPeriod) > ActionFlashPeriod / 2f;
-                    flashBlock.FlashColor = on ? flashColor : (Color?)null;
+                    if (remaining <= 0f)
+                    {
+                        flashBlock.FlashColor = null;
+                        return;
+                    }
+
+                    float pulse = (1f - Mathf.Cos(remaining / ActionFlashPeriod * 2f * Mathf.PI)) * 0.5f;
+                    flashBlock.FlashColor = Color.Lerp(flashBlock.RestingTint, flashColor, pulse);
                 });
             }
             block.AddEventTrigger(EventTriggerType.BeginDrag, e => BeginActionDrag(fsmKey, capturedStateName, capturedActionIndex, e));
@@ -859,8 +1111,25 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
 
             AddActionHeaderRow(content, cursor, fsmKey, state, actionIndex, randomActionRank, action);
 
+            // An action's fields arrive public-first, private-last (see FsmDataCollector.GetRelevantFields),
+            // so the changeover from one group to the other happens at most once per action - and only
+            // rates a divider when the action actually has some of each. That divider is what marks the
+            // rows below it as the action's private runtime bookkeeping rather than its configured
+            // parameters; individual private rows are only distinguished by their label color.
+            bool anyPublicField = false;
+            bool privateSeparatorDrawn = false;
             foreach (FsmActionFieldInfo field in action.Fields)
             {
+                if (!field.IsHidden)
+                {
+                    anyPublicField = true;
+                }
+                else if (anyPublicField && !privateSeparatorDrawn)
+                {
+                    AddPrivateFieldSeparatorRow(content, cursor);
+                    privateSeparatorDrawn = true;
+                }
+
                 AddActionFieldRow(content, cursor, fsmKey, state.Name, actionIndex, action, field);
             }
 
@@ -882,7 +1151,7 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
     {
         string expectedActionTypeName = action.ActionType.Name;
         string fieldName = field.FieldName;
-        string label = field.IsHidden ? $"{fieldName} (hidden)" : fieldName;
+        string label = fieldName;
         Color? labelColor = field.IsHidden ? _ui.HiddenFieldLabelColor : null;
 
         // Re-read every frame, not captured once - lets a right-click toggle on this action
@@ -914,9 +1183,28 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
                 }
             }, IsActionDisabled);
 
+        // Every row below shortens its value text (not its box) to leave the right end of that box for the
+        // variable-reference tag/arrow, when this field can reference a variable at all - including the types
+        // whose value this panel can only display read-only, since which variable a field reads is worth
+        // showing (and worth being able to change) there too. rowY is captured because each row helper
+        // advances the cursor past its own row before the overlay that decorates it is added.
+        bool bindable = field.Binding.IsBindable;
+        float valueReserve = bindable ? VariableOverlayReserve(dotIndent, field.Binding) : 0f;
+        float rowY = cursor.Y;
+
+        void AddOverlay(Func<bool>? isValueFocused)
+        {
+            if (bindable)
+            {
+                AddVariableReferenceOverlay(content, cursor, rowY, dotIndent, fsmKey, stateName, actionIndex,
+                    expectedActionTypeName, fieldName, -1, field.Binding, IsActionDisabled, isValueFocused);
+            }
+        }
+
         if (!FsmEditManager.TryFormatValue(field.FieldValue, out string formatted))
         {
-            AddReadOnlyRow(content, cursor, label, () => FormatActionField(action.Action, field.Field.GetValue(action.Action)), _ui.ReadOnlyColor, dotIndent, labelColor, IsActionDisabled);
+            AddReadOnlyRow(content, cursor, label, () => FormatActionField(action.Action, field.Field.GetValue(action.Action)), _ui.ReadOnlyColor, dotIndent, labelColor, IsActionDisabled, valueReserve);
+            AddOverlay(null);
             return;
         }
 
@@ -935,12 +1223,13 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
                 {
                     _logger.LogWarning($"[FsmMaster] Failed to set action field '{stateName}'[{actionIndex}].{fieldName}: {e.Message}");
                 }
-            }, labelColor, IsActionDisabled);
+            }, labelColor, IsActionDisabled, valueReserve);
+            AddOverlay(null);
             return;
         }
 
         Color valueColor = ValueColorFor(field.FieldValue);
-        AddTextFieldRow(content, cursor, label, ReadCurrentFieldText, valueColor, dotIndent, text =>
+        CanvasTextField valueField = AddTextFieldRow(content, cursor, label, ReadCurrentFieldText, valueColor, dotIndent, text =>
         {
             try
             {
@@ -952,14 +1241,16 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
             }
 
             return ReadCurrentFieldText();
-        }, labelColor, IsActionDisabled);
+        }, labelColor, IsActionDisabled, valueReserve);
+
+        AddOverlay(valueField.IsFocused);
     }
 
     private void AddActionFieldArrayRows(CanvasPanel content, RowCursor cursor, string fsmKey, string stateName, int actionIndex, FsmActionInfo action, FsmActionFieldInfo field, Array array)
     {
         string expectedActionTypeName = action.ActionType.Name;
         string fieldName = field.FieldName;
-        string arrayLabel = field.IsHidden ? $"{fieldName} (hidden)" : fieldName;
+        string arrayLabel = fieldName;
         Color? labelColor = field.IsHidden ? _ui.HiddenFieldLabelColor : null;
 
         // See AddActionFieldRow's own comment on why this is re-read every frame rather than captured.
@@ -998,13 +1289,13 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
             object? element = array.GetValue(elementIndex);
 
             // Each element of an Fsm<Type>[] action field (unlike an FsmArray variable's boxed
-            // elements) is its own NamedVariable, which is either bound to one of the FSM's own
-            // named variables or left as an inline literal (empty Name) - showing the bound name
-            // here is what actually tells BoolTestMulti-style actions (multiple FsmBool elements,
-            // one per tested variable) apart, since "[i]" alone doesn't say which bool is being read.
-            string elementLabel = element is NamedVariable namedElement && !string.IsNullOrEmpty(namedElement.Name)
-                ? $"[{elementIndex}] \"{namedElement.Name}\""
-                : $"[{elementIndex}]";
+            // elements) is its own NamedVariable, which either reads one of the FSM's own named
+            // variables or holds an inline value - showing which is what actually tells
+            // BoolTestMulti-style actions (multiple FsmBool elements, one per tested variable) apart,
+            // since "[i]" alone doesn't say which bool is being read. Each element is separately
+            // re-pointable too, for that same reason.
+            FsmVariableBinding elementBinding = FsmDataCollector.DescribeBinding(element);
+            string elementLabel = $"[{elementIndex}]";
             int capturedIndex = elementIndex;
 
             float dotIndent = AddToggleDot(content, cursor, ArrayElementIndent,
@@ -1021,9 +1312,24 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
                     }
                 }, IsActionDisabled);
 
+            // Same reserve-then-decorate shape as a non-array field row - see AddActionFieldRow's comment.
+            bool bindable = elementBinding.IsBindable;
+            float valueReserve = bindable ? VariableOverlayReserve(dotIndent, elementBinding) : 0f;
+            float rowY = cursor.Y;
+
+            void AddOverlay(Func<bool>? isValueFocused)
+            {
+                if (bindable)
+                {
+                    AddVariableReferenceOverlay(content, cursor, rowY, dotIndent, fsmKey, stateName, actionIndex,
+                        expectedActionTypeName, fieldName, capturedIndex, elementBinding, IsActionDisabled, isValueFocused);
+                }
+            }
+
             if (!FsmEditManager.TryFormatValue(element, out string formatted))
             {
-                AddReadOnlyRow(content, cursor, elementLabel, () => FormatActionField(action.Action, ReadCurrentElement(capturedIndex)), _ui.ReadOnlyColor, dotIndent, labelColor, IsActionDisabled);
+                AddReadOnlyRow(content, cursor, elementLabel, () => FormatActionField(action.Action, ReadCurrentElement(capturedIndex)), _ui.ReadOnlyColor, dotIndent, labelColor, IsActionDisabled, valueReserve);
+                AddOverlay(null);
                 continue;
             }
 
@@ -1039,7 +1345,8 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
                     {
                         _logger.LogWarning($"[FsmMaster] Failed to set action field '{stateName}'[{actionIndex}].{fieldName}[{capturedIndex}]: {e.Message}");
                     }
-                }, labelColor, IsActionDisabled);
+                }, labelColor, IsActionDisabled, valueReserve);
+                AddOverlay(null);
                 continue;
             }
 
@@ -1047,7 +1354,7 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
                 FsmEditManager.TryFormatValue(ReadCurrentElement(capturedIndex), out string current) ? current : formatted;
 
             Color valueColor = ValueColorFor(element);
-            AddTextFieldRow(content, cursor, elementLabel, ReadCurrentElementText, valueColor, dotIndent, text =>
+            CanvasTextField valueField = AddTextFieldRow(content, cursor, elementLabel, ReadCurrentElementText, valueColor, dotIndent, text =>
             {
                 try
                 {
@@ -1059,7 +1366,9 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
                 }
 
                 return ReadCurrentElementText();
-            }, labelColor, IsActionDisabled);
+            }, labelColor, IsActionDisabled, valueReserve);
+
+            AddOverlay(valueField.IsFocused);
         }
 
         AddArraySeparatorRow(content, cursor, FieldIndent);
@@ -1071,12 +1380,154 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
             field.Field.GetValue(action.Action) is Array refreshed && i < refreshed.Length ? refreshed.GetValue(i) : null;
     }
 
+    // ---------------- Action field variable references ----------------
+
+    // The picker row that takes a field off a variable again. Not a variable name, so it can't come from
+    // FsmEditManager.GetBindableVariables - it's prepended to that list instead (see OpenVariablePicker).
+    private const string NoVariablePickerLabel = "No Variable";
+
+    // The right end of a variable-capable field's value line: "(VariableName)" in its own color, naming the
+    // FSM variable this field reads and writes through, plus a dropdown arrow for re-pointing it. The field
+    // name alone can't say whether the value beside it is this action's own number or the current value of
+    // a variable half the FSM writes to, and editing the row means very different things in those two cases
+    // - typing into a referencing field writes the variable, for every action that reads it. The tag is
+    // empty while the field holds its own value, which is also how a parameter PlayMaker has marked unset
+    // ("none") reads: neither of those goes through a variable.
+    //
+    // isValueFocused reports whether the user is in that row's value field right now, and hides the arrow
+    // whenever they aren't - a permanently visible one on every field row of every action is a lot of arrows
+    // for something used occasionally. It stays up while the picker it opened is still open, so it can't
+    // disappear from under a click. A row whose value can't be focused at all (a bool toggle, a read-only
+    // value) passes null instead and keeps its arrow up permanently, since there'd otherwise be no way in.
+    //
+    // Must be called after the row helper it decorates, with the same indent and the row's own Y (the helper
+    // has already advanced the cursor past it), and the helper it decorates must have been passed this same
+    // field's VariableOverlayReserve - so a text value stops short of this, and a bool row's toggle label
+    // centers in the part of its box this doesn't cover. A field that can't reference a variable at all gets
+    // no overlay at all, so those rows look exactly as they did before.
+    private void AddVariableReferenceOverlay(CanvasPanel content, RowCursor cursor, float rowY, float indent, string fsmKey, string stateName,
+        int actionIndex, string expectedActionTypeName, string fieldName, int arrayIndex, FsmVariableBinding binding, Func<bool> isDisabled,
+        Func<bool>? isValueFocused)
+    {
+        (_, float valueX, float fullValueWidth) = ComputeColumns(indent);
+        float reserve = VariableOverlayReserve(indent, binding);
+        float arrowX = valueX + fullValueWidth - ValueBoxInset - VariableArrowWidth;
+
+        // Same coordinate space, row Y and height as the value widget it trails, and inset from the value
+        // box's right edge by the same margin as the value text on its left - so tag, value and arrow all
+        // sit inside the one box rather than reading as separate blocks in a row. Overflow, never Wrap: a
+        // name too long for the strip left of the arrow runs leftward into the value instead of wrapping
+        // onto a second line, which - with CanvasText's own vertical overflow - would spill over the rows
+        // above and below this one.
+        float nameX = valueX + fullValueWidth - reserve;
+        CanvasText nameText = content.Add(new CanvasText($"Row{cursor.Count++}", _ui));
+        nameText.Text = binding.VariableName.Length > 0 ? $"({binding.VariableName})" : "";
+        nameText.Color = isDisabled() ? _ui.ActionDisabledTextColor : _ui.VariableReferenceColor;
+        nameText.Alignment = TextAnchor.MiddleRight;
+        nameText.Overflow = HorizontalWrapMode.Overflow;
+        nameText.LocalPosition = new Vector2(nameX, rowY);
+        nameText.Size = new Vector2(Mathf.Max(0f, arrowX - DotGap - nameX), RowHeight);
+        nameText.Build();
+
+        CanvasButton arrow = content.Add(new CanvasButton($"Row{cursor.Count++}", _ui));
+        arrow.ActiveSelf = isValueFocused == null;
+        arrow.Text.Text = "v";
+        arrow.Text.Overflow = HorizontalWrapMode.Overflow;
+        arrow.LocalPosition = new Vector2(arrowX, rowY);
+        arrow.Size = new Vector2(VariableArrowWidth, RowHeight);
+        arrow.Build();
+        arrow.OnClicked += () => OpenVariablePicker(arrow, fsmKey, stateName, actionIndex, expectedActionTypeName, fieldName, arrayIndex);
+
+        // Re-read every frame, alongside the greying every other row widget does for a right-click-disabled
+        // action (see AddReadOnlyRow) - the arrow's visibility is a focus state, which nothing else reports,
+        // and a disabled action's row must not offer an edit its value fields don't either.
+        _valueRefreshers.Add(() =>
+        {
+            bool disabled = isDisabled();
+            nameText.Color = disabled ? _ui.ActionDisabledTextColor : _ui.VariableReferenceColor;
+            arrow.ActiveSelf = !disabled
+                && (isValueFocused == null || isValueFocused() || (_variablePicker.IsOpen && _variablePicker.IsAnchoredTo(arrow)));
+        });
+    }
+
+    // How much of the right end of its value box a variable-capable field's row gives up: the dropdown arrow
+    // always, plus a strip for the "(VariableName)" tag when the field actually names a variable - a field
+    // holding its own value has no tag to make room for, so it keeps that space for the value. Only the
+    // value's own text gives this up; the box stays full width, so the tag and arrow sit inside it.
+    // Clamped to half the column, so a deeply indented row or a narrow panel still shows most of its value
+    // rather than a sliver of one; the tag's own text overflows leftward when the strip it gets is short.
+    private float VariableOverlayReserve(float indent, FsmVariableBinding binding)
+    {
+        float wanted = ValueBoxInset + VariableArrowWidth + DotGap;
+        if (binding.VariableName.Length > 0)
+        {
+            wanted += VariableNameWidth + DotGap;
+        }
+
+        (_, _, float fullValueWidth) = ComputeColumns(indent);
+        return Mathf.Min(wanted, fullValueWidth * 0.5f);
+    }
+
+    // Drops the shared reference picker under the arrow that opened it, listing every variable this field
+    // could read plus a first row for taking it off variables altogether. Picking that row leaves the field
+    // holding the value it was already showing - and, for a parameter PlayMaker had marked as unset ("none"),
+    // makes it a supplied value; a Reset (or undo) puts the unset parameter back.
+    private void OpenVariablePicker(CanvasNode anchor, string fsmKey, string stateName, int actionIndex, string expectedActionTypeName,
+        string fieldName, int arrayIndex)
+    {
+        // Only a second click on the same row's own arrow closes the picker - clicking a different row's
+        // arrow moves the picker there rather than just dismissing it.
+        if (_variablePicker.IsOpen && _variablePicker.IsAnchoredTo(anchor))
+        {
+            _variablePicker.Hide();
+            return;
+        }
+
+        _variablePicker.ShowAllFor(anchor, () =>
+        {
+            var entries = new List<(string DisplayName, string Value)> { (NoVariablePickerLabel, "") };
+            entries.AddRange(_editManager.GetBindableVariables(fsmKey, stateName, actionIndex, expectedActionTypeName, fieldName, arrayIndex));
+            return entries;
+        }, selection =>
+        {
+            try
+            {
+                _editManager.SetActionFieldBinding(fsmKey, stateName, actionIndex, expectedActionTypeName, fieldName, arrayIndex, selection.Value);
+            }
+            catch (Exception e)
+            {
+                _logger.LogWarning($"[FsmMaster] Failed to re-point '{stateName}'[{actionIndex}].{fieldName}: {e.Message}");
+            }
+
+            // The row's variable tag and (for a field that was reading a variable) its value both change
+            // together, and the tag text isn't driven by _valueRefreshers - so this needs the full rebuild
+            // rather than a live-value pass, same as an array length edit.
+            RebuildContent(_cachedFsm, _cachedStateName);
+        });
+
+        // Right-aligned with the arrow rather than starting at it: the arrow sits at the panel's own right
+        // edge, so a popup growing rightward from there would hang off the panel. Rows live inside the
+        // scroll view, so their LocalPosition is content-relative and scrolls with it - Position is what
+        // both are measured in, and the picker's own LocalPosition is relative to this panel. Set after
+        // ShowAllFor, which is what sizes the popup to the list it's about to show, and computed per open
+        // rather than per build, since the row moves whenever the list scrolls.
+        Vector2 anchorTopLeft = anchor.Position - Position;
+        _variablePicker.LocalPosition = new Vector2(
+            anchorTopLeft.x + anchor.Size.x - _variablePicker.Size.x,
+            anchorTopLeft.y + anchor.Size.y);
+    }
+
     // ---------------- Events tab (no per-event "value" - clicking a row instead requests the graph
     // overlay highlight every state whose action sends it, see AddEventRow) ----------------
 
-    private void BuildEventsRows(CanvasPanel content, RowCursor cursor, FsmInfo fsm)
+    private void BuildEventsRows(CanvasPanel content, RowCursor cursor, string fsmKey, FsmInfo fsm)
     {
-        if (fsm.Fsm.Events.Length == 0)
+        // Global events added this session (see CommitAddGlobalEvent) are listed alongside the FSM's own,
+        // in their own trailing rows rather than a separate block - an added event is an event like any
+        // other to everything that reads this tab, it's just the only kind that can be deleted again.
+        List<GlobalEventAddition> added = _editManager.GetActiveEditSet(fsmKey)?.GlobalEventAdditions ?? new List<GlobalEventAddition>();
+
+        if (fsm.Fsm.Events.Length == 0 && added.Count == 0)
         {
             return;
         }
@@ -1087,7 +1538,18 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
 
         foreach (FsmEvent fsmEvent in fsm.Fsm.Events)
         {
-            AddEventRow(content, cursor, fsmEvent.Name);
+            // An added event whose name the FSM already declared before FsmMaster touched it is in this
+            // list too (see PlayMakerFsmOps.AddGlobalEventTransition) - drawn from the added rows below
+            // instead, so it gets its delete button rather than appearing twice.
+            if (!added.Exists(a => a.EventName == fsmEvent.Name))
+            {
+                AddEventRow(content, cursor, fsmEvent.Name, fsmKey, isAdded: false);
+            }
+        }
+
+        foreach (GlobalEventAddition addition in added)
+        {
+            AddEventRow(content, cursor, addition.EventName, fsmKey, isAdded: true);
         }
 
         EndBlock(block, cursor);
@@ -1097,19 +1559,44 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
     // Refresh) rather than tracking its own click state - clicking just reports the click
     // (PendingEventHighlightToggle); the loader's Update loop decides whether that's a new highlight or
     // a toggle-off and writes the result back onto the active tab, which the next Refresh().
-    private void AddEventRow(CanvasPanel content, RowCursor cursor, string eventName)
+    private void AddEventRow(CanvasPanel content, RowCursor cursor, string eventName, string fsmKey, bool isAdded)
     {
+        float available = Mathf.Max(0f, _scrollView.Size.x - FieldIndent - BlockRightGap);
+
+        // Only an added event can be deleted - an original one is disabled from the graph instead (right-
+        // click its transition), which stays revertible where a delete wouldn't be.
+        if (isAdded)
+        {
+            available = Mathf.Max(0f, available - CloseButtonSize - SeqRowGap);
+
+            CanvasButton deleteButton = content.Add(new CanvasButton($"Row{cursor.Count++}", _ui));
+            deleteButton.NormalTint = _ui.DestructiveColor;
+            deleteButton.ToggledTint = _ui.DestructiveColor;
+            deleteButton.Tint = _ui.DestructiveColor;
+            deleteButton.Text.Text = "x";
+            deleteButton.Text.Color = Color.white;
+            deleteButton.LocalPosition = new Vector2(FieldIndent + available + SeqRowGap, cursor.Y);
+            deleteButton.Size = new Vector2(CloseButtonSize, RowHeight);
+            deleteButton.Build();
+            deleteButton.OnClicked += () =>
+            {
+                _editManager.RemoveGlobalEvent(fsmKey, eventName);
+                _showStatus("Global Event Removed", _ui.SuccessColor);
+                RebuildContent(_cachedFsm, _cachedStateName);
+            };
+        }
+
         CanvasButton row = content.Add(new CanvasButton($"Row{cursor.Count++}", _ui));
         row.Text.Text = eventName;
         row.Text.Alignment = TextAnchor.MiddleLeft;
         row.Text.Overflow = HorizontalWrapMode.Overflow;
         row.LocalPosition = new Vector2(FieldIndent, cursor.Y);
-        row.Size = new Vector2(Mathf.Max(0f, _scrollView.Size.x - FieldIndent - BlockRightGap), RowHeight);
+        row.Size = new Vector2(available, RowHeight);
 
-        // Green rather than CanvasButton's default toggled blue - matches the graph's search ring
-        // (SearchColor), the blink on the action a search resolves to, and FsmTabStripPanel's own blink,
-        // so a search reads as the same green indicator everywhere it shows up.
-        row.ToggledTint = _ui.SuccessColor;
+        // Green rather than CanvasButton's default toggled blue - the same green a matched state's body
+        // pulses to on the graph, the action block below pulses to, and a search-opened tab's own button
+        // pulses to, so a search reads as one indicator everywhere it shows up rather than three.
+        row.ToggledTint = _ui.SearchHighlightColor;
         row.Toggled = eventName == _cachedHighlightedEventName;
         row.Build();
         row.OnClicked += () => PendingEventHighlightToggle = eventName;
@@ -1270,7 +1757,7 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
 
         CanvasSectionBlock block = BeginBlock(content, cursor);
 
-        AddSectionHeaderRow(content, cursor, typeName, RowIndent);
+        AddVariableTypeHeaderRow(content, cursor, fsmKey, typeName);
 
         foreach (T variable in items)
         {
@@ -1280,9 +1767,49 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
         EndBlock(block, cursor);
     }
 
+    // A variable type block's header, with a green "+" on its right edge that declares another variable of
+    // that type - the mirror of each added variable row's own red "x" (see AddAddedVariableRowChrome), same
+    // pairing the Actions tab already uses. Types FsmEditManager can't declare from a type choice alone (see
+    // its AddableVariableTypes) get the plain header every other section has: no button rather than one that
+    // would only ever report why it can't work.
+    private void AddVariableTypeHeaderRow(CanvasPanel content, RowCursor cursor, string fsmKey, string typeName)
+    {
+        if (!FsmEditManager.IsAddableVariableType(typeName))
+        {
+            AddSectionHeaderRow(content, cursor, typeName, RowIndent);
+            return;
+        }
+
+        float gap = UICommon.ScaleWidth(4f);
+        float available = Mathf.Max(0f, _scrollView.Size.x - RowIndent - BlockRightGap);
+        float rowY = cursor.Y;
+
+        CanvasButton addButton = content.Add(new CanvasButton($"Row{cursor.Count++}", _ui));
+        addButton.NormalTint = _ui.ConstructiveColor;
+        addButton.ToggledTint = _ui.ConstructiveColor;
+        addButton.Tint = _ui.ConstructiveColor;
+        addButton.Text.Text = "+";
+        addButton.Text.Color = Color.white;
+        addButton.LocalPosition = new Vector2(RowIndent + available - CloseButtonSize, rowY);
+        addButton.Size = new Vector2(CloseButtonSize, HeaderRowHeight);
+        addButton.Build();
+        addButton.OnClicked += () => CommitAddVariableOfType(fsmKey, typeName);
+
+        // Advances the cursor itself, so it goes last - the button above is placed at the row's own captured
+        // top instead.
+        AddSectionHeaderRow(content, cursor, typeName, RowIndent, rightReserve: CloseButtonSize + gap);
+    }
+
     private void AddNamedVariableRow(CanvasPanel content, RowCursor cursor, string fsmKey, NamedVariable variable)
     {
         string variableName = variable.Name;
+
+        // Only a variable FsmMaster declared itself can be renamed or deleted - an original one is edited by
+        // value only (see FsmEditManager.RenameVariable/RemoveVariable for why). Captured before the rows
+        // below are built, since both the name column's contents and the label they're given depend on it.
+        bool isAdded = _editManager.IsAddedVariable(fsmKey, variableName);
+        float rowY = cursor.Y;
+
         float dotIndent = AddToggleDot(content, cursor, FieldIndent,
             () => _tracker.IsVariableTracked(fsmKey, variableName),
             () =>
@@ -1297,13 +1824,22 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
                 }
             });
 
+        // An added variable's name column is an editable field plus a delete button rather than a label, so
+        // the row helpers below are handed a blank label and leave that column to it.
+        string rowLabel = variableName;
+        if (isAdded)
+        {
+            AddAddedVariableRowChrome(content, cursor, dotIndent, rowY, fsmKey, variableName);
+            rowLabel = "";
+        }
+
         // TryFormatValue is also the editability gate here - every type this method is ever called for
         // (see AddNamedVariableGroup's call sites above) is in FsmEditManager.SupportedVariableTypes,
         // so this always succeeds in practice; kept as a real check (not asserted) so this stays correct
         // if a caller is ever added for a type outside that set.
         if (!FsmEditManager.TryFormatValue(variable, out string formatted))
         {
-            AddReadOnlyRow(content, cursor, variable.Name, () => FsmEditManager.TryFormatValue(variable, out string current) ? current : formatted, _ui.ReadOnlyColor, dotIndent);
+            AddReadOnlyRow(content, cursor, rowLabel, () => FsmEditManager.TryFormatValue(variable, out string current) ? current : formatted, _ui.ReadOnlyColor, dotIndent);
             return;
         }
 
@@ -1312,7 +1848,7 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
 
         if (IsBoolLike(variable))
         {
-            AddBoolRow(content, cursor, variableName, () => ToBool(variable), dotIndent, newValue =>
+            AddBoolRow(content, cursor, rowLabel, () => ToBool(variable), dotIndent, newValue =>
             {
                 try
                 {
@@ -1327,7 +1863,7 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
         }
 
         Color valueColor = ValueColorFor(variable);
-        AddTextFieldRow(content, cursor, variableName, ReadCurrentVariableText, valueColor, dotIndent, text =>
+        AddTextFieldRow(content, cursor, rowLabel, ReadCurrentVariableText, valueColor, dotIndent, text =>
         {
             try
             {
@@ -1340,6 +1876,85 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
 
             return ReadCurrentVariableText();
         });
+    }
+
+    // The name column of a row for a variable FsmMaster declared itself: an editable name field and a red
+    // "x" that deletes the variable, both drawn inside exactly the stretch of row a plain name label would
+    // have taken (see ComputeColumns' label column), so the value column lines up with every other row's
+    // regardless of which rows are added ones. Positioned from the row's own captured top rather than
+    // cursor.Y, since the row helper this shares a line with is what advances the cursor.
+    private void AddAddedVariableRowChrome(CanvasPanel content, RowCursor cursor, float indent, float rowY, string fsmKey, string variableName)
+    {
+        (float labelWidth, _, _) = ComputeColumns(indent);
+        float nameWidth = Mathf.Max(0f, labelWidth - CloseButtonSize - SeqRowGap);
+
+        // Same box-behind-a-field pairing every editable value row uses (see AddTextFieldRow) - without it
+        // the name would read as a label rather than as something that can be typed over.
+        CanvasImage background = content.Add(new CanvasImage($"Row{cursor.Count++}", _ui) { Tint = _ui.ButtonNormal });
+        background.LocalPosition = new Vector2(indent, rowY);
+        background.Size = new Vector2(nameWidth, RowHeight);
+        background.AddBorder(_ui.PanelBorder);
+        background.Build();
+
+        CanvasTextField nameField = content.Add(new CanvasTextField($"Row{cursor.Count++}", _ui));
+        nameField.Text = variableName;
+        nameField.Color = _ui.TextColor;
+        nameField.Overflow = HorizontalWrapMode.Overflow;
+        nameField.LocalPosition = new Vector2(indent + ValueBoxInset, rowY);
+        nameField.Size = new Vector2(Mathf.Max(0f, nameWidth - ValueBoxInset * 2f), RowHeight);
+        nameField.Build();
+        nameField.OnSubmit += text =>
+        {
+            string newName = text.Trim();
+            if (newName == variableName)
+            {
+                nameField.Text = variableName;
+                return;
+            }
+
+            if (!_editManager.RenameVariable(fsmKey, variableName, newName, out string failureReason))
+            {
+                // Plain Text setter, not UpdateDefaultText, for the reason given in AddTextFieldRow - and
+                // put back rather than left as typed, so a rejected name doesn't read as having stuck.
+                _showStatus(failureReason, _ui.ErrorColor);
+                nameField.Text = variableName;
+                return;
+            }
+
+            // Watching a variable is keyed by name (see FsmVariableTracker), so a rename has to carry the
+            // entry across or the monitor would sit waiting on a name nothing declares any more.
+            if (_tracker.IsVariableTracked(fsmKey, variableName))
+            {
+                _tracker.UntrackVariable(fsmKey, variableName);
+                _tracker.TrackVariable(fsmKey, newName);
+            }
+
+            _showStatus("Variable Renamed", _ui.SuccessColor);
+            RebuildContent(_cachedFsm, _cachedStateName);
+        };
+
+        CanvasButton deleteButton = content.Add(new CanvasButton($"Row{cursor.Count++}", _ui));
+        deleteButton.NormalTint = _ui.DestructiveColor;
+        deleteButton.ToggledTint = _ui.DestructiveColor;
+        deleteButton.Tint = _ui.DestructiveColor;
+        deleteButton.Text.Text = "x";
+        deleteButton.Text.Color = Color.white;
+        deleteButton.LocalPosition = new Vector2(indent + nameWidth + SeqRowGap, rowY);
+        deleteButton.Size = new Vector2(CloseButtonSize, RowHeight);
+        deleteButton.Build();
+        deleteButton.OnClicked += () =>
+        {
+            // Untracked first: the tracker resolves a watched variable by name on every poll, and this is
+            // about to make that name unresolvable.
+            if (_tracker.IsVariableTracked(fsmKey, variableName))
+            {
+                _tracker.UntrackVariable(fsmKey, variableName);
+            }
+
+            _editManager.RemoveVariable(fsmKey, variableName);
+            _showStatus("Variable Removed", _ui.SuccessColor);
+            RebuildContent(_cachedFsm, _cachedStateName);
+        };
     }
 
     private void AddReadOnlyGroup<T>(CanvasPanel content, RowCursor cursor, string fsmKey, string typeName, T[] items, Func<T, string> formatValue) where T : NamedVariable
@@ -2163,6 +2778,83 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
         RebuildContent(_cachedFsm, _cachedStateName);
     }
 
+    // ---- "Add Global Event" box ----
+
+    // Installs a new global transition into the selected state, firing under the typed event name, so any
+    // FSM that broadcasts/sends that event can drive this FSM straight into that state from wherever it
+    // currently is. The name is taken verbatim (minus surrounding whitespace) rather than matched against
+    // an existing-events list: the whole point is naming an event this FSM doesn't listen for yet, which
+    // very often is one another FSM already sends.
+    private void CommitAddGlobalEvent()
+    {
+        if (_cachedFsm?.Component == null || _cachedStateName == null)
+        {
+            _showStatus("Select A State First", _ui.ErrorColor);
+            return;
+        }
+
+        string fsmKey = FsmIdentity.GetFsmKey(_cachedFsm.Component);
+        if (!_editManager.AddGlobalEvent(fsmKey, _addEventNameField.LiveText, _cachedStateName, out string failureReason))
+        {
+            _showStatus(failureReason, _ui.ErrorColor);
+            return;
+        }
+
+        _showStatus($"Global Event Added -> {_cachedStateName}", _ui.SuccessColor);
+        _addEventNameField.Text = "";
+
+        RebuildContent(_cachedFsm, _cachedStateName);
+    }
+
+    // ---- "Add Variable" box ----
+
+    // Declares a variable of the box's currently-picked type, named by whatever was typed into the box - or,
+    // with the name left blank, by the same generated name a type block's own "+" would have used, so the
+    // box works as a one-click "give me another one of these" too. Names are free-form: unlike an event, a
+    // variable name is only ever resolved against this FSM's own variables, so there's nothing to match it
+    // against beyond the collision check FsmEditManager.AddVariable already does.
+    private void CommitAddVariable()
+    {
+        if (_cachedFsm?.Component == null)
+        {
+            _showStatus("No Live Fsm Selected", _ui.ErrorColor);
+            return;
+        }
+
+        string fsmKey = FsmIdentity.GetFsmKey(_cachedFsm.Component);
+        string typedName = _addVariableNameField.LiveText;
+        string variableName = typedName.Trim().Length > 0 ? typedName : _editManager.MakeAddedVariableName(fsmKey, _addVariableTypeName);
+
+        if (!_editManager.AddVariable(fsmKey, _addVariableTypeName, variableName, out string failureReason))
+        {
+            _showStatus(failureReason, _ui.ErrorColor);
+            return;
+        }
+
+        _showStatus($"{_addVariableTypeName} Variable Added", _ui.SuccessColor);
+        _addVariableNameField.Text = "";
+        _addVariableTypePicker.Hide();
+
+        RebuildContent(_cachedFsm, _cachedStateName);
+    }
+
+    // The per-type "+" on a variable type block's own header (see AddVariableTypeHeaderRow) - same edit as
+    // the add box above, with the type taken from the block that was clicked and the name generated, since
+    // there's nowhere on a header row to type one. It can be renamed in place afterwards, which is the point
+    // of the name field on every added variable's row (see AddAddedVariableRowChrome).
+    private void CommitAddVariableOfType(string fsmKey, string variableTypeName)
+    {
+        string variableName = _editManager.MakeAddedVariableName(fsmKey, variableTypeName);
+        if (!_editManager.AddVariable(fsmKey, variableTypeName, variableName, out string failureReason))
+        {
+            _showStatus(failureReason, _ui.ErrorColor);
+            return;
+        }
+
+        _showStatus($"{variableTypeName} Variable Added", _ui.SuccessColor);
+        RebuildContent(_cachedFsm, _cachedStateName);
+    }
+
     // Polled every frame (CanvasTextField has no "changed" event, only OnSubmit on Enter/click-away - see
     // its own header comment) rather than only on submit, so the results dropdown narrows live as the
     // user types instead of only after they finish. A no-op unless the text actually changed since last
@@ -2376,11 +3068,89 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
 
     private (float LabelWidth, float ValueX, float ValueWidth) ComputeColumns(float indent)
     {
+        // The label column is a column position, not a clip - names are drawn in Overflow mode, so this
+        // fraction only decides where the value column starts. Kept a little under half the row so short
+        // field names (the common case) don't sit a whole empty column away from their own value, while
+        // still leaving the longest names room before they run under the value box drawn over them.
         float available = Mathf.Max(0f, _scrollView.Size.x - indent - BlockRightGap);
-        float labelWidth = available * 0.52f;
-        float valueX = indent + labelWidth + UICommon.ScaleWidth(6);
+        float labelWidth = available * 0.44f;
+        float valueX = indent + labelWidth + UICommon.ScaleWidth(4);
         float valueWidth = Mathf.Max(0f, _scrollView.Size.x - BlockRightGap - valueX);
         return (labelWidth, valueX, valueWidth);
+    }
+
+    // Where a value goes when it doesn't fit the value column beside its own field name: onto its own
+    // line(s) directly below that name, indented past it, with the panel's whole remaining width to wrap
+    // into instead of the ~half of it ComputeColumns leaves a value. A long string, a joined array or a
+    // component/asset path is unreadable clipped to that column, and the alternative - letting it run on
+    // in Overflow mode - draws it straight over the label of whatever row sits to the right/below.
+    //
+    // The field name itself does not move, and neither does the variable-reference tag/arrow drawn at the
+    // right end of that name's row (see AddVariableReferenceOverlay) - only the value drops.
+    private (float X, float Width) StackedValueColumn(float indent)
+    {
+        float x = indent + StackedValueIndent;
+        return (x, Mathf.Max(0f, _scrollView.Size.x - BlockRightGap - x));
+    }
+
+    // Whether a value's text needs that treatment. Measured off the Text component the row has already
+    // built for it: Unity computes preferredWidth from an unconstrained layout regardless of the
+    // component's own wrap mode, so this is the width the value would want on one line, against the width
+    // it actually has. Decided once per rebuild rather than every frame - a row's height would otherwise
+    // change under the layout that positioned it (and under a drag reorder's captured rest positions)
+    // whenever a live value happened to cross the threshold.
+    //
+    // A column with no width at all is the one case that stays inline: it means this panel has been laid
+    // out against a zero Screen width (which has been observed on the frame the UI is first built - see the
+    // design-constants comment at the top of this file), and wrapping into an equally widthless column
+    // below would only turn every value into a column of single characters until the real layout arrives.
+    private static bool ValueOverflowsColumn(Text? measured, float availableWidth) =>
+        measured != null && availableWidth > 0f && measured.preferredWidth > availableWidth;
+
+    // Total height a stacked value's own lines need, wrapped at the width it's just been given. Read back
+    // off the Text component rather than estimated from a character count: Unity wraps on word boundaries,
+    // so the line count isn't a division. preferredHeight measures against the component's current rect
+    // width, so the caller must have assigned the stacked width before calling this.
+    //
+    // Rounded up to a whole number of rows so a stacked value still lands on the same row grid every other
+    // row uses, which also leaves the wrapped block a little vertical air at both ends (its text stays
+    // vertically centered in whatever height it gets).
+    private static float StackedValueHeight(Text? measured)
+    {
+        float wrapped = measured?.preferredHeight ?? 0f;
+        return Mathf.Max(RowHeight, Mathf.Ceil(wrapped / RowHeight) * RowHeight);
+    }
+
+    // Keeps a stacked value honest as its text changes under it: unlike an inline value - which is free to
+    // grow, since its row's height doesn't depend on it - a stacked one that outgrows the lines this
+    // rebuild sized it for would draw over the rows below (CanvasText overflows vertically), so ask for a
+    // rebuild instead. Grow-only: a value that got *shorter* just leaves a blank line until the next
+    // rebuild, which is a far better trade than re-laying out the whole tab on every frame a ticking value
+    // happens to shed a digit.
+    //
+    // Held off while the user is in the middle of something a rebuild would interrupt - typing in a field
+    // (which the rebuild would destroy mid-edit), a reorder drag (whose captured rest positions the rebuild
+    // would invalidate), or a variable picker (which RebuildContent closes outright). A value one line too
+    // tall for a moment longer is not worth any of those.
+    private void TrackStackedValueHeight(Text? measured, float allocatedHeight)
+    {
+        if (measured == null)
+        {
+            return;
+        }
+
+        _valueRefreshers.Add(() =>
+        {
+            if (CanvasTextField.AnyFieldFocused || _variablePicker.IsOpen || _actionDragSourceIndex >= 0)
+            {
+                return;
+            }
+
+            if (measured.preferredHeight > allocatedHeight)
+            {
+                _rebuildRequested = true;
+            }
+        });
     }
 
     // Draws a small watch-toggle dot at the row's current indent and returns a bumped indent for the
@@ -2417,8 +3187,11 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
 
     // colorProvider, when given, is re-read every frame via _valueRefreshers instead of just once at
     // build time - used by AddActionHeaderRow so a right-click-disabled action's header greys out
-    // without needing a full RebuildContent (see BuildActionsRows).
-    private void AddSectionHeaderRow(CanvasPanel content, RowCursor cursor, string title, float indent, Func<Color>? colorProvider = null)
+    // without needing a full RebuildContent (see BuildActionsRows). rightReserve stops the title short of
+    // the section's own right edge, for a header sharing its row with a button (see
+    // AddVariableTypeHeaderRow); zero for every other caller, which spans the full width as before.
+    private void AddSectionHeaderRow(CanvasPanel content, RowCursor cursor, string title, float indent, Func<Color>? colorProvider = null,
+        float rightReserve = 0f)
     {
         CanvasText header = content.Add(new CanvasText($"Row{cursor.Count++}", _ui));
         header.Text = title;
@@ -2427,7 +3200,7 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
         header.Color = colorProvider != null ? colorProvider() : _ui.TypeBadgeColor;
         header.Overflow = HorizontalWrapMode.Overflow;
         header.LocalPosition = new Vector2(indent, cursor.Y);
-        header.Size = new Vector2(Mathf.Max(0f, _scrollView.Size.x - indent - BlockRightGap), HeaderRowHeight);
+        header.Size = new Vector2(Mathf.Max(0f, _scrollView.Size.x - indent - BlockRightGap - rightReserve), HeaderRowHeight);
         header.Build();
 
         if (colorProvider != null)
@@ -2659,6 +3432,23 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
         cursor.Y += ArraySeparatorHeight + ArraySeparatorGap;
     }
 
+    // Divider marking where an action's public parameters end and its private runtime fields begin. Runs
+    // from the block's own row indent (unlike AddArraySeparatorRow's field-indented, array-scoped line) at
+    // the label color those private rows themselves use, so it reads as introducing the group below it -
+    // this is what tells the two apart now that private rows carry no per-row marker of their own.
+    private void AddPrivateFieldSeparatorRow(CanvasPanel content, RowCursor cursor)
+    {
+        cursor.Y += PrivateFieldSeparatorGap;
+
+        CanvasImage line = content.Add(new CanvasImage($"Row{cursor.Count++}", _ui));
+        line.Tint = _ui.HiddenFieldLabelColor;
+        line.LocalPosition = new Vector2(RowIndent, cursor.Y);
+        line.Size = new Vector2(Mathf.Max(0f, _scrollView.Size.x - RowIndent - BlockRightGap), PrivateFieldSeparatorHeight);
+        line.Build();
+
+        cursor.Y += PrivateFieldSeparatorHeight + PrivateFieldSeparatorGap;
+    }
+
     // An array's own name label, with its element count as an editable field in the value column (the
     // same input box every other editable row uses - see AddTextFieldRow) - the "Add new elements to
     // existing arrays" feature's entry point. Submitting a count grows or shrinks the array by the
@@ -2758,7 +3548,7 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
     // an action field row - see AddActionFieldRow/AddActionFieldArrayRows' IsActionDisabled) overrides
     // both colors to ActionDisabledTextColor while that action is right-click-disabled, also re-read
     // every frame so it stays in sync without a full rebuild.
-    private void AddReadOnlyRow(CanvasPanel content, RowCursor cursor, string label, Func<string> readValue, Color valueColor, float indent, Color? labelColor = null, Func<bool>? isDisabled = null)
+    private void AddReadOnlyRow(CanvasPanel content, RowCursor cursor, string label, Func<string> readValue, Color valueColor, float indent, Color? labelColor = null, Func<bool>? isDisabled = null, float valueReserve = 0f)
     {
         (float labelWidth, float valueX, float valueWidth) = ComputeColumns(indent);
 
@@ -2775,8 +3565,29 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
         valueText.Color = isDisabled != null && isDisabled() ? _ui.ActionDisabledTextColor : valueColor;
         valueText.Overflow = HorizontalWrapMode.Overflow;
         valueText.LocalPosition = new Vector2(valueX, cursor.Y);
-        valueText.Size = new Vector2(valueWidth, RowHeight);
+
+        // valueReserve keeps the text clear of the variable-reference tag/arrow drawn over this same
+        // stretch of row (see AddVariableReferenceOverlay); zero for every other caller.
+        float inlineValueWidth = Mathf.Max(0f, valueWidth - valueReserve);
+        valueText.Size = new Vector2(inlineValueWidth, RowHeight);
         valueText.Build();
+
+        // Too long for that column - drop the whole value onto wrapped lines of its own below the label
+        // (see StackedValueColumn) and grow this row by their height. The reserve above no longer applies:
+        // the tag/arrow stay up on the label's row, so nothing is drawn over the lines the value moves to.
+        float rowHeight = RowHeight;
+        float stackedHeight = 0f;
+        if (ValueOverflowsColumn(valueText.TextComponent, inlineValueWidth))
+        {
+            (float stackedX, float stackedWidth) = StackedValueColumn(indent);
+            valueText.Overflow = HorizontalWrapMode.Wrap;
+            valueText.LocalPosition = new Vector2(stackedX, cursor.Y + RowHeight);
+            valueText.Size = new Vector2(stackedWidth, RowHeight);
+
+            stackedHeight = StackedValueHeight(valueText.TextComponent);
+            valueText.Size = new Vector2(stackedWidth, stackedHeight);
+            rowHeight += stackedHeight;
+        }
 
         _valueRefreshers.Add(() => valueText.Text = readValue());
         if (isDisabled != null)
@@ -2789,12 +3600,23 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
             });
         }
 
-        cursor.Y += RowHeight;
+        // After the refresher that assigns the text, so it measures this frame's value, not last frame's.
+        if (stackedHeight > 0f)
+        {
+            TrackStackedValueHeight(valueText.TextComponent, stackedHeight);
+        }
+
+        cursor.Y += rowHeight;
     }
 
     // readCurrent is re-invoked every frame (see _valueRefreshers), same reasoning as AddReadOnlyRow.
     // isDisabled: see AddReadOnlyRow's own comment - also greys the toggle button's background/text.
-    private void AddBoolRow(CanvasPanel content, RowCursor cursor, string label, Func<bool> readCurrent, float indent, Action<bool> onToggle, Color? labelColor = null, Func<bool>? isDisabled = null)
+    // valueReserve: how much of the toggle's right end is overlaid by something else (the
+    // variable-reference tag/arrow - see AddVariableReferenceOverlay). The button keeps its full width, so
+    // that overlay still sits inside the one box, but its True/False label centers in the space left over
+    // rather than in the whole box - centered on the box, the label drifts right under the tag and reads
+    // as off-centre for the space it actually has. Zero for every other caller, which centers as before.
+    private void AddBoolRow(CanvasPanel content, RowCursor cursor, string label, Func<bool> readCurrent, float indent, Action<bool> onToggle, Color? labelColor = null, Func<bool>? isDisabled = null, float valueReserve = 0f)
     {
         (float labelWidth, float valueX, float valueWidth) = ComputeColumns(indent);
 
@@ -2809,8 +3631,16 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
         CanvasButton toggle = content.Add(new CanvasButton($"Row{cursor.Count++}", _ui));
         toggle.Toggled = readCurrent();
         toggle.Text.Text = toggle.Toggled.ToString();
+
+        // Overflow, not CanvasText's default Wrap: CanvasText overflows vertically, so a narrow toggle whose
+        // label wrapped onto a second line would spill over the rows above and below this one.
+        toggle.Text.Overflow = HorizontalWrapMode.Overflow;
         toggle.LocalPosition = new Vector2(valueX, cursor.Y);
         toggle.Size = new Vector2(valueWidth, RowHeight);
+        if (valueReserve > 0f)
+        {
+            toggle.LabelWidth = Mathf.Max(0f, valueWidth - valueReserve);
+        }
         if (isDisabled != null && isDisabled())
         {
             toggle.NormalTint = _ui.ActionDisabledFieldBackgroundColor;
@@ -2855,8 +3685,10 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
     // readCurrent is the same re-read, invoked again every frame thereafter (see _valueRefreshers) via
     // UpdateDefaultText, which itself no-ops while the field is focused - so continuous refresh never
     // fights with the user actively typing into this exact field. isDisabled: see AddReadOnlyRow's own
-    // comment - also greys the input box's background to look more deselected/inert.
-    private void AddTextFieldRow(CanvasPanel content, RowCursor cursor, string label, Func<string> readCurrent, Color valueColor, float indent, Func<string, string> onSubmit, Color? labelColor = null, Func<bool>? isDisabled = null)
+    // comment - also greys the input box's background to look more deselected/inert. Returns the field it
+    // built, for the one caller that needs to know whether the user is focused on it right now (see
+    // AddActionFieldRow's variable-reference overlay); every other caller ignores it.
+    private CanvasTextField AddTextFieldRow(CanvasPanel content, RowCursor cursor, string label, Func<string> readCurrent, Color valueColor, float indent, Func<string, string> onSubmit, Color? labelColor = null, Func<bool>? isDisabled = null, float valueReserve = 0f)
     {
         (float labelWidth, float valueX, float valueWidth) = ComputeColumns(indent);
 
@@ -2884,8 +3716,14 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
         valueField.Text = readCurrent();
         valueField.Color = startsDisabled ? _ui.ActionDisabledTextColor : valueColor;
         valueField.Overflow = HorizontalWrapMode.Overflow;
-        valueField.LocalPosition = new Vector2(valueX + 3f, cursor.Y);
-        valueField.Size = new Vector2(Mathf.Max(0f, valueWidth - 6f), RowHeight);
+        valueField.LocalPosition = new Vector2(valueX + ValueBoxInset, cursor.Y);
+
+        // Narrower than the box it sits in by valueReserve, so the typed value stops short of the
+        // variable-reference tag/arrow drawn over the right end of that same box (see
+        // AddVariableReferenceOverlay) - the box itself stays full width, so both read as one field.
+        // Zero for every other caller, which then fills the box as before.
+        float inlineValueWidth = Mathf.Max(0f, valueWidth - ValueBoxInset * 2f - valueReserve);
+        valueField.Size = new Vector2(inlineValueWidth, RowHeight);
         valueField.Build();
         valueField.OnSubmit += text =>
         {
@@ -2893,6 +3731,29 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
             // (InputField.onSubmit fires before onEndEdit), and UpdateDefaultText no-ops while focused.
             valueField.Text = onSubmit(text);
         };
+
+        // Same drop-below-the-label treatment a read-only value gets when it doesn't fit its column (see
+        // AddReadOnlyRow), box and all - the field stays fully editable there, just wrapped over as many
+        // lines as its value needs and given the panel's whole width to use. MultiLine is what makes those
+        // lines wrap rather than run off the right edge; Return still commits, so nothing about how this
+        // row is edited changes.
+        float rowHeight = RowHeight;
+        float stackedHeight = 0f;
+        if (ValueOverflowsColumn(valueField.TextComponent, inlineValueWidth))
+        {
+            (float stackedX, float stackedWidth) = StackedValueColumn(indent);
+            float stackedTextWidth = Mathf.Max(0f, stackedWidth - ValueBoxInset * 2f);
+            valueField.MultiLine = true;
+            valueField.Overflow = HorizontalWrapMode.Wrap;
+            valueField.LocalPosition = new Vector2(stackedX + ValueBoxInset, cursor.Y + RowHeight);
+            valueField.Size = new Vector2(stackedTextWidth, RowHeight);
+
+            stackedHeight = StackedValueHeight(valueField.TextComponent);
+            valueField.Size = new Vector2(stackedTextWidth, stackedHeight);
+            background.LocalPosition = new Vector2(stackedX, cursor.Y + RowHeight);
+            background.Size = new Vector2(stackedWidth, stackedHeight);
+            rowHeight += stackedHeight;
+        }
 
         _valueRefreshers.Add(() => valueField.UpdateDefaultText(readCurrent()));
         if (isDisabled != null)
@@ -2906,6 +3767,13 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
             });
         }
 
-        cursor.Y += RowHeight;
+        // After the refresher that assigns the text - see AddReadOnlyRow's own call.
+        if (stackedHeight > 0f)
+        {
+            TrackStackedValueHeight(valueField.TextComponent, stackedHeight);
+        }
+
+        cursor.Y += rowHeight;
+        return valueField;
     }
 }

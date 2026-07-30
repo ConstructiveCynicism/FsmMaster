@@ -27,10 +27,6 @@ internal sealed class FsmTabStripPanel : CanvasPanel
     // flush against the tab's own edges/border.
     private const float SelectedTabTextPadding = 16f;
 
-    // Radians/second for the sine wave driving a blinking tab's select-button tint - see Refresh's own
-    // FsmTabState.EventHighlightBlink handling.
-    private const float BlinkSpeed = 6f;
-
     public const float TabRowHeight = 40f;
     public const float TotalHeight = ScrollbarHeight + ScrollbarGap + TabRowHeight;
 
@@ -120,10 +116,16 @@ internal sealed class FsmTabStripPanel : CanvasPanel
             // event. Overwrites whatever the Toggled assignment above just set, so this always wins
             // visually while the flag is set; FsmTabManager.Focus clears it the moment the player
             // actually clicks through to this tab, so it never pulses the active tab itself for long.
+            // Driven by the graph overlay's own search pulse rather than a rate of its own: a tab blinks
+            // because an event search put a match on it, and the states it is pointing at are pulsing to
+            // the same color at the same rate on the graph behind it. Two separate animations for one
+            // event drift out of phase and stop reading as the same thing.
             if (widget.Tab.EventHighlightBlink)
             {
-                float pulse = (Mathf.Sin(Time.unscaledTime * BlinkSpeed) + 1f) * 0.5f;
-                widget.SelectButton.Tint = Color.Lerp(widget.SelectButton.NormalTint, _ui.SuccessColor, pulse);
+                widget.SelectButton.Tint = Color.Lerp(
+                    widget.SelectButton.NormalTint,
+                    _ui.SearchHighlightColor,
+                    FsmGraphOverlay.GetSearchPulse());
             }
         }
 

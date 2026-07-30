@@ -37,6 +37,14 @@ internal sealed class FsmInfo
     public string ActiveStateName { get; set; } = "";
     public List<FsmStateInfo> States { get; set; } = new();
     public List<FsmTransitionInfo> GlobalTransitions { get; set; } = new();
+
+    // True when this was collected from an Fsm that hadn't run InitData() yet (its owning GameObject has
+    // never been active), in which case every state's Actions list is empty - see
+    // FsmDataCollector.CollectStateInfo for why the actions can't be read at that point. States,
+    // transitions and names are all deserialized data and are complete either way. Whoever caches an
+    // FsmInfo has to re-collect once Fsm.Initialized turns true (see FsmGraphOverlay.ResolveFsmInfo) -
+    // InitData() loads the real action array then, and this one would stay empty forever otherwise.
+    public bool ActionsUnavailable { get; set; }
 }
 
 // One state's own actions and outgoing transitions.
@@ -56,11 +64,35 @@ internal sealed class FsmActionInfo
     public List<FsmActionFieldInfo> Fields { get; set; } = new();
 }
 
+// Whether one action field (or one element of an array-typed one) reads and writes through one of the
+// FSM's own named variables, and which. PlayMaker resolves a parameter that was configured to reference a
+// variable to the FSM's own NamedVariable instance while deserializing the action, so a referencing field
+// literally *is* that variable and its Name is the reference; an unreferenced parameter keeps an
+// action-private instance whose Name is empty. See FsmDataCollector.DescribeBinding.
+internal sealed class FsmVariableBinding
+{
+    // False for a field that isn't a NamedVariable at all (FsmEvent, FsmOwnerDefault, a plain int, ...) -
+    // nothing to reference, and nothing to offer a reference control for.
+    public bool IsBindable { get; set; }
+
+    // The referenced variable's name, or "" when the field holds its own inline value instead.
+    public string VariableName { get; set; } = "";
+
+    // PlayMaker's "None": an optional parameter explicitly left unset (its use-variable flag is on but it
+    // names no variable), which actions read as "this parameter wasn't supplied" rather than as a value.
+    public bool IsNone { get; set; }
+}
+
 // One reflected field on an action, with its current value and display metadata.
 internal sealed class FsmActionFieldInfo
 {
     public string FieldName { get; set; } = "";
     public object? FieldValue { get; set; }
+
+    // Whether this field currently reads/writes one of the FSM's named variables (and which one) as
+    // opposed to holding its own inline value - see FsmVariableBinding. Always non-null; IsBindable is
+    // false for a field that can't reference a variable at all.
+    public FsmVariableBinding Binding { get; set; } = new();
 
     // The reflection handle CollectActions already had in hand when it read FieldValue - carried here
     // so a caller (FsmActiveStatePanel) can re-read a raw (non-NamedVariable) field's current value

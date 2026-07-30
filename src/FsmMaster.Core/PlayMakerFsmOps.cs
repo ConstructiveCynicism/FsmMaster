@@ -98,6 +98,65 @@ internal static class PlayMakerFsmOps
         return fsmEvent;
     }
 
+    // Installs a global transition for an event the FSM has no global transition for yet, and returns
+    // whether the FSM's own event list had to be extended to declare it (see RemoveGlobalEventTransition,
+    // which needs to know whether that declaration is ours to take back out again).
+    //
+    // Unlike AddGlobalTransition above this goes through PlayMaker's interning table, because a global
+    // transition added while the game is running is only ever reachable if it holds the SAME FsmEvent
+    // instance the sender resolved: Fsm.ProcessEvent matches global transitions by reference equality
+    // against the event a broadcast/send resolved by name (Fsm.BroadcastEvent -> FsmEvent.GetFsmEvent),
+    // and the once-per-Fsm re-resolve that would otherwise fix a non-interned event up
+    // (Fsm.InitData/InitEvents) has long since run by then. GetFsmEvent's FsmEvent overload is the one
+    // that registers an unseen name in that table - its string overload hands back an unregistered
+    // throwaway instead. An event name that already exists is reused exactly as-is rather than being
+    // promoted to global: the table is process-wide and shared with every other FSM, and globality is a
+    // PlayMaker editor/authoring concept that event dispatch itself never consults.
+    public static FsmEvent AddGlobalEventTransition(this Fsm fsm, string eventName, string toState, out bool declaredOnFsm)
+    {
+        FsmEvent fsmEvent = FsmEvent.FindEvent(eventName) ?? FsmEvent.GetFsmEvent(new FsmEvent(eventName) { IsGlobal = true });
+
+        fsm.GlobalTransitions = AppendToArray(fsm.GlobalTransitions, new FsmTransition
+        {
+            ToState = toState,
+            FsmEvent = fsmEvent,
+        });
+
+        declaredOnFsm = !DeclaresEvent(fsm, eventName);
+        if (declaredOnFsm)
+        {
+            fsm.Events = AppendToArray(fsm.Events, fsmEvent);
+        }
+
+        return fsmEvent;
+    }
+
+    // The counterpart to AddGlobalEventTransition. removeDeclaration must only be true when that call
+    // reported adding the declaration itself - an event the FSM already declared before FsmMaster touched
+    // it stays declared, since other transitions and actions on the same FSM may still name it.
+    public static void RemoveGlobalEventTransition(this Fsm fsm, string eventName, bool removeDeclaration)
+    {
+        fsm.RemoveGlobalTransition(eventName);
+
+        if (removeDeclaration)
+        {
+            fsm.Events = RemoveFromArray(fsm.Events, e => e != null && e.Name == eventName);
+        }
+    }
+
+    private static bool DeclaresEvent(Fsm fsm, string eventName)
+    {
+        foreach (FsmEvent declared in fsm.Events)
+        {
+            if (declared != null && declared.Name == eventName)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     public static bool ChangeTransition(this Fsm fsm, string stateName, string eventName, string toState)
     {
         FsmTransition? transition = fsm.MustGetState(stateName).GetTransition(eventName);
@@ -131,6 +190,175 @@ internal static class PlayMakerFsmOps
     public static void RemoveGlobalTransition(this Fsm fsm, string globalEventName)
     {
         fsm.GlobalTransitions = RemoveFromArray(fsm.GlobalTransitions, t => t.EventName == globalEventName);
+    }
+
+    // ---- Variables ----
+    // An FSM's variables live in one typed array per variable type (FsmVariables.FloatVariables and
+    // friends), so declaring or deleting one means replacing the array for that one type and then telling
+    // FsmVariables to forget whatever name lookup it had built - see RefreshVariableLookup.
+
+    // Declares a brand-new variable of the given type on this Fsm and returns it. Null for any type this
+    // can't build from a type choice alone: Enum needs a backing enum type, Array an element type, and
+    // GameObject/Object/Material/Texture a value there's nowhere to pick from yet, so none of those are
+    // offered as addable (see FsmEditManager.AddableVariableTypes).
+    public static NamedVariable? AddVariable(this Fsm fsm, VariableType type, string name)
+    {
+        FsmVariables variables = fsm.Variables;
+        NamedVariable? created;
+
+        switch (type)
+        {
+            case VariableType.Float:
+            {
+                var variable = new FsmFloat();
+                variables.FloatVariables = AppendToArray(variables.FloatVariables, variable);
+                created = variable;
+                break;
+            }
+            case VariableType.Int:
+            {
+                var variable = new FsmInt();
+                variables.IntVariables = AppendToArray(variables.IntVariables, variable);
+                created = variable;
+                break;
+            }
+            case VariableType.Bool:
+            {
+                var variable = new FsmBool();
+                variables.BoolVariables = AppendToArray(variables.BoolVariables, variable);
+                created = variable;
+                break;
+            }
+            case VariableType.String:
+            {
+                var variable = new FsmString();
+                variables.StringVariables = AppendToArray(variables.StringVariables, variable);
+                created = variable;
+                break;
+            }
+            case VariableType.Vector2:
+            {
+                var variable = new FsmVector2();
+                variables.Vector2Variables = AppendToArray(variables.Vector2Variables, variable);
+                created = variable;
+                break;
+            }
+            case VariableType.Vector3:
+            {
+                var variable = new FsmVector3();
+                variables.Vector3Variables = AppendToArray(variables.Vector3Variables, variable);
+                created = variable;
+                break;
+            }
+            case VariableType.Rect:
+            {
+                var variable = new FsmRect();
+                variables.RectVariables = AppendToArray(variables.RectVariables, variable);
+                created = variable;
+                break;
+            }
+            case VariableType.Quaternion:
+            {
+                var variable = new FsmQuaternion();
+                variables.QuaternionVariables = AppendToArray(variables.QuaternionVariables, variable);
+                created = variable;
+                break;
+            }
+            case VariableType.Color:
+            {
+                var variable = new FsmColor();
+                variables.ColorVariables = AppendToArray(variables.ColorVariables, variable);
+                created = variable;
+                break;
+            }
+            default:
+                return null;
+        }
+
+        // Named after construction rather than through the string constructor: that constructor also flips
+        // UseVariable on, which is a statement about an action *parameter* reading some variable, not about
+        // a variable the FSM itself declares.
+        created.SetVariableName(fsm, name);
+        return created;
+    }
+
+    // Deletes a variable declared on this Fsm, by name. False when nothing of that name is declared or it's
+    // of a type AddVariable can't create, so a caller can never delete a variable FsmMaster couldn't have
+    // added in the first place.
+    public static bool RemoveVariable(this Fsm fsm, string name)
+    {
+        FsmVariables variables = fsm.Variables;
+        NamedVariable? existing = variables.FindVariable(name);
+        if (existing == null)
+        {
+            return false;
+        }
+
+        switch (existing.VariableType)
+        {
+            case VariableType.Float:
+                variables.FloatVariables = RemoveFromArray(variables.FloatVariables, v => v != null && v.Name == name);
+                break;
+            case VariableType.Int:
+                variables.IntVariables = RemoveFromArray(variables.IntVariables, v => v != null && v.Name == name);
+                break;
+            case VariableType.Bool:
+                variables.BoolVariables = RemoveFromArray(variables.BoolVariables, v => v != null && v.Name == name);
+                break;
+            case VariableType.String:
+                variables.StringVariables = RemoveFromArray(variables.StringVariables, v => v != null && v.Name == name);
+                break;
+            case VariableType.Vector2:
+                variables.Vector2Variables = RemoveFromArray(variables.Vector2Variables, v => v != null && v.Name == name);
+                break;
+            case VariableType.Vector3:
+                variables.Vector3Variables = RemoveFromArray(variables.Vector3Variables, v => v != null && v.Name == name);
+                break;
+            case VariableType.Rect:
+                variables.RectVariables = RemoveFromArray(variables.RectVariables, v => v != null && v.Name == name);
+                break;
+            case VariableType.Quaternion:
+                variables.QuaternionVariables = RemoveFromArray(variables.QuaternionVariables, v => v != null && v.Name == name);
+                break;
+            case VariableType.Color:
+                variables.ColorVariables = RemoveFromArray(variables.ColorVariables, v => v != null && v.Name == name);
+                break;
+            default:
+                return false;
+        }
+
+        RefreshVariableLookup(variables);
+        return true;
+    }
+
+    // Renames a declared variable in place, keeping the FSM's own name lookup in step with it. Every action
+    // field reading the variable holds this exact object (see FsmDataCollector.DescribeBinding), so nothing
+    // else has to be re-pointed - a field pointed at it keeps reading it under its new name.
+    //
+    // PlayMaker's newer builds refuse the Name setter outright (it only logs a warning telling you to use
+    // SetName instead), while the older builds every Hollow Knight target ships have no SetName at all and
+    // a Name setter that simply assigns - hence the split rather than one call that works everywhere.
+    public static void SetVariableName(this NamedVariable variable, Fsm fsm, string name)
+    {
+    #if NET35 || NET472
+        variable.Name = name;
+    #else
+        variable.SetName(name);
+    #endif
+
+        RefreshVariableLookup(fsm.Variables);
+    }
+
+    // Newer PlayMaker builds resolve a variable by name through a cached name -> variable dictionary built
+    // once on first use, so a variable added, deleted or renamed behind its back stays invisible (or stays
+    // findable under a name nothing declares) until that cache is dropped. The older builds the Hollow
+    // Knight targets ship scan the typed arrays on every lookup instead, with no cache to drop and no
+    // Reinitialize to call.
+    private static void RefreshVariableLookup(FsmVariables variables)
+    {
+    #if !NET35 && !NET472
+        variables.Reinitialize();
+    #endif
     }
 
     public static void AddAction(this FsmState state, FsmStateAction action)

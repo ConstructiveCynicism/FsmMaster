@@ -17,15 +17,17 @@ namespace FsmMaster;
 //     action's result event - and all of those fire into the FSM that owns the action, which is the FSM
 //     the user is already looking at. Matching those listed the FSM's own internal wiring instead of the
 //     cross-FSM senders that explain where an event actually comes from.
-//  2. Its target has to resolve to the FSM being searched from, or be a broadcast that reaches
-//     everything. Otherwise every unrelated object in the room that happens to send a common event name
-//     ("HIT", "LAND", "WAKE") lights up, which is most of them.
+//  2. Its target has to be a broadcast that reaches every FSM, or resolve specifically to the FSM being
+//     searched from. Otherwise every unrelated object in the room that happens to send a common event
+//     name ("HIT", "LAND", "WAKE") lights up, which is most of them.
 //
-// Filter 2 is a best-effort static read of parameters that are only truly known at send time: a target
-// GameObject can come from a variable that isn't populated yet, and the bespoke senders build their
-// target internally from data this can't see. Unresolvable always resolves to "yes, it could reach you"
-// - a false positive costs one extra highlighted state, a false negative hides the answer the search
-// exists to find.
+// Filter 2 is a static read of parameters that are only truly known at send time, so it is deliberately
+// conservative: anything it cannot resolve to one of those two cases - a target fed from a variable
+// that isn't populated yet, PlayMaker's host-FSM/sub-FSM targets (runtime-only relationships), the
+// bespoke senders that build their target internally from data this can't see - counts as *not* a
+// match. The alternative, treating unresolvable as "could reach you", is what made this search list
+// most of the room: an FSM's own self-targeting wiring and every unrelated sender in the scene both
+// came back as hits, which buries the one answer the search exists to find.
 internal static class FsmEventSenders
 {
     // Marker substrings, all matched case-insensitively against a *field* name unless noted:
@@ -34,14 +36,25 @@ internal static class FsmEventSenders
     //   a sender's unrelated string parameters - SendEventToFsm.fsmName being the one that would collide -
     //   can't match an event that happens to share their value.
     // - Fsm: an FsmString naming which FSM on the target object should receive the event.
-    // - Hierarchy: a bool/FsmBool that widens the target from one object to its subtree or its parents.
+    // - Descendants/Ancestors: a bool/FsmBool widening the target from one object to its subtree or to
+    //   its parent chain. Kept as two separate lists because the two directions are not interchangeable:
+    //   PlayMaker's own sendToChildren only ever walks *down* from the target object (see
+    //   Fsm.BroadcastEventToGameObject), so treating a downward send as if it could also reach the
+    //   target's ancestors would match half the scene through any deep-enough hierarchy.
     private const string EventFieldMarker = "event";
     private const string FsmNameFieldMarker = "fsmname";
-    private static readonly string[] HierarchyFieldMarkers = { "children", "recursive", "upwards" };
+    private static readonly string[] DescendantFieldMarkers = { "children", "recursive" };
+    private static readonly string[] AncestorFieldMarkers = { "upwards", "parent" };
 
     // Type names that widen the target the same way the hierarchy flags above do, for the senders that
     // bake the behaviour into a dedicated action instead of exposing a flag.
-    private static readonly string[] HierarchyTypeMarkers = { "Children", "Upwards", "Recursive" };
+    private static readonly string[] DescendantTypeMarkers = { "Children", "Recursive" };
+    private static readonly string[] AncestorTypeMarkers = { "Upwards", "Parent" };
+
+    // Type-name marker for the bespoke senders whose whole job is reaching every FSM (BroadcastEvent and
+    // friends). These are the one case where an *unresolved* target still counts as a match: an empty
+    // gameObject parameter on a broadcast action means "everything in the scene", not "nothing".
+    private const string BroadcastTypeMarker = "Broadcast";
 
     // Two independent sender signals, because no single one covers the real action set:
     //
@@ -59,8 +72,9 @@ internal static class FsmEventSenders
 
     // Index of the first action in state that can send eventName to origin's FSM, or null if none can.
     // senderFsm is the FSM owning state (needed to resolve "use owner" targets against the right object);
-    // origin is the FSM the search was started from. A null origin skips filter 2 entirely, which is what
-    // happens when the searched-from FSM has since been destroyed - better a broad result than none.
+    // origin is the FSM the search was started from. A null origin means there is nothing to aim at -
+    // the searched-from FSM was destroyed mid-search - and skips filter 2 entirely, since narrowing
+    // against a target that no longer exists would return nothing at all rather than a broad result.
     // First match wins, consistent with FsmEditManager.FindExitEvent's own first-match precedent.
     public static int? FindSendingActionIndex(FsmStateInfo state, Fsm senderFsm, PlayMakerFSM? origin, string eventName)
     {
@@ -177,9 +191,15 @@ internal static class FsmEventSenders
         return ParametersReach(action, senderFsm, origin);
     }
 
-    // Mirrors the dispatch in Fsm.Event(FsmEventTarget, FsmEvent) case for case. The two template cases
-    // resolve against runtime-only relationships (a host FSM, a live sub-FSM list) that a static read of
-    // the action can't see, so they fall through to "could reach".
+    // Mirrors the dispatch in Fsm.Event(FsmEventTarget, FsmEvent) case for case.
+    //
+    // Three of the seven targets can never satisfy "broadcast, or specifically this FSM":
+    //  - Self is the sending FSM feeding its own state machine. Even when the search happens to be
+    //    running from that same FSM, that is internal wiring, which is exactly what filter 1 exists to
+    //    strip out - listing it means the search answers "this FSM sends itself this event" instead of
+    //    "here is who sends it to you".
+    //  - HostFSM and SubFSMs resolve against runtime-only relationships (Fsm.Host, Fsm.SubFsmList) that
+    //    aren't readable from the authored action, so neither can be shown to target the searcher.
     private static bool EventTargetReaches(FsmEventTarget eventTarget, Fsm senderFsm, PlayMakerFSM origin)
     {
         bool sendingToSelf = ReferenceEquals(senderFsm.FsmComponent, origin);
@@ -190,9 +210,6 @@ internal static class FsmEventSenders
 
         switch (eventTarget.target)
         {
-            case FsmEventTarget.EventTarget.Self:
-                return sendingToSelf;
-
             case FsmEventTarget.EventTarget.BroadcastAll:
                 return true;
 
@@ -200,29 +217,42 @@ internal static class FsmEventSenders
                 return ReachesGameObject(
                     ResolveOwnerDefault(eventTarget.gameObject, senderFsm),
                     origin,
-                    includeSubtree: eventTarget.sendToChildren != null && eventTarget.sendToChildren.Value);
+                    includeDescendants: eventTarget.sendToChildren != null && eventTarget.sendToChildren.Value,
+                    includeAncestors: false);
 
             case FsmEventTarget.EventTarget.GameObjectFSM:
-                return ReachesGameObject(ResolveOwnerDefault(eventTarget.gameObject, senderFsm), origin, includeSubtree: false)
+                return ReachesGameObject(
+                        ResolveOwnerDefault(eventTarget.gameObject, senderFsm),
+                        origin,
+                        includeDescendants: false,
+                        includeAncestors: false)
                     && MatchesFsmName(eventTarget.fsmName, origin);
 
             case FsmEventTarget.EventTarget.FSMComponent:
-                return eventTarget.fsmComponent == null || ReferenceEquals(eventTarget.fsmComponent, origin);
+                return eventTarget.fsmComponent != null && ReferenceEquals(eventTarget.fsmComponent, origin);
 
             default:
-                return true;
+                return false;
         }
     }
 
     // The bespoke senders that carry no FsmEventTarget still spell their target out as ordinary
     // parameters - an owner/GameObject to send to, sometimes an FSM name to pick one component on it,
-    // sometimes a flag widening it to that object's subtree. An action with none of those (the register
-    // senders, the radius senders) is treated as reaching everything, since nothing here can narrow it.
+    // sometimes a flag widening it to that object's subtree or its parents.
+    //
+    // An action whose target can't be pinned down from those - none present at all (the register
+    // senders), or present but empty at the moment of the search - only counts if the action is a
+    // broadcast by nature, where "no target" genuinely means the whole scene. Anything else is left out:
+    // it is neither a broadcast nor demonstrably aimed at the searching FSM, which is the whole
+    // criterion here.
     private static bool ParametersReach(FsmActionInfo action, Fsm senderFsm, PlayMakerFSM origin)
     {
+        string actionTypeName = action.ActionType.Name;
+
         GameObject? target = null;
         bool sawTarget = false;
-        bool includeSubtree = MentionsAny(action.ActionType.Name, HierarchyTypeMarkers);
+        bool includeDescendants = MentionsAny(actionTypeName, DescendantTypeMarkers);
+        bool includeAncestors = MentionsAny(actionTypeName, AncestorTypeMarkers);
         FsmString? fsmName = null;
 
         foreach (FsmActionFieldInfo field in action.Fields)
@@ -252,22 +282,31 @@ internal static class FsmEventSenders
                     fsmName = fsmString;
                     break;
 
-                case FsmBool flag when MentionsAny(field.FieldName, HierarchyFieldMarkers):
-                    includeSubtree |= flag.Value;
+                case FsmBool flag when MentionsAny(field.FieldName, DescendantFieldMarkers):
+                    includeDescendants |= flag.Value;
                     break;
 
-                case bool flag when MentionsAny(field.FieldName, HierarchyFieldMarkers):
-                    includeSubtree |= flag;
+                case FsmBool flag when MentionsAny(field.FieldName, AncestorFieldMarkers):
+                    includeAncestors |= flag.Value;
+                    break;
+
+                case bool flag when MentionsAny(field.FieldName, DescendantFieldMarkers):
+                    includeDescendants |= flag;
+                    break;
+
+                case bool flag when MentionsAny(field.FieldName, AncestorFieldMarkers):
+                    includeAncestors |= flag;
                     break;
             }
         }
 
-        if (!sawTarget)
+        if (!sawTarget || target == null)
         {
-            return true;
+            return Mentions(actionTypeName, BroadcastTypeMarker);
         }
 
-        return ReachesGameObject(target, origin, includeSubtree) && MatchesFsmName(fsmName, origin);
+        return ReachesGameObject(target, origin, includeDescendants, includeAncestors)
+            && MatchesFsmName(fsmName, origin);
     }
 
     private static GameObject? ResolveOwnerDefault(FsmOwnerDefault? ownerDefault, Fsm senderFsm)
@@ -282,15 +321,17 @@ internal static class FsmEventSenders
             : ownerDefault.GameObject?.Value;
     }
 
-    // A null target is the "not decided yet" case - an unset parameter, or one fed from a variable that
-    // hasn't been populated at the moment of the search - and reads as unconstrained rather than as a
-    // miss. BroadcastEvent's own optional gameObject is the deliberate example: left empty it really does
-    // go to every FSM in the scene.
-    private static bool ReachesGameObject(GameObject? target, PlayMakerFSM origin, bool includeSubtree)
+    // A null target is either an unset parameter or one fed from a variable that hasn't been populated
+    // at the moment of the search. Neither is a match: PlayMaker drops a targeted send with an empty
+    // GameObject outright (Fsm.BroadcastEventToGameObject and Fsm.SendEventToFsmOnGameObject both return
+    // immediately on a null object), so nothing is delivered to anyone. The one case where an empty
+    // target does mean "everyone" - a broadcast action - never reaches here; ParametersReach answers it
+    // before calling this.
+    private static bool ReachesGameObject(GameObject? target, PlayMakerFSM origin, bool includeDescendants, bool includeAncestors)
     {
         if (target == null)
         {
-            return true;
+            return false;
         }
 
         if (ReferenceEquals(target, origin.gameObject))
@@ -298,10 +339,11 @@ internal static class FsmEventSenders
             return true;
         }
 
-        // Both directions: sendToChildren-style targets walk down from the target, the Upwards senders
-        // walk up from it, and which one a given action means isn't reliably readable from here.
-        return includeSubtree
-            && (origin.transform.IsChildOf(target.transform) || target.transform.IsChildOf(origin.transform));
+        // Descendants: a sendToChildren-style target walks down, so it reaches origin when origin sits
+        // under it. Ancestors: an Upwards-style sender walks up from the target, reaching origin when
+        // the target sits under origin instead.
+        return (includeDescendants && origin.transform.IsChildOf(target.transform))
+            || (includeAncestors && target.transform.IsChildOf(origin.transform));
     }
 
     // An empty FSM name means "whichever FSM is first on that object" (see Fsm.SendEventToFsmOnGameObject),

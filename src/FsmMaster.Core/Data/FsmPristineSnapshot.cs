@@ -34,6 +34,17 @@ internal sealed class FsmPristineSnapshot
     // an existing capture on a second edit (recapturing the ALREADY-EDITED array as "pristine").
     public Dictionary<string, Dictionary<Fsm, FsmStateAction[]>> OriginalActionOrders { get; } = new();
 
+    // (state, action index, field, array index) -> owning Fsm -> the exact NamedVariable object that
+    // field/element held before FsmMaster first re-pointed it (null for an array slot that held nothing).
+    // Object references per instance, for the same reason OriginalActionOrders keeps them: a referencing
+    // field holds the FSM's own variable object and an inline one holds an action-private instance
+    // carrying that action's literal value plus PlayMaker's own None flag (see
+    // FsmDataCollector.DescribeBinding), and no by-name/by-value record can reconstruct either exactly.
+    // OriginalValues.ActionFieldBindings records the same slots in plain-data form alongside this, which is
+    // what the "has this been dialed back to how it started" comparison reads; restoring is always done
+    // from the object captured here.
+    public Dictionary<(string StateName, int ActionIndex, string FieldName, int ArrayIndex), Dictionary<Fsm, NamedVariable?>> OriginalActionFieldBindings { get; } = new();
+
     // The synthetic exit action injected into each neutered state instance - one entry per live instance
     // touched, since every duplicate gets its own action object.
     public List<FsmStateAction> InjectedExitActions { get; } = new();
@@ -47,6 +58,21 @@ internal sealed class FsmPristineSnapshot
     // to this length so Reset removes any element FsmMaster appended, not just the values already there
     // when the session started - value-only pristine capture (OriginalValues.VariableOverrides/
     // ActionFieldOverrides) has no notion of "this index shouldn't exist at all."
+    // Global events FsmMaster added to this FsmKey that the FSM never had one for (see
+    // FsmEditManager.AddGlobalEvent), mapped to whether the FSM's own event list had to be extended to
+    // declare each one. Same "this shouldn't exist at all" case as the array lengths below rather than a
+    // value to restore: nothing in OriginalValues could ever put back a transition that never existed, so
+    // RestoreSnapshot deletes these outright. One shared list per key, on the same
+    // structurally-identical-duplicates assumption as NeuteredActionIndices above.
+    public Dictionary<string, bool> AddedGlobalEvents { get; } = new();
+
+    // Variables FsmMaster declared on this FsmKey that the FSM never had (see FsmEditManager.AddVariable),
+    // by their current name - renaming an added variable rewrites the entry rather than adding a second one.
+    // Same "this shouldn't exist at all" case as the added global events above: no recorded value could put
+    // back a variable that was never declared, so RestoreSnapshot deletes these outright. One shared list
+    // per key, on the same structurally-identical-duplicates assumption as NeuteredActionIndices above.
+    public List<string> AddedVariables { get; } = new();
+
     public Dictionary<string, int> OriginalVariableArrayLengths { get; } = new();
     public Dictionary<(string StateName, int ActionIndex, string FieldName), int> OriginalActionFieldArrayLengths { get; } = new();
 }

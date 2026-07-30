@@ -102,7 +102,8 @@ public class FsmMasterGlobalSettings : IModSettings
     public Color ActiveTitleBackgroundColor = Color.Lerp(new Color(0f, 1f, 1f), Color.white, 0.5f);
     public Color ActiveTitleTextColor = Color.black;
     public Color SelectedStateColor = Color.yellow;
-    public Color SearchColor = Color.green;
+    public Color SearchBackgroundColor = new(44f / 255f, 92f / 255f, 52f / 255f);
+    public Color SearchNoResultColor = Color.red;
     public Color DisabledOutlineColor = new(0.5f, 0.5f, 0.5f);
     public Color DisabledTitleTextColor = new(0.75f, 0.75f, 0.75f);
     public Color DisabledEventTextColor = Color.black;

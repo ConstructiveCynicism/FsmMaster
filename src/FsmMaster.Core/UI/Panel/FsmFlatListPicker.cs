@@ -6,11 +6,16 @@ using UnityEngine.UI;
 
 namespace FsmMaster;
 
-// Filtered flat-list popup backing the Actions tab's "Add New Action" search box (FsmActiveStatePanel) -
-// every FsmStateAction type FsmEditManager.GetAvailableActionTypes() currently knows about, narrowed by
-// whatever the user has typed. Modeled on FsmOpenDropdown's own row-list-in-a-capped-scroll-view/
-// pagination shape, just a single flat level instead of a Scene->Object->Fsm drill-down.
-internal sealed class FsmActionTypePicker : CanvasPanel
+// Filtered flat-list popup of (display name, value) pairs, narrowed by whatever the user has typed.
+// Modeled on FsmOpenDropdown's own row-list-in-a-capped-scroll-view/pagination shape, just a single flat
+// level instead of a Scene->Object->Fsm drill-down. Two things in FsmActiveStatePanel use one:
+//   - the Actions tab's "Add New Action" search box, over every FsmStateAction type
+//     FsmEditManager.GetAvailableActionTypes() knows about - a fixed anchor and entry source, both given
+//     once at construction;
+//   - an action field's variable-reference arrow, over the FSM variables that field could reference
+//     (FsmEditManager.GetBindableVariables) - a different anchor, entry source and callback per open row,
+//     supplied by ShowAllFor.
+internal sealed class FsmFlatListPicker : CanvasPanel
 {
     private const float Width = 220f;
     private const float RowHeight = 20f;
@@ -21,9 +26,15 @@ internal sealed class FsmActionTypePicker : CanvasPanel
     private const int PageSize = 50;
 
     private readonly UICommon _ui;
-    private readonly CanvasNode _anchor;
-    private readonly Func<List<(string DisplayName, string TypeName)>> _getAllEntries;
-    private readonly Action<(string DisplayName, string TypeName)> _onSelected;
+
+    // Not readonly, unlike the rest of this popup's wiring: a picker reused across rows is re-pointed at
+    // whichever row opened it (see ShowAllFor), so the outside-click check and the row callbacks follow the
+    // row rather than the popup.
+    private CanvasNode _anchor;
+    private Func<List<(string DisplayName, string Value)>> _getAllEntries;
+    private Action<(string DisplayName, string Value)> _onSelected;
+
+    private readonly CanvasImage _background;
 
     private readonly CanvasScrollView _rowsScrollView;
     private readonly CanvasScrollbar _rowsScrollbar;
@@ -44,8 +55,8 @@ internal sealed class FsmActionTypePicker : CanvasPanel
     // CanvasScrollView.ScrollSuppressed, which the panel points at this.
     public bool OwnsPointer => ActiveSelf && IsMouseOver();
 
-    public FsmActionTypePicker(UICommon ui, CanvasNode anchor, Func<List<(string DisplayName, string TypeName)>> getAllEntries,
-        Action<(string DisplayName, string TypeName)> onSelected) : base("ActionTypePicker")
+    public FsmFlatListPicker(UICommon ui, string name, CanvasNode anchor, Func<List<(string DisplayName, string Value)>> getAllEntries,
+        Action<(string DisplayName, string Value)> onSelected) : base(name)
     {
         _ui = ui;
         _anchor = anchor;
@@ -54,8 +65,8 @@ internal sealed class FsmActionTypePicker : CanvasPanel
         ActiveSelf = false;
         Size = new Vector2(Width, RowHeight);
 
-        CanvasImage background = Add(new CanvasImage("Background", ui) { IsBackground = true, Tint = ui.PanelBackground });
-        background.AddBorder(ui.PanelBorder);
+        _background = Add(new CanvasImage("Background", ui) { IsBackground = true, Tint = ui.PanelBackground });
+        _background.AddBorder(ui.PanelBorder);
 
         _rowsScrollView = Add(new CanvasScrollView("RowsScroll"));
         _rowsContainer = _rowsScrollView.SetContent(new CanvasPanel("Rows"));
@@ -88,13 +99,25 @@ internal sealed class FsmActionTypePicker : CanvasPanel
         OnUpdate += () => _rowsScrollbar.ActiveSelf = _rowsScrollbar.ShouldBeVisible;
     }
 
-    // Shows every currently available action type, unfiltered - the arrow-button entry point.
+    // Shows every available entry, unfiltered - the arrow-button entry point.
     public void ShowAll()
     {
         _filter = "";
         _pageIndex = 0;
         RebuildRows();
         Reveal();
+    }
+
+    // ShowAll for a caller that has more than one thing to pick for (one per action field row), re-pointing
+    // the popup at whichever one just asked for it. Position is the caller's own to set, since only it knows
+    // where the row that opened this sits.
+    public void ShowAllFor(CanvasNode anchor, Func<List<(string DisplayName, string Value)>> getAllEntries,
+        Action<(string DisplayName, string Value)> onSelected)
+    {
+        _anchor = anchor;
+        _getAllEntries = getAllEntries;
+        _onSelected = onSelected;
+        ShowAll();
     }
 
     // Shows (or, if already open, live-updates) the filtered list as the user types - a no-op rebuild if
@@ -114,6 +137,11 @@ internal sealed class FsmActionTypePicker : CanvasPanel
     }
 
     public void Hide() => ActiveSelf = false;
+
+    // Whether the popup is currently pointed at this particular opener - lets a caller that shares one
+    // picker across many rows (see FsmActiveStatePanel.OpenVariablePicker) tell "the same row asked again,
+    // close" apart from "a different row asked, move".
+    public bool IsAnchoredTo(CanvasNode node) => ReferenceEquals(_anchor, node);
 
     private void Reveal()
     {
@@ -147,7 +175,7 @@ internal sealed class FsmActionTypePicker : CanvasPanel
 
         _rowWidgets.Clear();
 
-        List<(string DisplayName, string TypeName)> matches = _getAllEntries();
+        List<(string DisplayName, string Value)> matches = _getAllEntries();
         if (_filter.Length > 0)
         {
             matches = matches.FindAll(entry => entry.DisplayName.IndexOf(_filter, StringComparison.OrdinalIgnoreCase) >= 0);
@@ -164,7 +192,7 @@ internal sealed class FsmActionTypePicker : CanvasPanel
         float y = 0f;
         for (int i = startIndex; i < endIndexExclusive; i++)
         {
-            (string displayName, string typeName) = matches[i];
+            (string displayName, string value) = matches[i];
             CanvasButton button = _rowsContainer.Add(new CanvasButton($"Row{_rowWidgets.Count}", _ui));
             button.LocalPosition = new Vector2(0f, y);
             button.Size = new Vector2(rowsWidth, RowHeight);
@@ -173,7 +201,7 @@ internal sealed class FsmActionTypePicker : CanvasPanel
             button.Text.Overflow = HorizontalWrapMode.Overflow;
             button.OnClicked += () =>
             {
-                _onSelected((displayName, typeName));
+                _onSelected((displayName, value));
                 Hide();
             };
             button.Build();
@@ -202,6 +230,14 @@ internal sealed class FsmActionTypePicker : CanvasPanel
         float totalHeight = rowsViewportHeight + footerHeight;
 
         Size = new Vector2(Width, totalHeight);
+
+        // IsBackground only copies the parent's Size once, at Build() time (see CanvasImage.Build), and
+        // this popup's height changes on every rebuild - without this the background/border stays frozen
+        // at the single-row size it was built at. The row buttons each carry their own fill so they still
+        // look right, but the footer's page label and the "No matches" line are bare text, which then
+        // renders straight over whatever the popup is floating above.
+        _background.Size = Size;
+
         _rowsScrollView.Size = new Vector2(rowsWidth, rowsViewportHeight);
         _rowsScrollbar.LocalPosition = new Vector2(rowsWidth, 0f);
         _rowsScrollbar.Size = new Vector2(ScrollbarWidth, rowsViewportHeight);

@@ -42,6 +42,8 @@ internal sealed class FsmOpenDropdown : CanvasPanel
     private readonly CanvasButton _anchorButton;
     private readonly Action<string> _showStatus;
 
+    private readonly CanvasImage _background;
+
     private readonly CanvasButton _backButton;
     private readonly CanvasText _headerText;
     private readonly CanvasScrollView _rowsScrollView;
@@ -70,8 +72,8 @@ internal sealed class FsmOpenDropdown : CanvasPanel
         ActiveSelf = false;
         Size = new Vector2(Width, HeaderHeight + RowHeight);
 
-        CanvasImage background = Add(new CanvasImage("Background", ui) { IsBackground = true, Tint = ui.PanelBackground });
-        background.AddBorder(ui.PanelBorder);
+        _background = Add(new CanvasImage("Background", ui) { IsBackground = true, Tint = ui.PanelBackground });
+        _background.AddBorder(ui.PanelBorder);
 
         _backButton = Add(new CanvasButton("Back", ui));
         _backButton.LocalPosition = Vector2.zero;
@@ -261,6 +263,12 @@ internal sealed class FsmOpenDropdown : CanvasPanel
         float totalHeight = Mathf.Min(desiredHeight, maxHeight);
 
         Size = new Vector2(Width, totalHeight);
+
+        // Same reason as FsmFlatListPicker's own rebuild does this: IsBackground copies the parent's Size
+        // only once, at Build() time, so a popup whose height changes per rebuild has to keep its
+        // background/border in step by hand. The header and footer labels are bare text with no fill of
+        // their own, so a stale background leaves them drawing over the panel content behind the popup.
+        _background.Size = Size;
 
         float rowsViewportHeight = Mathf.Max(0f, totalHeight - HeaderHeight - footerHeight);
         _rowsScrollView.Size = new Vector2(rowsWidth, rowsViewportHeight);

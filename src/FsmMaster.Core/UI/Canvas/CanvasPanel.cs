@@ -53,6 +53,8 @@ internal class CanvasPanel : CanvasNode
     // wholesale on a selection change (e.g. FsmActiveStatePanel) rather than diffing old vs. new rows.
     public void ClearChildren()
     {
+        LeakCounters.PanelRebuilds++;
+
         foreach (CanvasNode child in _elements)
         {
             child.Destroy();

@@ -57,8 +57,10 @@ internal sealed class FsmGraphPerformanceConfig : IFsmGraphPerformanceConfig
             "Diagnostics",
             false,
             "Logs a periodic per-phase timing breakdown of the graph overlay's rendering (layout, line/"
-                + "box gathering, GL emission, labels) to the console while the overlay is open. For "
-                + "diagnosing why a large FSM's graph is expensive to draw; leave off for normal play.");
+                + "box gathering, GL emission, labels) to the console while the overlay is open, and "
+                + "writes a per-frame memory trace to a CSV file alongside the saved configurations. For "
+                + "diagnosing why a large FSM's graph is expensive to draw, or where memory is growing; "
+                + "costs frame time on its own, so leave off for normal play.");
 
         var instance = new FsmGraphPerformanceConfig(lineStyle, boxStyle, diagnostics);
         config.SettingChanged += (_, _) => instance.Generation++;

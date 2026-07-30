@@ -259,13 +259,16 @@ internal static class FsmSaveDataStore
     private sealed class FsmEditSetWire
     {
         public string FsmKey = "";
+        public List<string> VariableAdditions = new();
         public List<string> VariableOverrides = new();
         public List<string> ActionFieldOverrides = new();
+        public List<string> ActionFieldBindings = new();
         public List<string> ActionEnabledOverrides = new();
         public List<string> ActionReorders = new();
         public List<string> ActionStructureOps = new();
         public List<string> DisabledStates = new();
         public List<string> TransitionRetargets = new();
+        public List<string> GlobalEventAdditions = new();
         public List<string> SequencerOverrides = new();
     }
 
@@ -302,6 +305,13 @@ internal static class FsmSaveDataStore
     {
         var wire = new FsmEditSetWire { FsmKey = edits.FsmKey };
 
+        foreach (VariableAddition addition in edits.VariableAdditions)
+        {
+            wire.VariableAdditions.Add(JoinPairs(
+                "type", addition.VariableType,
+                "name", addition.Name));
+        }
+
         foreach (VariableOverride ov in edits.VariableOverrides)
         {
             wire.VariableOverrides.Add(JoinPairs(
@@ -320,6 +330,18 @@ internal static class FsmSaveDataStore
                 "field", ov.FieldName,
                 "array", ov.ArrayIndex.ToString(CultureInfo.InvariantCulture),
                 "value", ov.StringValue));
+        }
+
+        foreach (ActionFieldBinding binding in edits.ActionFieldBindings)
+        {
+            wire.ActionFieldBindings.Add(JoinPairs(
+                "state", binding.StateName,
+                "action", binding.ActionIndex.ToString(CultureInfo.InvariantCulture),
+                "type", binding.ExpectedActionTypeName,
+                "field", binding.FieldName,
+                "array", binding.ArrayIndex.ToString(CultureInfo.InvariantCulture),
+                "variable", binding.VariableName,
+                "value", binding.LiteralValue));
         }
 
         foreach (ActionEnabledOverride ov in edits.ActionEnabledOverrides)
@@ -360,6 +382,13 @@ internal static class FsmSaveDataStore
                 "newEvent", t.NewEventName));
         }
 
+        foreach (GlobalEventAddition addition in edits.GlobalEventAdditions)
+        {
+            wire.GlobalEventAdditions.Add(JoinPairs(
+                "event", addition.EventName,
+                "to", addition.ToState));
+        }
+
         foreach (SequencerOverride seq in edits.SequencerOverrides)
         {
             wire.SequencerOverrides.Add(JoinPairs(
@@ -381,6 +410,18 @@ internal static class FsmSaveDataStore
         }
 
         edits.FsmKey = wire.FsmKey;
+
+        // Missing list entirely = a file saved before variables could be added; JsonUtility gives back the
+        // field's own empty default in that case, so no version check is needed here.
+        foreach (string s in wire.VariableAdditions)
+        {
+            Dictionary<string, string> p = SplitPairs(s);
+            edits.VariableAdditions.Add(new VariableAddition
+            {
+                VariableType = p["type"],
+                Name = p["name"],
+            });
+        }
 
         foreach (string s in wire.VariableOverrides)
         {
@@ -407,6 +448,23 @@ internal static class FsmSaveDataStore
                 FieldName = p["field"],
                 ArrayIndex = p.TryGetValue("array", out string? arrayIndex) ? int.Parse(arrayIndex, CultureInfo.InvariantCulture) : -1,
                 StringValue = p["value"],
+            });
+        }
+
+        // Missing list entirely = a file saved before action fields could be re-pointed at a variable;
+        // JsonUtility gives back the field's own empty default in that case, so no version check is needed.
+        foreach (string s in wire.ActionFieldBindings)
+        {
+            Dictionary<string, string> p = SplitPairs(s);
+            edits.ActionFieldBindings.Add(new ActionFieldBinding
+            {
+                StateName = p["state"],
+                ActionIndex = int.Parse(p["action"], CultureInfo.InvariantCulture),
+                ExpectedActionTypeName = p["type"],
+                FieldName = p["field"],
+                ArrayIndex = int.Parse(p["array"], CultureInfo.InvariantCulture),
+                VariableName = p["variable"],
+                LiteralValue = p["value"],
             });
         }
 
@@ -461,6 +519,18 @@ internal static class FsmSaveDataStore
                 // Missing "newEvent" key = a file saved before event-rebind editing existed - treat as ""
                 // (same event as before this edit), matching TransitionRetarget.NewEventName's own default.
                 NewEventName = p.TryGetValue("newEvent", out string? newEvent) ? newEvent : "",
+            });
+        }
+
+        // Missing list entirely = a file saved before global events could be added; JsonUtility gives
+        // back the field's own empty default in that case, so no version check is needed here.
+        foreach (string s in wire.GlobalEventAdditions)
+        {
+            Dictionary<string, string> p = SplitPairs(s);
+            edits.GlobalEventAdditions.Add(new GlobalEventAddition
+            {
+                EventName = p["event"],
+                ToState = p["to"],
             });
         }
 

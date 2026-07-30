@@ -51,6 +51,7 @@ internal static class FsmDataCollector
             ActiveStateName = component.ActiveStateName,
             States = states,
             GlobalTransitions = CollectTransitions(fsm.GlobalTransitions),
+            ActionsUnavailable = !fsm.Initialized,
         };
     }
 
@@ -62,7 +63,7 @@ internal static class FsmDataCollector
     // structural action edit never adds, removes, or renames a state or a transition.
     public static void RefreshStateActions(FsmStateInfo state)
     {
-        state.Actions = CollectActions(state.State.Actions);
+        state.Actions = CollectStateActions(state.State);
     }
 
     private static FsmStateInfo CollectStateInfo(FsmState state)
@@ -71,9 +72,23 @@ internal static class FsmDataCollector
         {
             State = state,
             Name = state.Name,
-            Actions = CollectActions(state.Actions),
+            Actions = CollectStateActions(state),
             Transitions = CollectTransitions(state.Transitions),
         };
+    }
+
+    // FsmState.Actions is lazy: the first read deserializes the state's action data (ActionData.LoadActions)
+    // against state.Fsm, which is [NonSerialized] and stays null until Fsm.InitData() runs - i.e. until the
+    // owning GameObject has been active at least once. Reading it before then doesn't throw, it logs
+    // "get_actions: Fsm not initialized: <state>" and then deserializes every action with a null Fsm, so each
+    // FsmVar/FsmEvent-typed field on every action logs its own "Error Loading Action ... NullReferenceException"
+    // - hundreds of error lines from one look at one inactive object, and a discarded action array to show for
+    // it (InitData() re-runs LoadActions and replaces whatever this produced). Nothing here needs the actions
+    // badly enough to pay that, so an uninitialized state simply reports none until it activates; FsmInfo
+    // records that with ActionsUnavailable so a cached collection can be redone once it has.
+    private static List<FsmActionInfo> CollectStateActions(FsmState state)
+    {
+        return state.IsInitialized ? CollectActions(state.Actions) : new List<FsmActionInfo>();
     }
 
     // Per-action-type reflection field list, memoized across every action instance/state/FSM this is
@@ -91,7 +106,12 @@ internal static class FsmDataCollector
             return cached;
         }
 
+        // Public fields first, private ones after, each group keeping its own declared order. The
+        // state panel draws a divider at that one boundary instead of tagging each private field
+        // individually, which only works if reflection's interleaved order is normalised here -
+        // GetFields returns metadata (declaration) order, which makes no accessibility guarantee.
         var relevant = new List<FieldInfo>();
+        var nonPublic = new List<FieldInfo>();
 
         // NonPublic alongside Public surfaces an action's private runtime bookkeeping fields
         // (e.g. Wait's startTime/timer, which PlayMaker itself never serializes or shows in its
@@ -113,8 +133,17 @@ internal static class FsmDataCollector
                 continue;
             }
 
-            relevant.Add(field);
+            if (field.IsPublic)
+            {
+                relevant.Add(field);
+            }
+            else
+            {
+                nonPublic.Add(field);
+            }
         }
+
+        relevant.AddRange(nonPublic);
 
         FieldInfo[] result = relevant.ToArray();
         RelevantFieldsByActionType[actionType] = result;
@@ -133,13 +162,51 @@ internal static class FsmDataCollector
 
             foreach (FieldInfo field in relevantFields)
             {
-                fields.Add(new FsmActionFieldInfo { FieldName = field.Name, FieldValue = field.GetValue(action), Field = field, IsHidden = !field.IsPublic });
+                object? value = field.GetValue(action);
+                fields.Add(new FsmActionFieldInfo
+                {
+                    FieldName = field.Name,
+                    FieldValue = value,
+                    Field = field,
+                    IsHidden = !field.IsPublic,
+                    Binding = DescribeBinding(value),
+                });
             }
 
             result.Add(new FsmActionInfo { Action = action, ActionType = actionType, Fields = fields });
         }
 
         return result;
+    }
+
+    // Reports whether one action-field value (or one element of an array-typed field, which is why this
+    // takes a bare value rather than an FsmActionFieldInfo) currently reads and writes through one of the
+    // FSM's own named variables.
+    //
+    // A field configured in PlayMaker's own editor to reference a variable doesn't store the variable's
+    // name and look it up per read: while deserializing the action, PlayMaker swaps in the FSM's actual
+    // NamedVariable instance for any parameter whose saved data carries a variable name (ActionData's
+    // per-type parameter loaders hand back fsm.Variables' own object in that case, and the field's plain
+    // literal instance otherwise). So the field's own Name is the reference, reading its value reads the
+    // variable, and re-pointing it at a different variable means replacing the object the field holds -
+    // see FsmEditManager.ApplyActionFieldBinding.
+    //
+    // Deliberately doesn't read NamedVariable.VariableType: it throws on the base class, and nothing here
+    // needs it - the "can this reference a variable" question is answered by the field's own declared type
+    // over in FsmEditManager, which is also what decides which variables are assignable to it.
+    public static FsmVariableBinding DescribeBinding(object? value)
+    {
+        if (value is not NamedVariable variable)
+        {
+            return new FsmVariableBinding();
+        }
+
+        return new FsmVariableBinding
+        {
+            IsBindable = true,
+            VariableName = variable.Name ?? "",
+            IsNone = variable.IsNone,
+        };
     }
 
     private static List<FsmTransitionInfo> CollectTransitions(FsmTransition[] transitions)

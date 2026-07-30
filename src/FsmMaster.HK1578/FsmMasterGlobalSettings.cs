@@ -96,7 +96,10 @@ public class FsmMasterGlobalSettings
     public Color SelectedStateColor { get; set; } = Color.yellow;
 
     [JsonConverter(typeof(ColorJsonConverter))]
-    public Color SearchColor { get; set; } = Color.green;
+    public Color SearchBackgroundColor { get; set; } = new(44f / 255f, 92f / 255f, 52f / 255f);
+
+    [JsonConverter(typeof(ColorJsonConverter))]
+    public Color SearchNoResultColor { get; set; } = Color.red;
 
     [JsonConverter(typeof(ColorJsonConverter))]
     public Color DisabledOutlineColor { get; set; } = new(0.5f, 0.5f, 0.5f);

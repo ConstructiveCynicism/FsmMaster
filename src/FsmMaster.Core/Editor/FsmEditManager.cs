@@ -299,13 +299,16 @@ internal sealed class FsmEditManager
         // mutating a List<T> while foreach is iterating it, which throws InvalidOperationException on
         // the very first entry. Snapshotting each list up front decouples the enumeration from whatever
         // GetOrCreateActiveEditSet(fsmKey) further down mutates, whether or not it's the same object.
+        var variableAdditions = editSet.VariableAdditions.ToArray();
         var variableOverrides = editSet.VariableOverrides.ToArray();
+        var actionFieldBindings = editSet.ActionFieldBindings.ToArray();
         var actionFieldOverrides = editSet.ActionFieldOverrides.ToArray();
         var actionEnabledOverrides = editSet.ActionEnabledOverrides.ToArray();
         var actionReorders = editSet.ActionReorders.ToArray();
         var actionStructureOps = editSet.ActionStructureOps.ToArray();
         var disabledStates = editSet.DisabledStates.ToArray();
         var transitionRetargets = editSet.TransitionRetargets.ToArray();
+        var globalEventAdditions = editSet.GlobalEventAdditions.ToArray();
         var sequencerOverrides = editSet.SequencerOverrides.ToArray();
 
         // A reorder needs the exact same safe/deferred rebuild path as a structural insert/remove (see
@@ -356,9 +359,24 @@ internal sealed class FsmEditManager
                 }
             }
 
+            // Before both the value overrides and the field references below: either can name a variable
+            // this set declares itself, and neither can resolve one that isn't on the FSM yet.
+            foreach (VariableAddition addition in variableAdditions)
+            {
+                ApplyVariableAddition(editSet.FsmKey, fsm, addition);
+            }
+
             foreach (VariableOverride ov in variableOverrides)
             {
                 ApplyVariableOverride(editSet.FsmKey, fsm, ov);
+            }
+
+            // Before the field value overrides below: re-pointing a field replaces the object it holds, so
+            // a value override recorded for that same field has to write into the object the reference
+            // change settled on rather than into the one it just swapped out.
+            foreach (ActionFieldBinding binding in actionFieldBindings)
+            {
+                ApplyActionFieldBinding(editSet.FsmKey, fsm, binding);
             }
 
             foreach (ActionFieldOverride ov in actionFieldOverrides)
@@ -376,6 +394,14 @@ internal sealed class FsmEditManager
                 DisableState(editSet.FsmKey, fsm, stateName);
             }
 
+            // Before the retargets below, not after: a set can hold both an addition and a later
+            // retarget/disable of that same added event, and the retarget can only find a transition to
+            // move once the addition has installed it.
+            foreach (GlobalEventAddition addition in globalEventAdditions)
+            {
+                ApplyGlobalEventAddition(editSet.FsmKey, fsm, addition);
+            }
+
             foreach (TransitionRetarget retarget in transitionRetargets)
             {
                 ApplyTransitionRetarget(editSet.FsmKey, fsm, retarget);
@@ -388,9 +414,11 @@ internal sealed class FsmEditManager
         }
 
         _logger.LogInfo($"[FsmMaster] Applied edit set for fsm key '{editSet.FsmKey}' to {instances.Count} live instance(s): "
-            + $"{variableOverrides.Length} variable, {actionFieldOverrides.Length} action-field, {actionEnabledOverrides.Length} action-enabled, "
+            + $"{variableAdditions.Length} added-variable, "
+            + $"{variableOverrides.Length} variable, {actionFieldOverrides.Length} action-field, {actionFieldBindings.Length} action-field-reference, "
+            + $"{actionEnabledOverrides.Length} action-enabled, "
             + $"{actionReorders.Length} action-reorder, {actionStructureOps.Length} action-structure, {disabledStates.Length} disabled-state, "
-            + $"{transitionRetargets.Length} transition, {sequencerOverrides.Length} sequencer override(s).");
+            + $"{transitionRetargets.Length} transition, {globalEventAdditions.Length} global-event, {sequencerOverrides.Length} sequencer override(s).");
     }
 
     // Restores every live instance of fsmKey to its pristine snapshot and drops all edit/undo bookkeeping
@@ -783,6 +811,14 @@ internal sealed class FsmEditManager
             }
         }
 
+        foreach (ActionFieldBinding ov in active.ActionFieldBindings)
+        {
+            if (ov.StateName == stateName && ov.ActionIndex >= insertIndex)
+            {
+                ov.ActionIndex++;
+            }
+        }
+
         foreach (ActionEnabledOverride ov in active.ActionEnabledOverrides)
         {
             if (ov.StateName == stateName && ov.ActionIndex >= insertIndex)
@@ -797,9 +833,18 @@ internal sealed class FsmEditManager
     private static void RemapActionIndicesForRemove(FsmEditSet active, string stateName, int removeIndex)
     {
         active.ActionFieldOverrides.RemoveAll(ov => ov.StateName == stateName && ov.ActionIndex == removeIndex);
+        active.ActionFieldBindings.RemoveAll(ov => ov.StateName == stateName && ov.ActionIndex == removeIndex);
         active.ActionEnabledOverrides.RemoveAll(ov => ov.StateName == stateName && ov.ActionIndex == removeIndex);
 
         foreach (ActionFieldOverride ov in active.ActionFieldOverrides)
+        {
+            if (ov.StateName == stateName && ov.ActionIndex > removeIndex)
+            {
+                ov.ActionIndex--;
+            }
+        }
+
+        foreach (ActionFieldBinding ov in active.ActionFieldBindings)
         {
             if (ov.StateName == stateName && ov.ActionIndex > removeIndex)
             {
@@ -1266,6 +1311,310 @@ internal sealed class FsmEditManager
 
         PruneActiveEditSetIfEmpty(fsmKey);
         BumpEditGeneration();
+    }
+
+    // ---- Added variables ----
+
+    // The variable types the Variables tab can declare from a type choice alone. Narrower than
+    // SupportedVariableTypes: an Enum variable needs a backing enum type, an Array one an element type, and
+    // a GameObject/Object/Material/Texture one a value, none of which a type name on its own supplies (and
+    // none of which this panel can edit afterwards either) - see PlayMakerFsmOps.AddVariable.
+    private static readonly VariableType[] AddableVariableTypes =
+    {
+        VariableType.Float, VariableType.Int, VariableType.Bool, VariableType.String,
+        VariableType.Vector2, VariableType.Vector3, VariableType.Rect, VariableType.Quaternion,
+        VariableType.Color,
+    };
+
+    // Matched by name rather than parsed with Enum.TryParse, which net35 doesn't have - the type tag every
+    // edit record carries is a VariableType.ToString() either way (see VariableOverride.VariableType).
+    private static bool TryResolveAddableVariableType(string variableTypeName, out VariableType type)
+    {
+        foreach (VariableType candidate in AddableVariableTypes)
+        {
+            if (candidate.ToString() == variableTypeName)
+            {
+                type = candidate;
+                return true;
+            }
+        }
+
+        type = VariableType.Unknown;
+        return false;
+    }
+
+    internal static bool IsAddableVariableType(string variableTypeName) =>
+        TryResolveAddableVariableType(variableTypeName, out _);
+
+    // (display, value) pairs for the Variables tab's own type picker, in the order declared above rather
+    // than sorted - the simple scalar types people reach for most come first that way.
+    public List<(string DisplayName, string Value)> GetAddableVariableTypes()
+    {
+        var result = new List<(string DisplayName, string Value)>();
+        foreach (VariableType type in AddableVariableTypes)
+        {
+            string name = type.ToString();
+            result.Add((name, name));
+        }
+
+        return result;
+    }
+
+    // Whether this variable is one FsmMaster declared itself, which is what decides whether the Variables
+    // tab offers to rename or delete it - an original variable has neither, since there'd be nothing to put
+    // back on reset.
+    public bool IsAddedVariable(string fsmKey, string variableName) =>
+        GetActiveEditSet(fsmKey)?.VariableAdditions.Exists(v => v.Name == variableName) == true;
+
+    // A name for a variable the user asked for by type alone (the "+" on a type block's own header), free on
+    // whichever FSM fsmKey names. Counts up rather than reusing a gap, so adding three in a row reads in the
+    // order they were made.
+    public string MakeAddedVariableName(string fsmKey, string variableTypeName)
+    {
+        string baseName = $"New{variableTypeName}";
+        Fsm? sample = GetLiveInstances(fsmKey).FirstOrDefault();
+        if (sample == null)
+        {
+            return baseName;
+        }
+
+        string candidate = baseName;
+        int suffix = 2;
+        while (sample.Variables.FindVariable(candidate) != null)
+        {
+            candidate = baseName + suffix.ToString(CultureInfo.InvariantCulture);
+            suffix++;
+        }
+
+        return candidate;
+    }
+
+    // Declares a new variable on every live instance sharing fsmKey - the Variables tab's add box and
+    // per-type "+" entry point. Rejected (and reported, so the tab can say why) rather than silently
+    // no-oped when the name is blank or taken, or the type isn't one that can be built from a type choice:
+    // a name collision would leave two variables PlayMaker's own lookup can't tell apart.
+    public bool AddVariable(string fsmKey, string variableTypeName, string variableName, out string failureReason)
+    {
+        variableName = variableName.Trim();
+        if (variableName.Length == 0)
+        {
+            failureReason = "Variable name is empty";
+            return false;
+        }
+
+        if (!TryResolveAddableVariableType(variableTypeName, out VariableType type))
+        {
+            failureReason = $"Can't add a '{variableTypeName}' variable";
+            return false;
+        }
+
+        Fsm? sample = GetLiveInstances(fsmKey).FirstOrDefault();
+        if (sample == null)
+        {
+            failureReason = "FSM is not live in this scene";
+            return false;
+        }
+
+        if (sample.Variables.FindVariable(variableName) != null)
+        {
+            failureReason = $"'{variableName}' already exists here";
+            return false;
+        }
+
+        var addition = new VariableAddition { VariableType = type.ToString(), Name = variableName };
+        foreach (Fsm fsm in GetLiveInstances(fsmKey))
+        {
+            ApplyVariableAddition(fsmKey, fsm, addition);
+        }
+
+        PushUndo(fsmKey, () => RemoveVariable(fsmKey, variableName));
+        failureReason = "";
+        return true;
+    }
+
+    // Applies one variable addition to a single live Fsm instance. An addition already present on this
+    // instance (a saved set loaded over the same edit made by hand) is left alone rather than declared a
+    // second time under the same name, which PlayMaker's own name lookup couldn't tell apart.
+    public void ApplyVariableAddition(string fsmKey, Fsm fsm, VariableAddition addition)
+    {
+        if (string.IsNullOrEmpty(addition.Name))
+        {
+            return;
+        }
+
+        if (!TryResolveAddableVariableType(addition.VariableType, out VariableType type))
+        {
+            _logger.LogWarning($"[FsmMaster] Variable '{addition.Name}' has unsupported added type '{addition.VariableType}' on fsm '{fsm.Name}'; skipping.");
+            return;
+        }
+
+        FsmPristineSnapshot snapshot = GetOrCreateSnapshot(fsmKey);
+        bool alreadyAddedByUs = snapshot.AddedVariables.Contains(addition.Name);
+        NamedVariable? existing = fsm.Variables.FindVariable(addition.Name);
+
+        // A saved set naming a variable this FSM declares on its own (an FSM that gained one since the set
+        // was saved, or a set loaded onto the wrong FSM) must not be recorded as ours - reset deletes
+        // everything in AddedVariables outright, which would take the FSM's own variable with it.
+        if (existing != null && !alreadyAddedByUs)
+        {
+            _logger.LogWarning($"[FsmMaster] Fsm '{fsm.Name}' already declares a variable named '{addition.Name}'; skipping that addition.");
+            return;
+        }
+
+        FsmEditSet active = GetOrCreateActiveEditSet(fsmKey);
+        active.VariableAdditions.RemoveAll(v => v.Name == addition.Name);
+        active.VariableAdditions.Add(addition);
+
+        if (!alreadyAddedByUs)
+        {
+            snapshot.AddedVariables.Add(addition.Name);
+        }
+
+        if (existing == null && fsm.AddVariable(type, addition.Name) == null)
+        {
+            _logger.LogWarning($"[FsmMaster] Failed to declare '{addition.VariableType}' variable '{addition.Name}' on fsm '{fsm.Name}'.");
+            return;
+        }
+
+        BumpEditGeneration();
+    }
+
+    // Deletes a variable AddVariable added, on every live instance sharing fsmKey. Only ever removes
+    // FsmMaster's own additions - a variable the FSM shipped with has no delete path at all, since there
+    // would be no way to put it (or anything reading it) back.
+    public void RemoveVariable(string fsmKey, string variableName)
+    {
+        FsmEditSet? active = GetActiveEditSet(fsmKey);
+        VariableAddition? addition = active?.VariableAdditions.Find(v => v.Name == variableName);
+        if (active == null || addition == null)
+        {
+            _logger.LogWarning($"[FsmMaster] Variable '{variableName}' wasn't added by FsmMaster on fsm key '{fsmKey}'; nothing removed.");
+            return;
+        }
+
+        // Any action field pointed at this variable has to stop reading it first, and over a copy of the
+        // list since dropping a reference rewrites it (see ApplyActionFieldBinding). Dropping the reference
+        // leaves that field holding the value it was last showing; deleting the variable out from under it
+        // instead would leave the field reading an object the FSM no longer declares, invisibly.
+        foreach (ActionFieldBinding binding in active.ActionFieldBindings.FindAll(b => b.VariableName == variableName))
+        {
+            SetActionFieldBinding(fsmKey, binding.StateName, binding.ActionIndex, binding.ExpectedActionTypeName,
+                binding.FieldName, binding.ArrayIndex, "");
+        }
+
+        foreach (Fsm fsm in GetLiveInstances(fsmKey))
+        {
+            fsm.RemoveVariable(variableName);
+        }
+
+        active.VariableAdditions.Remove(addition);
+
+        // Any value edit made to it dies with it - both the live override and the pristine entry, which
+        // records the default value the variable was created with and now has nothing to restore onto.
+        active.VariableOverrides.RemoveAll(v => v.Name == variableName);
+        if (_pristine.TryGetValue(fsmKey, out FsmPristineSnapshot? snapshot))
+        {
+            snapshot.AddedVariables.Remove(variableName);
+            snapshot.OriginalValues.VariableOverrides.RemoveAll(v => v.Name == variableName);
+        }
+
+        PruneActiveEditSetIfEmpty(fsmKey);
+
+        // Undo re-declares the variable under the same name and type, but its value starts at that type's
+        // default and no field is re-pointed at it - a delete is deliberately not a reversible edit here,
+        // only a repeatable one.
+        PushUndo(fsmKey, () => AddVariable(fsmKey, addition.VariableType, variableName, out _));
+        BumpEditGeneration();
+    }
+
+    // Renames a variable AddVariable added, on every live instance sharing fsmKey. Only additions can be
+    // renamed: an original variable's name is what every action, transition and saved edit on the FSM
+    // addresses it by, and PlayMaker resolves those by name at load time, so renaming one would silently
+    // detach the FSM's own wiring from it.
+    public bool RenameVariable(string fsmKey, string variableName, string newName, out string failureReason)
+    {
+        newName = newName.Trim();
+
+        FsmEditSet? active = GetActiveEditSet(fsmKey);
+        VariableAddition? addition = active?.VariableAdditions.Find(v => v.Name == variableName);
+        if (active == null || addition == null)
+        {
+            failureReason = $"'{variableName}' wasn't added by FsmMaster";
+            return false;
+        }
+
+        if (newName.Length == 0)
+        {
+            failureReason = "Variable name is empty";
+            return false;
+        }
+
+        if (newName == variableName)
+        {
+            failureReason = "";
+            return true;
+        }
+
+        Fsm? sample = GetLiveInstances(fsmKey).FirstOrDefault();
+        if (sample == null)
+        {
+            failureReason = "FSM is not live in this scene";
+            return false;
+        }
+
+        if (sample.Variables.FindVariable(newName) != null)
+        {
+            failureReason = $"'{newName}' already exists here";
+            return false;
+        }
+
+        foreach (Fsm fsm in GetLiveInstances(fsmKey))
+        {
+            fsm.Variables.FindVariable(variableName)?.SetVariableName(fsm, newName);
+        }
+
+        addition.Name = newName;
+
+        // Every recorded edit addresses a variable by name, so each one that named this variable has to
+        // follow the rename - otherwise a Save/Load round trip (or a scene reload reapplying the set) would
+        // look for a variable no live FSM declares any more and drop that edit with a warning.
+        foreach (VariableOverride ov in active.VariableOverrides)
+        {
+            if (ov.Name == variableName)
+            {
+                ov.Name = newName;
+            }
+        }
+
+        foreach (ActionFieldBinding binding in active.ActionFieldBindings)
+        {
+            if (binding.VariableName == variableName)
+            {
+                binding.VariableName = newName;
+            }
+        }
+
+        if (_pristine.TryGetValue(fsmKey, out FsmPristineSnapshot? snapshot))
+        {
+            int index = snapshot.AddedVariables.IndexOf(variableName);
+            if (index >= 0)
+            {
+                snapshot.AddedVariables[index] = newName;
+            }
+
+            foreach (VariableOverride ov in snapshot.OriginalValues.VariableOverrides)
+            {
+                if (ov.Name == variableName)
+                {
+                    ov.Name = newName;
+                }
+            }
+        }
+
+        PushUndo(fsmKey, () => RenameVariable(fsmKey, newName, variableName, out _));
+        BumpEditGeneration();
+        failureReason = "";
+        return true;
     }
 
     // ---- Array elements ----
@@ -1794,6 +2143,16 @@ internal sealed class FsmEditManager
                     ov.ArrayIndex--;
                 }
             }
+
+            active.ActionFieldBindings.RemoveAll(f =>
+                f.StateName == stateName && f.ActionIndex == actionIndex && f.FieldName == fieldName && f.ArrayIndex == removedIndex);
+            foreach (ActionFieldBinding ov in active.ActionFieldBindings)
+            {
+                if (ov.StateName == stateName && ov.ActionIndex == actionIndex && ov.FieldName == fieldName && ov.ArrayIndex > removedIndex)
+                {
+                    ov.ArrayIndex--;
+                }
+            }
         }
 
         if (_pristine.TryGetValue(fsmKey, out FsmPristineSnapshot? snapshot))
@@ -1808,11 +2167,54 @@ internal sealed class FsmEditManager
                 }
             }
 
+            snapshot.OriginalValues.ActionFieldBindings.RemoveAll(f =>
+                f.StateName == stateName && f.ActionIndex == actionIndex && f.FieldName == fieldName && f.ArrayIndex == removedIndex);
+            foreach (ActionFieldBinding ov in snapshot.OriginalValues.ActionFieldBindings)
+            {
+                if (ov.StateName == stateName && ov.ActionIndex == actionIndex && ov.FieldName == fieldName && ov.ArrayIndex > removedIndex)
+                {
+                    ov.ArrayIndex--;
+                }
+            }
+
+            RenumberCapturedBindingSlots(snapshot, stateName, actionIndex, fieldName, removedIndex);
+
             // See RenumberVariableArrayIndices's matching comment.
             var lengthKey = (stateName, actionIndex, fieldName);
             if (snapshot.OriginalActionFieldArrayLengths.TryGetValue(lengthKey, out int originalLength) && removedIndex < originalLength)
             {
                 snapshot.OriginalActionFieldArrayLengths[lengthKey] = originalLength - 1;
+            }
+        }
+    }
+
+    // The captured-object half of RenumberActionFieldArrayIndices: the removed element's own captured
+    // object is dropped (there's no slot left to put it back into) and every higher element's capture moves
+    // down a slot with the elements themselves, so a later Reset restores each one to the index it now
+    // occupies. Keyed by index, so this has to rewrite keys rather than mutate entries in place.
+    private static void RenumberCapturedBindingSlots(FsmPristineSnapshot snapshot, string stateName, int actionIndex, string fieldName, int removedIndex)
+    {
+        var affected = new List<(string StateName, int ActionIndex, string FieldName, int ArrayIndex)>();
+        foreach (KeyValuePair<(string StateName, int ActionIndex, string FieldName, int ArrayIndex), Dictionary<Fsm, NamedVariable?>> entry
+            in snapshot.OriginalActionFieldBindings)
+        {
+            if (entry.Key.StateName == stateName && entry.Key.ActionIndex == actionIndex && entry.Key.FieldName == fieldName
+                && entry.Key.ArrayIndex >= removedIndex)
+            {
+                affected.Add(entry.Key);
+            }
+        }
+
+        // Ascending, so each shift-down writes into a key the previous one has already vacated.
+        affected.Sort((a, b) => a.ArrayIndex.CompareTo(b.ArrayIndex));
+
+        foreach ((string StateName, int ActionIndex, string FieldName, int ArrayIndex) key in affected)
+        {
+            Dictionary<Fsm, NamedVariable?> captured = snapshot.OriginalActionFieldBindings[key];
+            snapshot.OriginalActionFieldBindings.Remove(key);
+            if (key.ArrayIndex > removedIndex)
+            {
+                snapshot.OriginalActionFieldBindings[(key.StateName, key.ActionIndex, key.FieldName, key.ArrayIndex - 1)] = captured;
             }
         }
     }
@@ -1848,6 +2250,350 @@ internal sealed class FsmEditManager
         }
 
         TryAssignFieldValue(action, field, currentValue, ov.StringValue);
+    }
+
+    // ---- Action field variable references ----
+
+    // Points one action field (or one element of an array-typed one) at the FSM variable named
+    // variableName on every live instance sharing fsmKey - "" drops the reference and leaves the field
+    // holding its own inline value instead. The state panel's reference-picker entry point, mirroring
+    // SetActionField's apply-to-every-live-instance shape.
+    public void SetActionFieldBinding(string fsmKey, string stateName, int actionIndex, string expectedActionTypeName, string fieldName, int arrayIndex, string variableName)
+    {
+        // Whatever the field is showing right now is what it keeps if the reference is being dropped: the
+        // referenced variable's current value is the value the user was just looking at, so falling back
+        // to the field type's default here would read as the edit having wiped it.
+        string literalValue = GetCurrentSlotValue(fsmKey, stateName, actionIndex, expectedActionTypeName, fieldName, arrayIndex) ?? "";
+        SetActionFieldBinding(fsmKey, stateName, actionIndex, expectedActionTypeName, fieldName, arrayIndex, variableName, literalValue);
+    }
+
+    // literalValue is the inline value to leave in the field when variableName is "". Split out from the
+    // public overload so undo can restore the exact value the field held before it was ever pointed at a
+    // variable, rather than whatever value the reference happened to be showing when it was undone.
+    //
+    // Undo replays this by name and value, so undoing the very first reference change on a parameter that
+    // PlayMaker had marked as unset ("none") leaves it holding that value rather than unset again - only
+    // Reset, which restores the captured object itself (see FsmPristineSnapshot.OriginalActionFieldBindings),
+    // puts an unset parameter back.
+    private void SetActionFieldBinding(string fsmKey, string stateName, int actionIndex, string expectedActionTypeName, string fieldName, int arrayIndex,
+        string variableName, string literalValue)
+    {
+        string? previousName = GetActionFieldVariableName(fsmKey, stateName, actionIndex, expectedActionTypeName, fieldName, arrayIndex);
+        string previousValue = GetCurrentSlotValue(fsmKey, stateName, actionIndex, expectedActionTypeName, fieldName, arrayIndex) ?? "";
+
+        var ov = new ActionFieldBinding
+        {
+            StateName = stateName,
+            ActionIndex = actionIndex,
+            ExpectedActionTypeName = expectedActionTypeName,
+            FieldName = fieldName,
+            ArrayIndex = arrayIndex,
+            VariableName = variableName,
+            LiteralValue = literalValue,
+        };
+        foreach (Fsm fsm in GetLiveInstances(fsmKey))
+        {
+            ApplyActionFieldBinding(fsmKey, fsm, ov);
+        }
+
+        if (previousName != null)
+        {
+            PushUndo(fsmKey, () => SetActionFieldBinding(fsmKey, stateName, actionIndex, expectedActionTypeName, fieldName, arrayIndex, previousName, previousValue));
+        }
+    }
+
+    // The variable one action field/element currently reads and writes through: "" when it holds its value
+    // inline instead, or null when it isn't a variable-referencing field at all (or nothing live resolves
+    // this address), so a caller can tell "references nothing" apart from "can't reference anything".
+    public string? GetActionFieldVariableName(string fsmKey, string stateName, int actionIndex, string expectedActionTypeName, string fieldName, int arrayIndex)
+    {
+        foreach (Fsm fsm in GetLiveInstances(fsmKey))
+        {
+            if (TryResolveBindingSlot(fsm, stateName, actionIndex, expectedActionTypeName, fieldName, arrayIndex, out _, out _, out _, out _, out NamedVariable? current))
+            {
+                return current?.Name ?? "";
+            }
+        }
+
+        return null;
+    }
+
+    // Every variable on fsmKey's FSM the given field/element could be pointed at, as (display, name) pairs
+    // for the panel's picker, sorted by name. Only variables the slot's own declared type accepts are
+    // offered: PlayMaker's editor also allows cross-type references (an FsmFloat parameter reading an int
+    // variable through a generated cast wrapper), but the FsmVariables overload that builds those wrappers
+    // isn't present on every PlayMaker build this compiles against, so a wrong-typed reference is refused
+    // here rather than half-supported.
+    public List<(string DisplayName, string VariableName)> GetBindableVariables(string fsmKey, string stateName, int actionIndex, string expectedActionTypeName,
+        string fieldName, int arrayIndex)
+    {
+        var result = new List<(string DisplayName, string VariableName)>();
+
+        foreach (Fsm fsm in GetLiveInstances(fsmKey))
+        {
+            if (!TryResolveBindingSlot(fsm, stateName, actionIndex, expectedActionTypeName, fieldName, arrayIndex, out _, out _, out Type? slotType, out _, out _))
+            {
+                continue;
+            }
+
+            foreach (NamedVariable variable in fsm.Variables.GetAllNamedVariables())
+            {
+                if (variable != null && !string.IsNullOrEmpty(variable.Name) && slotType.IsInstanceOfType(variable))
+                {
+                    result.Add((variable.Name, variable.Name));
+                }
+            }
+
+            // One live instance is enough: duplicate instances sharing an FsmKey are the same FSM asset, so
+            // they declare the same variables (only their values differ).
+            break;
+        }
+
+        result.Sort((a, b) => string.Compare(a.DisplayName, b.DisplayName, StringComparison.OrdinalIgnoreCase));
+        return result;
+    }
+
+    // Applies one reference change to a specific action field on a single live Fsm instance: captures the
+    // object the slot held on first touch, swaps in the FSM's own variable (or a fresh inline instance),
+    // and records the change in that instance's active edit set. Same pristine-capture/dedupe shape as
+    // ApplyActionFieldOverride, against the slot's object identity rather than its value.
+    public void ApplyActionFieldBinding(string fsmKey, Fsm fsm, ActionFieldBinding ov)
+    {
+        if (!TryResolveBindingSlot(fsm, ov.StateName, ov.ActionIndex, ov.ExpectedActionTypeName, ov.FieldName, ov.ArrayIndex,
+                out FsmStateAction? action, out FieldInfo? field, out Type? slotType, out Array? array, out NamedVariable? current))
+        {
+            _logger.LogWarning($"[FsmMaster] '{ov.StateName}'[{ov.ActionIndex}].{ov.FieldName}{FormatArrayIndexSuffix(ov.ArrayIndex)} on fsm '{fsm.Name}' isn't a '{ov.ExpectedActionTypeName}' field that can reference a variable; skipping.");
+            return;
+        }
+
+        FsmPristineSnapshot snapshot = GetOrCreateSnapshot(fsmKey);
+        var slotKey = (ov.StateName, ov.ActionIndex, ov.FieldName, ov.ArrayIndex);
+        if (!snapshot.OriginalActionFieldBindings.TryGetValue(slotKey, out Dictionary<Fsm, NamedVariable?>? perInstance))
+        {
+            perInstance = new Dictionary<Fsm, NamedVariable?>();
+            snapshot.OriginalActionFieldBindings[slotKey] = perInstance;
+        }
+
+        if (!perInstance.ContainsKey(fsm))
+        {
+            perInstance[fsm] = current;
+        }
+
+        ActionFieldBinding? pristineEntry = snapshot.OriginalValues.ActionFieldBindings.Find(b => AddressesSameSlot(b, ov));
+        if (pristineEntry == null)
+        {
+            pristineEntry = new ActionFieldBinding
+            {
+                StateName = ov.StateName,
+                ActionIndex = ov.ActionIndex,
+                ExpectedActionTypeName = ov.ExpectedActionTypeName,
+                FieldName = ov.FieldName,
+                ArrayIndex = ov.ArrayIndex,
+                VariableName = current?.Name ?? "",
+                LiteralValue = TryFormatValue(current, out string formattedCurrent) ? formattedCurrent : "",
+            };
+            snapshot.OriginalValues.ActionFieldBindings.Add(pristineEntry);
+        }
+
+        NamedVariable? replacement;
+        if (ov.VariableName.Length > 0)
+        {
+            NamedVariable? variable = fsm.Variables.FindVariable(ov.VariableName);
+            if (variable == null)
+            {
+                _logger.LogWarning($"[FsmMaster] Fsm '{fsm.Name}' has no variable '{ov.VariableName}'; leaving '{ov.StateName}'[{ov.ActionIndex}].{ov.FieldName} as it was.");
+                return;
+            }
+
+            if (!slotType.IsInstanceOfType(variable))
+            {
+                _logger.LogWarning($"[FsmMaster] Variable '{ov.VariableName}' is a {variable.GetType().Name}, which '{ov.ExpectedActionTypeName}.{ov.FieldName}' can't reference (it takes a {slotType.Name}); skipping.");
+                return;
+            }
+
+            replacement = variable;
+        }
+        else
+        {
+            replacement = CreateInlineVariable(slotType, current, ov.LiteralValue);
+            if (replacement == null)
+            {
+                return;
+            }
+        }
+
+        if (array != null)
+        {
+            array.SetValue(replacement, ov.ArrayIndex);
+        }
+        else
+        {
+            field.SetValue(action, replacement);
+        }
+
+        // See ApplyActionFieldOverride's matching comment - a reference pointed back at whatever the field
+        // started with drops the edit instead of leaving a no-op behind. For an inline slot that means the
+        // value has to match too, since "holds its own value" isn't one state but a value per slot.
+        FsmEditSet active = GetOrCreateActiveEditSet(fsmKey);
+        active.ActionFieldBindings.RemoveAll(b => AddressesSameSlot(b, ov));
+        bool matchesPristine = ov.VariableName == pristineEntry.VariableName
+            && (ov.VariableName.Length > 0 || ov.LiteralValue == pristineEntry.LiteralValue);
+        if (!matchesPristine)
+        {
+            active.ActionFieldBindings.Add(ov);
+        }
+
+        PruneActiveEditSetIfEmpty(fsmKey);
+        BumpEditGeneration();
+    }
+
+    private static bool AddressesSameSlot(ActionFieldBinding a, ActionFieldBinding b) =>
+        a.StateName == b.StateName && a.ActionIndex == b.ActionIndex && a.FieldName == b.FieldName && a.ArrayIndex == b.ArrayIndex;
+
+    private static string FormatArrayIndexSuffix(int arrayIndex) =>
+        arrayIndex >= 0 ? $"[{arrayIndex.ToString(CultureInfo.InvariantCulture)}]" : "";
+
+    // A fresh, action-private variable instance for "stop referencing a variable, hold this value". Can't
+    // reuse (or rename) the object the field currently holds: while it references a variable that object IS
+    // the FSM's variable, shared with every other field pointing at it, so writing the literal into it
+    // would change the variable instead of detaching from it.
+    private NamedVariable? CreateInlineVariable(Type slotType, NamedVariable? current, string literalValue)
+    {
+        NamedVariable? fresh;
+        try
+        {
+            fresh = Activator.CreateInstance(slotType) as NamedVariable;
+        }
+        catch (Exception e)
+        {
+            _logger.LogWarning($"[FsmMaster] Couldn't construct an inline {slotType.Name}: {e.Message}");
+            return null;
+        }
+
+        if (fresh == null)
+        {
+            _logger.LogWarning($"[FsmMaster] {slotType.Name} isn't a variable type that can hold an inline value; skipping.");
+            return null;
+        }
+
+        // Carries over what the slot IS rather than what it holds - an FsmObject with no ObjectType (or an
+        // FsmEnum with no enum type, which PlayMaker exposes through this same property) can't hold a value
+        // at all, and that constraint belongs to the action's parameter, not to the variable it referenced.
+        if (current != null)
+        {
+            try
+            {
+                fresh.ObjectType = current.ObjectType;
+            }
+            catch (Exception e)
+            {
+                _logger.LogWarning($"[FsmMaster] Couldn't carry the object type over to an inline {slotType.Name}: {e.Message}");
+            }
+        }
+
+        // An empty literal is left as the type's own default rather than parsed - for a string field ""
+        // *is* the value, but for every numeric one it's "nothing was readable to carry over" (see
+        // SetActionFieldBinding, which passes whatever TryFormatValue could read, or "" when it couldn't).
+        if (literalValue.Length > 0)
+        {
+            try
+            {
+                AssignNamedVariable(fresh, literalValue);
+            }
+            catch (Exception e)
+            {
+                _logger.LogWarning($"[FsmMaster] Couldn't carry the value '{literalValue}' over to an inline {slotType.Name} ({e.Message}); left at its default.");
+            }
+        }
+
+        return fresh;
+    }
+
+    // Resolves the address one reference edit targets down to the live objects that hold it: the action,
+    // the field, the declared type of the slot itself (the field's own type, or its element type when the
+    // target is one element of an array field), the array when it is, and the NamedVariable currently in
+    // the slot (null only for an array slot holding nothing). Fails for an address that no longer resolves
+    // or a slot that can't hold a NamedVariable at all.
+    private static bool TryResolveBindingSlot(Fsm fsm, string stateName, int actionIndex, string expectedActionTypeName, string fieldName, int arrayIndex,
+        [NotNullWhen(true)] out FsmStateAction? action, [NotNullWhen(true)] out FieldInfo? field, [NotNullWhen(true)] out Type? slotType,
+        out Array? array, out NamedVariable? current)
+    {
+        slotType = null;
+        array = null;
+        current = null;
+
+        if (!TryFindActionField(fsm, stateName, actionIndex, expectedActionTypeName, fieldName, out action, out field))
+        {
+            return false;
+        }
+
+        object? value = field.GetValue(action);
+
+        if (arrayIndex >= 0)
+        {
+            array = value as Array;
+            if (array == null || arrayIndex >= array.Length)
+            {
+                return false;
+            }
+
+            slotType = field.FieldType.GetElementType();
+            current = array.GetValue(arrayIndex) as NamedVariable;
+        }
+        else
+        {
+            slotType = field.FieldType;
+            current = value as NamedVariable;
+
+            // A non-array slot always holds one - a null here means the field is something else entirely
+            // (FsmEvent, FsmOwnerDefault, a plain int), which has no variable to reference.
+            if (current == null)
+            {
+                return false;
+            }
+        }
+
+        return slotType != null && typeof(NamedVariable).IsAssignableFrom(slotType);
+    }
+
+    private string? GetCurrentSlotValue(string fsmKey, string stateName, int actionIndex, string expectedActionTypeName, string fieldName, int arrayIndex) =>
+        arrayIndex >= 0
+            ? GetCurrentActionFieldArrayElementValue(fsmKey, stateName, actionIndex, expectedActionTypeName, fieldName, arrayIndex)
+            : GetCurrentActionFieldValue(fsmKey, stateName, actionIndex, expectedActionTypeName, fieldName);
+
+    // Puts the exact object one slot held before any reference edit back, undoing ApplyActionFieldBinding.
+    // Looks the field up by name without the forward path's action-type check, matching RestoreActionField -
+    // a snapshot can outlive the action it was captured from, so a no-longer-matching address is skipped
+    // quietly rather than warned about.
+    private static void RestoreActionFieldBinding(Fsm fsm, (string StateName, int ActionIndex, string FieldName, int ArrayIndex) slot, NamedVariable? original)
+    {
+        FsmState? state = fsm.GetState(slot.StateName);
+        if (state == null || slot.ActionIndex < 0 || slot.ActionIndex >= state.Actions.Length)
+        {
+            return;
+        }
+
+        FsmStateAction action = state.Actions[slot.ActionIndex];
+        FieldInfo? field = action.GetType().GetField(slot.FieldName, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+        if (field == null)
+        {
+            return;
+        }
+
+        if (slot.ArrayIndex >= 0)
+        {
+            if (field.GetValue(action) is Array array && slot.ArrayIndex < array.Length)
+            {
+                array.SetValue(original, slot.ArrayIndex);
+            }
+
+            return;
+        }
+
+        if (original != null)
+        {
+            field.SetValue(action, original);
+        }
     }
 
     // Applies one Enabled-flag override to a single live Fsm instance - same pristine-capture/dedupe
@@ -1959,6 +2705,14 @@ internal sealed class FsmEditManager
             }
         }
 
+        foreach (ActionFieldBinding ov in active.ActionFieldBindings)
+        {
+            if (ov.StateName == stateName)
+            {
+                ov.ActionIndex = Remap(ov.ActionIndex, fromIndex, toIndex);
+            }
+        }
+
         foreach (ActionEnabledOverride ov in active.ActionEnabledOverrides)
         {
             if (ov.StateName == stateName)
@@ -2009,9 +2763,21 @@ internal sealed class FsmEditManager
     {
         bool wasAlreadyDisabled = _pristine.TryGetValue(fsmKey, out FsmPristineSnapshot? existing) && existing.NeuteredActionIndices.ContainsKey(stateName);
 
+        bool appliedToAnyInstance = false;
         foreach (Fsm fsm in GetLiveInstances(fsmKey))
         {
+            FsmState? state = fsm.GetState(stateName);
+            appliedToAnyInstance |= state != null && state.IsInitialized;
             DisableState(fsmKey, fsm, stateName);
+        }
+
+        // Reported here rather than from the per-instance overload, which PollPendingActivations re-runs
+        // every frame until the object activates - warning from there would repeat the same line for as
+        // long as the object stays inactive, which for a disabled state on something the player never
+        // walks into is indefinitely.
+        if (!appliedToAnyInstance)
+        {
+            _logger.LogWarning($"[FsmMaster] No live instance of '{fsmKey}' has activated yet; state '{stateName}' is recorded as disabled and will be neutered as soon as one does.");
         }
 
         if (!wasAlreadyDisabled)
@@ -2025,46 +2791,55 @@ internal sealed class FsmEditManager
     // clears this state's own bookkeeping once.
     public void EnableState(string fsmKey, string stateName)
     {
-        if (!_pristine.TryGetValue(fsmKey, out FsmPristineSnapshot? snapshot) || !snapshot.NeuteredActionIndices.TryGetValue(stateName, out List<int>? neuteredIndices))
+        bool isDisabled = _activeEdits.TryGetValue(fsmKey, out FsmEditSet? active) && active.DisabledStates.Contains(stateName);
+        if (!isDisabled)
         {
             return;
         }
 
-        foreach (Fsm fsm in GetLiveInstances(fsmKey))
+        // No recorded indices at all is the normal case for a state disabled while every live instance was
+        // still inactive: DisableState records the edit set but deliberately touches no actions on an
+        // uninitialized instance, so there's nothing to put back and only the bookkeeping below applies.
+        if (_pristine.TryGetValue(fsmKey, out FsmPristineSnapshot? snapshot)
+            && snapshot.NeuteredActionIndices.TryGetValue(stateName, out List<int>? neuteredIndices))
         {
-            FsmState? state = fsm.GetState(stateName);
-            if (state == null)
+            foreach (Fsm fsm in GetLiveInstances(fsmKey))
             {
-                continue;
-            }
+                FsmState? state = fsm.GetState(stateName);
 
-            foreach (int i in neuteredIndices)
-            {
-                if (i >= 0 && i < state.Actions.Length)
+                // An instance that still hasn't activated has nothing disabled on it to restore, and
+                // reading its Actions here would force the same null-Fsm deserialization DisableState
+                // avoids - see its own IsInitialized guard.
+                if (state == null || !state.IsInitialized)
                 {
-                    state.Actions[i].Enabled = true;
+                    continue;
+                }
+
+                foreach (int i in neuteredIndices)
+                {
+                    if (i >= 0 && i < state.Actions.Length)
+                    {
+                        state.Actions[i].Enabled = true;
+                    }
+                }
+
+                FsmStateAction? injectedExitAction = state.Actions.FirstOrDefault(a => a is SendExitEventAction);
+                if (injectedExitAction != null)
+                {
+                    int idx = Array.IndexOf(state.Actions, injectedExitAction);
+                    if (idx >= 0)
+                    {
+                        state.RemoveAction(idx);
+                    }
+
+                    snapshot.InjectedExitActions.Remove(injectedExitAction);
                 }
             }
 
-            FsmStateAction? injectedExitAction = state.Actions.FirstOrDefault(a => a is SendExitEventAction);
-            if (injectedExitAction != null)
-            {
-                int idx = Array.IndexOf(state.Actions, injectedExitAction);
-                if (idx >= 0)
-                {
-                    state.RemoveAction(idx);
-                }
-
-                snapshot.InjectedExitActions.Remove(injectedExitAction);
-            }
+            snapshot.NeuteredActionIndices.Remove(stateName);
         }
 
-        snapshot.NeuteredActionIndices.Remove(stateName);
-
-        if (_activeEdits.TryGetValue(fsmKey, out FsmEditSet? active))
-        {
-            active.DisabledStates.Remove(stateName);
-        }
+        active!.DisabledStates.Remove(stateName);
 
         PruneActiveEditSetIfEmpty(fsmKey);
         PushUndo(fsmKey, () => DisableState(fsmKey, stateName));
@@ -2079,6 +2854,22 @@ internal sealed class FsmEditManager
         if (state == null)
         {
             _logger.LogWarning($"[FsmMaster] State '{stateName}' not found on fsm '{fsm.Name}'; skipping disable.");
+            return;
+        }
+
+        // Nothing useful can be done to an instance whose owning GameObject has never been active, and
+        // trying is actively harmful. FsmState.Actions is lazy: before Fsm.InitData() has run, state.Fsm
+        // is still null, so the first read deserializes every action against a null Fsm - which logs
+        // "get_actions: Fsm not initialized" plus one "Error Loading Action ... NullReferenceException"
+        // per FsmVar/FsmEvent-typed field on every action in the state. InitData() then throws that whole
+        // array away and reloads it, so every Enabled=false written here and any exit action injected
+        // below would be discarded along with it. The edit set is still recorded below, and
+        // FsmActivationPatches re-invokes this once the instance's own Preprocess() has run (InitData()
+        // first, then the action init) - by which point there's a real action array to disable.
+        if (!state.IsInitialized)
+        {
+            _pendingActivationFsmKeys.Add(fsmKey);
+            RecordDisabledState(fsmKey, stateName);
             return;
         }
 
@@ -2115,23 +2906,16 @@ internal sealed class FsmEditManager
             state.AddAction(exitAction);
             snapshot.InjectedExitActions.Add(exitAction);
         }
-        else if (!state.IsInitialized)
-        {
-            // FindExitEvent can't check global transitions yet - state.Fsm (FsmState's own owning-Fsm
-            // backref, set by Fsm.InitData()) is still null because this instance's owning GameObject
-            // hasn't been active yet, so PlayMakerFSM.Awake() never ran. Actions are already disabled
-            // above; FsmActivatedPatch (FsmMasterPlugin.cs) reapplies this edit set once this instance's
-            // own Fsm.Preprocess() actually runs, which is preceded by InitData() setting state.Fsm - the
-            // re-invocation above then skips straight to this exit-event lookup and (assuming a
-            // CANCEL/FINISHED/NEXT transition exists) completes the wiring then.
-            _logger.LogWarning($"[FsmMaster] Fsm '{fsm.Name}' hasn't activated yet (owning object inactive); state '{stateName}' has its actions disabled but its exit event can't be resolved until this instance activates.");
-            _pendingActivationFsmKeys.Add(fsmKey);
-        }
         else
         {
             _logger.LogWarning($"[FsmMaster] State '{stateName}' on fsm '{fsm.Name}' has no CANCEL/FINISHED/NEXT transition and no FsmEvent-valued action field to fall back on; leaving it inert with no exit.");
         }
 
+        RecordDisabledState(fsmKey, stateName);
+    }
+
+    private void RecordDisabledState(string fsmKey, string stateName)
+    {
         FsmEditSet active = GetOrCreateActiveEditSet(fsmKey);
         if (!active.DisabledStates.Contains(stateName))
         {
@@ -2168,6 +2952,15 @@ internal sealed class FsmEditManager
             {
                 return transition.FsmEvent;
             }
+        }
+
+        // Same reason the global-transition fallback above is guarded, and the same guard: reading
+        // state.Actions before InitData() has run deserializes every action against a null Fsm, logging a
+        // NullReferenceException per event/variable-typed field on each one. An uninitialized state simply
+        // has no action fallback available - the whole lookup is retried once its object activates.
+        if (!state.IsInitialized)
+        {
+            return null;
         }
 
         FsmEvent? lastFound = null;
@@ -2472,6 +3265,127 @@ internal sealed class FsmEditManager
         }
     }
 
+    // ---- Global events ----
+
+    // Installs a brand-new global event on every live instance sharing fsmKey, leading to toState - the
+    // Events tab's "add global event" entry point. Rejected (and reported, so the tab can say why) rather
+    // than silently no-oped when the name is blank, the target state doesn't exist, or the FSM already has
+    // a global transition for that event: an existing one is retargeted by dragging its pseudo-node on the
+    // graph, not by adding a second transition for the same event, which PlayMaker doesn't allow anyway.
+    public bool AddGlobalEvent(string fsmKey, string eventName, string toState, out string failureReason)
+    {
+        eventName = eventName.Trim();
+        if (eventName.Length == 0)
+        {
+            failureReason = "Event name is empty";
+            return false;
+        }
+
+        Fsm? sample = GetLiveInstances(fsmKey).FirstOrDefault();
+        if (sample == null)
+        {
+            failureReason = "FSM is not live in this scene";
+            return false;
+        }
+
+        if (sample.GetState(toState) == null)
+        {
+            failureReason = $"No state named '{toState}'";
+            return false;
+        }
+
+        if (sample.GetGlobalTransition(eventName) != null)
+        {
+            failureReason = $"'{eventName}' is already a global event here";
+            return false;
+        }
+
+        var addition = new GlobalEventAddition { EventName = eventName, ToState = toState };
+        foreach (Fsm fsm in GetLiveInstances(fsmKey))
+        {
+            ApplyGlobalEventAddition(fsmKey, fsm, addition);
+        }
+
+        PushUndo(fsmKey, () => RemoveGlobalEvent(fsmKey, eventName));
+        failureReason = "";
+        return true;
+    }
+
+    // Applies one global-event addition to a single live Fsm instance. Re-applying an addition already
+    // present on this instance (a saved set loaded over the same edit made by hand) retargets the existing
+    // transition instead of installing a second one for the same event.
+    public void ApplyGlobalEventAddition(string fsmKey, Fsm fsm, GlobalEventAddition addition)
+    {
+        if (string.IsNullOrEmpty(addition.EventName))
+        {
+            return;
+        }
+
+        if (fsm.GetState(addition.ToState) == null)
+        {
+            _logger.LogWarning($"[FsmMaster] Global event '{addition.EventName}' targets missing state '{addition.ToState}' on fsm '{fsm.Name}'; skipping.");
+            return;
+        }
+
+        FsmEditSet active = GetOrCreateActiveEditSet(fsmKey);
+        active.GlobalEventAdditions.RemoveAll(a => a.EventName == addition.EventName);
+        active.GlobalEventAdditions.Add(addition);
+
+        FsmPristineSnapshot snapshot = GetOrCreateSnapshot(fsmKey);
+
+        if (fsm.GetGlobalTransition(addition.EventName) != null)
+        {
+            fsm.ChangeGlobalTransition(addition.EventName, addition.ToState);
+        }
+        else
+        {
+            fsm.AddGlobalEventTransition(addition.EventName, addition.ToState, out bool declaredOnFsm);
+
+            // First instance to actually install it decides whether the declaration is FsmMaster's to
+            // remove again - duplicates of one FsmKey share a template, so they answer this identically.
+            if (!snapshot.AddedGlobalEvents.ContainsKey(addition.EventName))
+            {
+                snapshot.AddedGlobalEvents[addition.EventName] = declaredOnFsm;
+            }
+        }
+
+        BumpEditGeneration();
+    }
+
+    // Deletes a global event AddGlobalEvent added, on every live instance sharing fsmKey. Only ever
+    // removes FsmMaster's own additions - an original global transition is disabled via DisableTransition
+    // (which keeps it restorable), never deleted here.
+    public void RemoveGlobalEvent(string fsmKey, string eventName)
+    {
+        FsmEditSet? active = GetActiveEditSet(fsmKey);
+        GlobalEventAddition? addition = active?.GlobalEventAdditions.Find(a => a.EventName == eventName);
+        if (active == null || addition == null)
+        {
+            _logger.LogWarning($"[FsmMaster] Global event '{eventName}' wasn't added by FsmMaster on fsm key '{fsmKey}'; nothing removed.");
+            return;
+        }
+
+        bool removeDeclaration = _pristine.TryGetValue(fsmKey, out FsmPristineSnapshot? snapshot)
+            && snapshot.AddedGlobalEvents.TryGetValue(eventName, out bool declared) && declared;
+
+        foreach (Fsm fsm in GetLiveInstances(fsmKey))
+        {
+            fsm.RemoveGlobalEventTransition(eventName, removeDeclaration);
+        }
+
+        active.GlobalEventAdditions.Remove(addition);
+
+        // Any retarget/disable layered on top of this transition dies with it - both the live edit and the
+        // pristine entry that would otherwise restore a transition there is nothing left to restore to.
+        active.TransitionRetargets.RemoveAll(t => t.StateName == "" && t.EventName == eventName);
+        snapshot?.AddedGlobalEvents.Remove(eventName);
+        snapshot?.OriginalValues.TransitionRetargets.RemoveAll(t => t.NewStateName == "" && EffectiveNewEventName(t) == eventName);
+
+        PruneActiveEditSetIfEmpty(fsmKey);
+        PushUndo(fsmKey, () => AddGlobalEvent(fsmKey, eventName, addition.ToState, out _));
+        BumpEditGeneration();
+    }
+
     // ---- Sequencer ----
 
     // UI entry point (the Sequencer window's own "apply immediately" convention, matching
@@ -2746,6 +3660,19 @@ internal sealed class FsmEditManager
                 arrayField.SetValue(fieldAction, shrunk);
             }
 
+            // Before every value restore below, mirroring ApplyEditSet's own ordering: a field whose
+            // reference was changed has to be holding its original object again before the pristine value
+            // recorded for it gets written, or the value would land in whatever object the reference change
+            // left behind (and, where that object is one of the FSM's variables, in the variable itself).
+            foreach (KeyValuePair<(string StateName, int ActionIndex, string FieldName, int ArrayIndex), Dictionary<Fsm, NamedVariable?>> entry
+                in snapshot.OriginalActionFieldBindings)
+            {
+                if (entry.Value.TryGetValue(fsm, out NamedVariable? originalVariable))
+                {
+                    RestoreActionFieldBinding(fsm, entry.Key, originalVariable);
+                }
+            }
+
             foreach (VariableOverride ov in snapshot.OriginalValues.VariableOverrides)
             {
                 NamedVariable? variable = fsm.Variables.FindVariable(ov.Name);
@@ -2780,6 +3707,21 @@ internal sealed class FsmEditManager
             foreach (TransitionRetarget original in snapshot.OriginalValues.TransitionRetargets)
             {
                 RestoreTransition(fsm, original);
+            }
+
+            // After the transition restores above, since restoring a disabled-then-added global event
+            // puts its transition back before this deletes it for good.
+            foreach (KeyValuePair<string, bool> added in snapshot.AddedGlobalEvents)
+            {
+                fsm.RemoveGlobalEventTransition(added.Key, added.Value);
+            }
+
+            // After the field-reference restores above, which have already put every field FsmMaster
+            // re-pointed at one of these back on the object it originally held - so nothing is left reading
+            // a variable by the time it's deleted.
+            foreach (string addedVariable in snapshot.AddedVariables)
+            {
+                fsm.RemoveVariable(addedVariable);
             }
         }
 

@@ -153,6 +153,7 @@ internal abstract class CanvasNode
     public virtual void Build(Transform? rootParent = null)
     {
         gameObject = new GameObject(Name);
+        LeakCounters.CanvasObjectsCreated++;
         gameObject.transform.SetParent(GetParentTransform(rootParent), false);
 
         gameObject.AddComponent<CanvasRenderer>();
@@ -268,6 +269,7 @@ internal abstract class CanvasNode
         if (gameObject != null)
         {
             UnityEngine.Object.Destroy(gameObject);
+            LeakCounters.CanvasObjectsDestroyed++;
             gameObject = null;
         }
     }
@@ -308,6 +310,7 @@ internal abstract class CanvasNode
         var entry = new EventTrigger.Entry { eventID = type };
         entry.callback.AddListener(data => callback((T)data));
         _eventTrigger.triggers.Add(entry);
+        LeakCounters.EventTriggerEntries++;
     }
 
     public void AddEventTrigger(EventTriggerType type, Action<PointerEventData> callback) =>

@@ -90,9 +90,15 @@ internal sealed class CanvasSectionBlock : CanvasImage
         }
     }
 
-    private void RefreshTint() =>
-        Tint = _flashColor
-            ?? (_dragging
+    // What Tint falls back to with no FlashColor set - exposed so a caller animating FlashColor can
+    // interpolate out of the block's own resting appearance rather than snapping between it and a solid
+    // color, without having to know which of the states below the block is currently in.
+    public Color RestingTint => ResolveRestingTint();
+
+    private void RefreshTint() => Tint = _flashColor ?? ResolveRestingTint();
+
+    private Color ResolveRestingTint() =>
+        (_dragging
             ? _ui.SectionBlockDraggingColor
             : _disabled
                 ? (_selected ? _ui.SectionBlockSelectedDisabledColor : _ui.SectionBlockDisabledColor)

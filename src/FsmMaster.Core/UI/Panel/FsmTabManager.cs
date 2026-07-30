@@ -17,6 +17,12 @@ internal sealed class FsmTabManager
     public FsmTabState? GetActive() =>
         ActiveTabIndex >= 0 && ActiveTabIndex < _tabs.Count ? _tabs[ActiveTabIndex] : null;
 
+    // The open tab for this FsmKey, or null if none is open. Unlike EnsureOpenReturning this never opens
+    // one - it's for callers holding an FsmKey captured earlier that need whatever tab still corresponds
+    // to it, accepting that the tab may have been closed in the meantime (FsmGraphOverlay's cross-scene
+    // event search, which runs across frames and remembers the tab it started from by key).
+    public FsmTabState? Find(string fsmKey) => _tabs.Find(tab => tab.FsmKey == fsmKey);
+
     // Focuses an already-open tab for this FSM if one exists, otherwise opens a new one seeded with a
     // fresh fit-to-view pan/zoom. Takes the cheap identity-only entry (see FsmIdentityInfo) rather than
     // a full FsmInfo - the reflection-heavy state walk FitViewToFsm needs is only ever done here, once,
