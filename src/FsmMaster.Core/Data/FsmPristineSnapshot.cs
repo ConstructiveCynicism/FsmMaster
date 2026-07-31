@@ -66,6 +66,20 @@ internal sealed class FsmPristineSnapshot
     // structurally-identical-duplicates assumption as NeuteredActionIndices above.
     public Dictionary<string, bool> AddedGlobalEvents { get; } = new();
 
+    // State-level transitions FsmMaster created on this FsmKey for an event the state had none for (see
+    // FsmEditManager.AddStateTransition), as (state, event). Same "this shouldn't exist at all" case as the
+    // added global events above - nothing in OriginalValues could restore a transition that never existed,
+    // so RestoreSnapshot deletes these outright. One shared list per key, on the same
+    // structurally-identical-duplicates assumption as NeuteredActionIndices above.
+    public List<(string StateName, string EventName)> AddedStateTransitions { get; } = new();
+
+    // Events FsmMaster declared on this FsmKey that the FSM never listed (see FsmEditManager.AddEvent),
+    // with nothing wired to them beyond whatever later edits added. Same "this shouldn't exist at all"
+    // case as the added global events above - a declaration that was never there can't be restored from a
+    // recorded value, so RestoreSnapshot deletes these outright, after the global transitions above so an
+    // event that became global too is unwired before its declaration goes.
+    public List<string> AddedEvents { get; } = new();
+
     // Variables FsmMaster declared on this FsmKey that the FSM never had (see FsmEditManager.AddVariable),
     // by their current name - renaming an added variable rewrites the entry rather than adding a second one.
     // Same "this shouldn't exist at all" case as the added global events above: no recorded value could put

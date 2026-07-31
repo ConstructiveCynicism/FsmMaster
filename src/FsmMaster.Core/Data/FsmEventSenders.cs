@@ -112,6 +112,63 @@ internal static class FsmEventSenders
         return null;
     }
 
+    // Every distinct event named by any of a state's actions, in the order they're first named - the
+    // reverse of NamesEvent below, which answers the same question for one event at a time, and
+    // deliberately built on the same three field shapes so the two can never disagree about what counts
+    // as naming an event. This backs the graph's per-state event rows, so an action whose target
+    // provably isn't owner itself (see TargetsSpecificOtherFsm) is skipped entirely: a send aimed at a
+    // different FSM, or scattered scene-wide via a broadcast, was never going to have a transition set
+    // up for it on this state either way, so listing it as "nothing on this state catches it" would flag
+    // perfectly normal cross-FSM/broadcast communication as if it were dead wiring. Self-directed and
+    // genuinely ambiguous (unresolved/variable-fed) targets are still included - only a send provably
+    // aimed elsewhere is excluded, consistent with FsmEventSenders' existing conservative-unless-proven
+    // stance (see the file banner).
+    public static List<string> CollectNamedEvents(List<FsmActionInfo> actions, PlayMakerFSM owner)
+    {
+        var named = new List<string>();
+        foreach (FsmActionInfo action in actions)
+        {
+            if (TargetsSpecificOtherFsm(action, owner))
+            {
+                continue;
+            }
+
+            foreach (FsmActionFieldInfo field in action.Fields)
+            {
+                if (field.IsHidden)
+                {
+                    continue;
+                }
+
+                if (field.FieldValue is FsmEvent fsmEvent)
+                {
+                    AddNamedEvent(named, fsmEvent.Name);
+                }
+                else if (field.FieldValue is FsmEvent[] fsmEvents)
+                {
+                    foreach (FsmEvent? candidate in fsmEvents)
+                    {
+                        AddNamedEvent(named, candidate?.Name);
+                    }
+                }
+                else if (field.FieldValue is FsmString fsmString && Mentions(field.FieldName, EventFieldMarker))
+                {
+                    AddNamedEvent(named, fsmString.Value);
+                }
+            }
+        }
+
+        return named;
+    }
+
+    private static void AddNamedEvent(List<string> named, string? eventName)
+    {
+        if (!string.IsNullOrEmpty(eventName) && !named.Contains(eventName!))
+        {
+            named.Add(eventName!);
+        }
+    }
+
     private static bool IsCrossFsmSender(Type actionType)
     {
         if (SenderByActionType.TryGetValue(actionType, out bool cached))
@@ -174,6 +231,127 @@ internal static class FsmEventSenders
         }
 
         return false;
+    }
+
+    // ---- Filter used by CollectNamedEvents: does this action provably send somewhere other than owner ----
+
+    // Mirrors CanReach/EventTargetReaches/ParametersReach's shape but asks the opposite question against
+    // a fixed target (the state's own owner) instead of an arbitrary search origin: not "could this reach
+    // owner" but "is this provably aimed at something other than owner". Unresolved/ambiguous targets -
+    // the same variable-fed or nameless cases CanReach treats as "not a match" - answer false here too,
+    // so an event only drops out of CollectNamedEvents when its target is unambiguously somewhere else.
+    private static bool TargetsSpecificOtherFsm(FsmActionInfo action, PlayMakerFSM owner)
+    {
+        if (!IsCrossFsmSender(action.ActionType))
+        {
+            return false;
+        }
+
+        Fsm ownerFsm = owner.Fsm;
+        foreach (FsmActionFieldInfo field in action.Fields)
+        {
+            if (!field.IsHidden && field.FieldValue is FsmEventTarget eventTarget)
+            {
+                return EventTargetIsSpecificOther(eventTarget, ownerFsm, owner);
+            }
+        }
+
+        return ParametersTargetSpecificOther(action, ownerFsm, owner);
+    }
+
+    private static bool EventTargetIsSpecificOther(FsmEventTarget eventTarget, Fsm ownerFsm, PlayMakerFSM owner)
+    {
+        switch (eventTarget.target)
+        {
+            case FsmEventTarget.EventTarget.GameObject:
+            {
+                GameObject? resolved = ResolveOwnerDefault(eventTarget.gameObject, ownerFsm);
+                return resolved != null && !ReferenceEquals(resolved, owner.gameObject);
+            }
+
+            case FsmEventTarget.EventTarget.GameObjectFSM:
+            {
+                GameObject? resolved = ResolveOwnerDefault(eventTarget.gameObject, ownerFsm);
+                if (resolved == null)
+                {
+                    return false;
+                }
+
+                if (!ReferenceEquals(resolved, owner.gameObject))
+                {
+                    return true;
+                }
+
+                return !MatchesFsmName(eventTarget.fsmName, owner);
+            }
+
+            case FsmEventTarget.EventTarget.FSMComponent:
+                return eventTarget.fsmComponent != null && !ReferenceEquals(eventTarget.fsmComponent, owner);
+
+            // A scene-wide broadcast was never aimed at owner specifically - it has no transition set up
+            // for it here any more than a targeted send to a different FSM does, so it's excluded the
+            // same way. Self is explicitly self. HostFSM and SubFSMs resolve against runtime-only
+            // relationships this can't read from the authored action, so neither can be shown to be
+            // provably "somewhere else".
+            case FsmEventTarget.EventTarget.BroadcastAll:
+                return true;
+
+            default:
+                return false;
+        }
+    }
+
+    private static bool ParametersTargetSpecificOther(FsmActionInfo action, Fsm ownerFsm, PlayMakerFSM owner)
+    {
+        GameObject? target = null;
+        bool sawTarget = false;
+        FsmString? fsmName = null;
+
+        foreach (FsmActionFieldInfo field in action.Fields)
+        {
+            if (field.IsHidden)
+            {
+                continue;
+            }
+
+            switch (field.FieldValue)
+            {
+                case FsmOwnerDefault ownerDefault:
+                    target = ResolveOwnerDefault(ownerDefault, ownerFsm);
+                    sawTarget = true;
+                    break;
+
+                case FsmGameObject gameObject:
+                    target = gameObject.Value;
+                    sawTarget = true;
+                    break;
+
+                case PlayMakerFSM fsmComponent:
+                    // A direct component reference is exact - no hierarchy or name matching applies.
+                    return fsmComponent != null && !ReferenceEquals(fsmComponent, owner);
+
+                case FsmString fsmString when Mentions(field.FieldName, FsmNameFieldMarker):
+                    fsmName = fsmString;
+                    break;
+            }
+        }
+
+        if (!sawTarget || target == null)
+        {
+            // No resolvable target either means an unset/variable-fed parameter (ambiguous, not
+            // excluded - the same conservative call as CanReach's mirror-image case below) or a bespoke
+            // broadcast action, where an empty target means the whole scene rather than nothing. A
+            // broadcast is no more aimed at owner specifically than a targeted send elsewhere, so it's
+            // excluded the same way BroadcastAll is above.
+            return Mentions(action.ActionType.Name, BroadcastTypeMarker);
+        }
+
+        if (!ReferenceEquals(target, owner.gameObject))
+        {
+            return true;
+        }
+
+        return !MatchesFsmName(fsmName, owner);
     }
 
     // ---- Filter 2: could what it sends land on origin ----

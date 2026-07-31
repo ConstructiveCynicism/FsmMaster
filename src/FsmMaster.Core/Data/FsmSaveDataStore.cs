@@ -268,6 +268,8 @@ internal static class FsmSaveDataStore
         public List<string> ActionStructureOps = new();
         public List<string> DisabledStates = new();
         public List<string> TransitionRetargets = new();
+        public List<string> StateTransitionAdditions = new();
+        public List<string> EventAdditions = new();
         public List<string> GlobalEventAdditions = new();
         public List<string> SequencerOverrides = new();
     }
@@ -380,6 +382,19 @@ internal static class FsmSaveDataStore
                 "newState", t.NewStateName,
                 "newTo", t.NewToState,
                 "newEvent", t.NewEventName));
+        }
+
+        foreach (StateTransitionAddition addition in edits.StateTransitionAdditions)
+        {
+            wire.StateTransitionAdditions.Add(JoinPairs(
+                "state", addition.StateName,
+                "event", addition.EventName,
+                "to", addition.ToState));
+        }
+
+        foreach (EventAddition addition in edits.EventAdditions)
+        {
+            wire.EventAdditions.Add(JoinPairs("event", addition.EventName));
         }
 
         foreach (GlobalEventAddition addition in edits.GlobalEventAdditions)
@@ -520,6 +535,28 @@ internal static class FsmSaveDataStore
                 // (same event as before this edit), matching TransitionRetarget.NewEventName's own default.
                 NewEventName = p.TryGetValue("newEvent", out string? newEvent) ? newEvent : "",
             });
+        }
+
+        // Missing list entirely = a file saved before a transition could be created for an event a state's
+        // actions fire; JsonUtility gives back the field's own empty default in that case, so no version
+        // check is needed here.
+        foreach (string s in wire.StateTransitionAdditions)
+        {
+            Dictionary<string, string> p = SplitPairs(s);
+            edits.StateTransitionAdditions.Add(new StateTransitionAddition
+            {
+                StateName = p["state"],
+                EventName = p["event"],
+                ToState = p["to"],
+            });
+        }
+
+        // Missing list entirely = a file saved before events could be declared without a transition;
+        // JsonUtility gives back the field's own empty default in that case, so no version check is
+        // needed here.
+        foreach (string s in wire.EventAdditions)
+        {
+            edits.EventAdditions.Add(new EventAddition { EventName = SplitPairs(s)["event"] });
         }
 
         // Missing list entirely = a file saved before global events could be added; JsonUtility gives

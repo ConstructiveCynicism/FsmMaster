@@ -150,6 +150,29 @@ internal class CanvasText : CanvasNode
         }
     }
 
+    // How tall `value` needs to be to render wrapped into `width` pixels, in this label's own font and
+    // size. Mirrors what UnityEngine.UI.Text.preferredHeight does internally, except the string and the
+    // wrap width are both supplied rather than read off this component - so one throwaway label can
+    // measure a whole list of strings without its own text ever being assigned (and so without dirtying
+    // its geometry once per measurement).
+    //
+    // Returns 0 before Build() has run, and is only accurate once this label is active in the hierarchy:
+    // the scale factor it works in comes from the Canvas above it, which a Graphic that has never been
+    // enabled hasn't resolved yet.
+    public float MeasureWrappedHeight(string value, float width)
+    {
+        if (_uiText == null)
+        {
+            return 0f;
+        }
+
+        TextGenerationSettings settings = _uiText.GetGenerationSettings(new Vector2(Mathf.Max(1f, width), 0f));
+        settings.horizontalOverflow = HorizontalWrapMode.Wrap;
+        settings.verticalOverflow = VerticalWrapMode.Overflow;
+
+        return _uiText.cachedTextGeneratorForLayout.GetPreferredHeight(value, settings) / _uiText.pixelsPerUnit;
+    }
+
     public override void Build(Transform? rootParent = null)
     {
         base.Build(rootParent);
@@ -163,5 +186,13 @@ internal class CanvasText : CanvasNode
         _uiText.color = _color;
         _uiText.horizontalOverflow = _overflow;
         _uiText.verticalOverflow = VerticalWrapMode.Overflow;
+
+        // A read-only label is not a click target (Interactable is false here, and the CanvasGroup
+        // CanvasNode.Build adds for that already blocks raycasts on it) - dropping it out of the raycast
+        // set entirely spares GraphicRaycaster a screen-rect test and a CanvasGroup ancestor walk per
+        // label per pointer event. InteractiveLabel, CanvasTextField's own click surface, overrides
+        // Interactable to true and so keeps taking raycasts. See CanvasImage.Build for the same change on
+        // the image side.
+        _uiText.raycastTarget = Interactable;
     }
 }

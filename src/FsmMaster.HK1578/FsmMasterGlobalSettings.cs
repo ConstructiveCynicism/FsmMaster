@@ -28,6 +28,26 @@ public class FsmMasterGlobalSettings
     // hand-editing the settings JSON.
     public bool GraphDiagnostics { get; set; }
 
+    // View menu state - which panels and which of the active-state panel's sub-tabs are shown, plus the
+    // three display toggles alongside them. All default to on, matching what the View menu showed before
+    // any of it was remembered across sessions. See IFsmViewOptionsConfig for the two View flags that
+    // deliberately aren't stored here.
+    public bool ShowMonitorPanel { get; set; } = true;
+
+    public bool ShowInternalFields { get; set; } = true;
+
+    public bool ShowTooltips { get; set; } = true;
+
+    public bool ShowFullObjectPath { get; set; } = true;
+
+    public bool ShowActionsDock { get; set; } = true;
+
+    public bool ShowEventsDock { get; set; } = true;
+
+    public bool ShowVariablesDock { get; set; } = true;
+
+    public bool ShowSequencerDock { get; set; } = true;
+
     // Every Color member below is explicitly routed through ColorJsonConverter - see that class for
     // why an unannotated UnityEngine.Color silently serializes to `{}` here and reads back fully
     // transparent. Member-level attributes are honoured regardless of the serializer settings the

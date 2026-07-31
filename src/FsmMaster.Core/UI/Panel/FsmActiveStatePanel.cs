@@ -81,6 +81,17 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
     private const float LoopToggleWidthDesign = 70f;
     private const float DragGhostWidthDesign = 140f;
 
+    // The floating tooltip shown while the pointer rests over an action or field name that carries
+    // PlayMaker's own [Tooltip] text - see UpdateTooltip. Wrap width only; height grows to fit whatever
+    // that action/field's own tooltip text needs (see ShowTooltip).
+    private const float TooltipWidthDesign = 220f;
+    private const float TooltipPaddingDesign = 6f;
+
+    // How long the pointer has to rest on a tooltip target before it pops - see UpdateTooltip. Long
+    // enough that sweeping the mouse across a column of labels on the way somewhere else doesn't flash a
+    // tooltip per row.
+    private const float TooltipHoverDelay = 0.5f;
+
     // The pinned, non-scrolling "Add New Action" box under the Actions tab - a sibling of _scrollView/
     // _scrollbar rather than content inside them, so it never scrolls out of view (see Layout). The
     // Events tab's own "add global event" box occupies the same slot and reuses these same metrics, so
@@ -132,6 +143,8 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
     private static float SeqRowGap => UICommon.ScaleHeight(SeqRowGapDesign);
     private static float LoopToggleWidth => UICommon.ScaleWidth(LoopToggleWidthDesign);
     private static float DragGhostWidth => UICommon.ScaleWidth(DragGhostWidthDesign);
+    private static float TooltipWidth => UICommon.ScaleWidth(TooltipWidthDesign);
+    private static float TooltipPadding => UICommon.ScaleWidth(TooltipPaddingDesign);
     private static float AddActionBoxHeight => UICommon.ScaleHeight(AddActionBoxHeightDesign);
     private static float AddActionArrowWidth => UICommon.ScaleWidth(AddActionArrowWidthDesign);
     private static float AddActionAppendWidth => UICommon.ScaleWidth(AddActionAppendWidthDesign);
@@ -151,6 +164,13 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
     private readonly FsmEditManager _editManager;
     private readonly FsmVariableTracker _tracker;
     private readonly IFsmLog _logger;
+
+    // The View menu's own state - which of the four sub-tabs below are offered at all, whether an
+    // action's internal fields are listed, and whether hovering a name pops its tooltip. Polled by
+    // revision (see ApplyViewOptions) rather than subscribed to.
+    private readonly FsmViewOptions _viewOptions;
+    private int _viewOptionsRevision;
+
     // Takes the color as well as the text: most messages here are confirmations, but a structural edit
     // that couldn't be applied yet needs to read as a warning rather than another green "done".
     private readonly Action<string, Color> _showStatus;
@@ -160,6 +180,7 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
     private readonly CanvasButton _eventsTab;
     private readonly CanvasButton _variablesTab;
     private readonly CanvasButton _sequencerTab;
+    private readonly CanvasButton[] _subTabs;
     private readonly CanvasScrollView _scrollView;
     private readonly CanvasScrollbar _scrollbar;
 
@@ -183,6 +204,15 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
     // FsmTabState to toggle FsmTabState.HighlightedEventName itself, only whatever Refresh() was last
     // called with.
     public string? PendingEventHighlightToggle;
+
+    // Resolves which of an FSM's states (if any) sits under a point on screen, so an Events-tab row can be
+    // dropped onto a state in the graph - see EndEventRowDrag. Supplied by whoever owns both this panel
+    // and the graph overlay (each loader's own setup), since the graph isn't part of this uGUI tree and
+    // this panel has no reference to it; left null, the drag gesture is simply inert.
+    public Func<string, Vector2, string?>? ResolveGraphStateAtScreenPoint;
+
+    // The event whose Events-tab row is currently being dragged, if any - see BeginEventRowDrag.
+    private string? _eventRowDragName;
 
     // Matches the current body font size (see UICommon.DotSize) rather than an arbitrary fixed pixel
     // value, so every toggle dot in this panel reads as part of the same line of text it sits beside.
@@ -277,15 +307,50 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
     private string? _addActionSelectedTypeName;
     private string? _addActionSelectedDisplayName;
 
-    // ---- Action field variable-reference picker (shared by every field row - see OpenVariablePicker) ----
-    private readonly FsmFlatListPicker _variablePicker;
+    // ---- Action field row picker: the variable-reference list (see OpenVariablePicker), the event list an
+    // event-typed field offers (see OpenEventPicker), and the loaded-GameObject list an object-typed one
+    // offers (see OpenGameObjectPicker). One popup serves all three - only one row can have one open at a
+    // time either way. ----
+    private readonly FsmFlatListPicker _rowPicker;
     private string _addActionLastSearchText = "";
 
-    // ---- "Add Global Event" box (pinned, non-scrolling - shares the Add Action box's slot) ----
-    // The new event's destination is always whichever state the panel currently has selected, so there's
-    // no state picker here: the graph already has one gesture for choosing where a global transition
-    // leads (drag its pseudo-node's arrow onto another state), and reusing that keeps this box down to
-    // the one thing it alone can do - naming the event.
+    // Whichever row arrow the shared picker is currently dropped under, so it can be re-placed after its
+    // own row list changes size (see PositionRowPicker) - the popup knows its anchor but doesn't hand it
+    // back, and only the object list ever changes while it's open.
+    private CanvasNode? _rowPickerAnchor;
+
+    // Every loaded GameObject, for the object picker's list - scanned across frames rather than in one go,
+    // and rescanned each time an object field's arrow is clicked so the list matches the room the player is
+    // actually standing in. Pumped from RefreshLiveValues (which runs every frame this panel is up), and
+    // polled by Revision there so a picker already open picks the finished list up.
+    private readonly FsmGameObjectCatalog _gameObjectCatalog;
+    private int _gameObjectCatalogRevision;
+
+    // Whether the shared picker is currently showing the object list - the only one of the three whose
+    // entries can arrive after it opened, so the only one worth rebuilding mid-open.
+    private bool _rowPickerShowsGameObjects;
+
+    // The catalogued objects plus the picker's own leading rows, held across the many rebuilds one open
+    // produces (a rebuild per keystroke, as the value box filters the list, plus one per page click) rather
+    // than composed inside the entry-source callback. The list runs to thousands of entries in a loaded room,
+    // and copying all of them per keystroke was the one part of this that allocated in any quantity. Keyed by
+    // the scan it came from, by which step of the pick it belongs to (the scene list, one scene's objects, or
+    // a search across every scene), and by whether it needs the "Self" row - so it survives no longer than the
+    // catalogue behind it.
+    private List<(string DisplayName, string Value)>? _gameObjectPickerEntries;
+    private int _gameObjectPickerEntriesRevision = -1;
+    private int _gameObjectPickerEntriesViewOptionsRevision = -1;
+    private bool _gameObjectPickerEntriesOwnerDefault;
+    private string? _gameObjectPickerEntriesScene;
+    private bool _gameObjectPickerEntriesSearching;
+
+    // ---- "Add Event" box (pinned, non-scrolling - shares the Add Action box's slot) ----
+    // Declares an event and nothing else - no transition, global or otherwise. Which state should answer
+    // the new event is a separate choice, made by dragging its row onto that state in the graph (see
+    // EndEventRowDrag), so this box stays down to the one thing it alone can do: naming the event. That
+    // split is also what makes an event usable purely as something an action fires (see the event picker
+    // on every event-typed action field), which a box that always installed a global transition couldn't
+    // express.
     private readonly CanvasPanel _addEventBox;
     private readonly CanvasImage _addEventNameBackground;
     private readonly CanvasTextField _addEventNameField;
@@ -363,13 +428,38 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
     private readonly CanvasPanel _dragGhost;
     private readonly CanvasText _dragGhostText;
 
-    public FsmActiveStatePanel(UICommon ui, FsmEditManager editManager, FsmVariableTracker tracker, IFsmLog logger, Action<string, Color> showStatus) : base("ActiveStatePanel")
+    // ---- Field/action name tooltips ----
+    // Every action-header and field-name label whose action type or field carries PlayMaker's own
+    // [Tooltip] text (FsmActionInfo.Tooltip/FsmActionFieldInfo.Tooltip - see FsmDataCollector.GetTooltip),
+    // paired with that text. Rebuilt every RebuildContent pass alongside the labels themselves; checked
+    // once per frame in UpdateTooltip against the live mouse position rather than via PointerEnter/Exit
+    // event triggers, since every name label here is a CanvasText (Interactable = false, same as any other
+    // read-only text in this panel) - IsMouseOver is pure geometry and needs no raycast target.
+    private readonly List<(CanvasNode Node, string Text)> _tooltipTargets = new();
+
+    // Which target the pointer is currently resting on, and when that started - reset whenever the
+    // hovered node changes so moving from one label straight to another restarts the delay rather than
+    // carrying over however long was already spent on the first one.
+    private CanvasNode? _hoveredTooltipNode;
+    private float _tooltipHoverStartTime;
+    private readonly CanvasPanel _tooltipPopup;
+    private readonly CanvasImage _tooltipBackground;
+    private readonly CanvasText _tooltipText;
+
+    public FsmActiveStatePanel(UICommon ui, FsmEditManager editManager, FsmVariableTracker tracker, IFsmLog logger, FsmViewOptions viewOptions, Action<string, Color> showStatus) : base("ActiveStatePanel")
     {
         _ui = ui;
         _editManager = editManager;
         _tracker = tracker;
         _logger = logger;
+        _viewOptions = viewOptions;
+        // Deliberately one behind, so ApplyViewOptions runs once on the first frame instead of being
+        // skipped as "nothing changed yet": the flags can arrive already switched off from a previous
+        // session (see IFsmViewOptionsConfig), and the sub-tab this panel starts on is a fixed default
+        // that a restored set of dock flags may well have turned off.
+        _viewOptionsRevision = viewOptions.Revision - 1;
         _showStatus = showStatus;
+        _gameObjectCatalog = new FsmGameObjectCatalog(logger);
 
         _header = Add(new CanvasText("Header", ui) { Text = "No state selected" });
         _header.Font = ui.HeaderFont;
@@ -426,6 +516,10 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
         _sequencerTab.Text.Text = "Sequencer";
         _sequencerTab.OnClicked += () => SetActiveSubTab(SubTabKind.Sequencer);
 
+        // Indexed by SubTabKind so the strip's layout/toggle passes and the "which docks are switched
+        // on" lookup can all run off one loop instead of four hand-repeated lines each.
+        _subTabs = new[] { _actionsTab, _eventsTab, _variablesTab, _sequencerTab };
+
         _scrollView = Add(new CanvasScrollView("ScrollView"));
         _scrollView.SetContent(new CanvasPanel("Content"));
 
@@ -452,12 +546,17 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
             _addActionLastSearchText = selection.DisplayName;
         }));
 
-        // One shared popup for every action field row's variable-reference arrow rather than one per row -
-        // only one can be open at a time, and a field row is torn down and rebuilt constantly (see
+        // One shared popup for every action field row's own dropdown arrow rather than one per row - only
+        // one can be open at a time, and a field row is torn down and rebuilt constantly (see
         // RebuildContent), which a per-row popup would have to be rebuilt along with. Anchored and wired to
-        // whichever row opens it at that moment - see OpenVariablePicker. Added after the Add-box picker so
-        // it renders on top of it in the one case both could overlap.
-        _variablePicker = Add(new FsmFlatListPicker(ui, "VariablePicker", this, () => new List<(string, string)>(), _ => { }));
+        // whichever row opens it at that moment - see OpenVariablePicker/OpenEventPicker. Added after the
+        // Add-box picker so it renders on top of it in the one case both could overlap.
+        _rowPicker = Add(new FsmFlatListPicker(ui, "RowPicker", this, () => new List<(string, string)>(), _ => { }));
+
+        // This popup is right-aligned against its own width (see RepositionRowPicker), so a width change
+        // under an open picker - the panel being resized while it's up - moves where its left edge should
+        // start. Nothing else re-places it in that case: it's placed per open, not per frame.
+        _rowPicker.OnWidthChanged += RepositionRowPicker;
 
         _addActionArrowButton = _addActionBox.Add(new CanvasButton("Arrow", ui));
         _addActionArrowButton.Text.Text = "v";
@@ -470,6 +569,11 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
             else
             {
                 _addActionPicker.ShowAll();
+
+                // Re-anchored here (not just in Layout) since ShowAll's own RebuildRows just resized the
+                // popup to whatever the unfiltered list needs, and PositionRelativeTo's flip decision
+                // depends on that current Size.
+                _addActionPicker.PositionRelativeTo(0f, _addActionBox.LocalPosition.y, _addActionBox.Size.y, 2f);
             }
         };
 
@@ -502,7 +606,7 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
         _addEventNameBackground.AddBorder(ui.PanelBorder);
 
         _addEventNameField = _addEventBox.Add(new CanvasTextField("EventName", ui));
-        _addEventNameField.OnSubmit += _ => CommitAddGlobalEvent();
+        _addEventNameField.OnSubmit += _ => CommitAddEvent();
 
         // Same green "+" as the Add Action box's own append button, for the same reason - see its
         // construction above.
@@ -512,7 +616,7 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
         _addEventAddButton.Tint = ui.ConstructiveColor;
         _addEventAddButton.Text.Text = "+";
         _addEventAddButton.Text.Color = Color.white;
-        _addEventAddButton.OnClicked += CommitAddGlobalEvent;
+        _addEventAddButton.OnClicked += CommitAddEvent;
 
         _addVariableBox = Add(new CanvasPanel("AddVariableBox"));
         CanvasImage addVariableBackground = _addVariableBox.Add(new CanvasImage("Background", ui) { IsBackground = true, Tint = ui.PanelBackground });
@@ -545,6 +649,14 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
             else
             {
                 _addVariableTypePicker.ShowAll();
+
+                // Re-anchored here for the same reason as the Add Action arrow's own reposition call -
+                // the type button sits inside _addVariableBox, itself a direct child of this panel like the
+                // picker, so summing the two local positions gives the picker's own parent-local frame.
+                _addVariableTypePicker.PositionRelativeTo(
+                    Mathf.Max(0f, _addVariableBox.LocalPosition.x + _addVariableTypeButton.LocalPosition.x + _addVariableTypeButton.Size.x - _addVariableTypePicker.Size.x),
+                    _addVariableBox.LocalPosition.y + _addVariableTypeButton.LocalPosition.y,
+                    _addVariableTypeButton.Size.y, 2f);
             }
         };
 
@@ -563,7 +675,7 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
         // (or the pointer leaves it) the list takes the wheel back. Assigned here rather than beside the
         // scroll view's own construction so every picker it names already exists.
         _scrollView.ScrollSuppressed = () =>
-            _addActionPicker.OwnsPointer || _variablePicker.OwnsPointer || _addVariableTypePicker.OwnsPointer;
+            _addActionPicker.OwnsPointer || _rowPicker.OwnsPointer || _addVariableTypePicker.OwnsPointer;
 
         // Added last so its whole subtree renders/hit-tests on top of the scroll view and scrollbar -
         // matching the "later-added sibling renders in front" convention used throughout this codebase.
@@ -574,6 +686,20 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
         _dragGhostText = _dragGhost.Add(new CanvasText("Label", ui));
         _dragGhostText.Alignment = TextAnchor.MiddleLeft;
         _dragGhostText.Overflow = HorizontalWrapMode.Overflow;
+
+        // Added last of all (after the drag ghost) so it renders on top of everything else this panel
+        // ever draws, including a drag in progress - see UpdateTooltip/ShowTooltip.
+        _tooltipPopup = Add(new CanvasPanel("Tooltip"));
+        _tooltipPopup.ActiveSelf = false;
+        // Solid black rather than ui.PanelBackground - a tooltip has to read against whatever's behind
+        // it (graph, action rows, any value color), not just this panel's own background, so it gets its
+        // own fixed high-contrast look instead of the shared panel palette.
+        _tooltipBackground = _tooltipPopup.Add(new CanvasImage("Background", ui) { IsBackground = true, Tint = Color.black });
+        _tooltipBackground.AddBorder(ui.PanelBorder);
+        _tooltipText = _tooltipPopup.Add(new CanvasText("Label", ui));
+        _tooltipText.Alignment = TextAnchor.UpperLeft;
+        _tooltipText.Overflow = HorizontalWrapMode.Wrap;
+        _tooltipText.Color = Color.white;
 
         UpdateSubTabToggles();
 
@@ -617,16 +743,33 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
         _header.LocalPosition = new Vector2(DotWidth + DotGap, 0f);
         _header.Size = new Vector2(Mathf.Max(0f, Size.x - DotWidth - DotGap), HeaderHeight);
 
+        // The strip only lays out the sub-tabs the View menu's Docks submenu currently leaves switched
+        // on, splitting the panel's full width between however many that is rather than keeping four
+        // fixed columns with gaps where the hidden ones were. The last one laid out takes whatever width
+        // is left over instead of its own share, so rounding never leaves a sliver of bare panel at the
+        // right edge - which is what the old hardcoded `Size.x - tabWidth * 3f` was doing for Sequencer.
         float tabY = HeaderHeight + 2f;
-        float tabWidth = Size.x / 4f;
-        _actionsTab.LocalPosition = new Vector2(0f, tabY);
-        _actionsTab.Size = new Vector2(tabWidth, SubTabButtonHeight);
-        _eventsTab.LocalPosition = new Vector2(tabWidth, tabY);
-        _eventsTab.Size = new Vector2(tabWidth, SubTabButtonHeight);
-        _variablesTab.LocalPosition = new Vector2(tabWidth * 2f, tabY);
-        _variablesTab.Size = new Vector2(tabWidth, SubTabButtonHeight);
-        _sequencerTab.LocalPosition = new Vector2(tabWidth * 3f, tabY);
-        _sequencerTab.Size = new Vector2(Size.x - tabWidth * 3f, SubTabButtonHeight);
+        int visibleTabs = Mathf.Max(1, _viewOptions.VisibleDockCount);
+        float tabWidth = Size.x / visibleTabs;
+        float tabX = 0f;
+        int laidOut = 0;
+
+        for (int i = 0; i < _subTabs.Length; i++)
+        {
+            CanvasButton tab = _subTabs[i];
+            bool visible = IsDockVisible((SubTabKind)i);
+            tab.ActiveSelf = visible;
+            if (!visible)
+            {
+                continue;
+            }
+
+            laidOut++;
+            float width = laidOut == visibleTabs ? Mathf.Max(0f, Size.x - tabX) : tabWidth;
+            tab.LocalPosition = new Vector2(tabX, tabY);
+            tab.Size = new Vector2(width, SubTabButtonHeight);
+            tabX += width;
+        }
 
         // The Actions, Events and Variables tabs each get an Add box (only the Sequencer tab reserves no room
         // for one and leaves the scroll view the full remaining height). All three sit in the same place,
@@ -677,7 +820,7 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
             _addActionAppendButton.LocalPosition = new Vector2(appendX, 0f);
             _addActionAppendButton.Size = new Vector2(AddActionAppendWidth, AddActionBoxHeight);
 
-            _addActionPicker.LocalPosition = new Vector2(0f, addActionY + AddActionBoxHeight + 2f);
+            _addActionPicker.PositionRelativeTo(0f, addActionY, AddActionBoxHeight, 2f);
         }
         else
         {
@@ -728,9 +871,9 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
             // Right-aligned with the type button that opens it, same reasoning as the field rows' own
             // reference picker (see OpenVariablePicker) - the button sits near the panel's right edge, so a
             // popup growing rightward from there would hang off the panel.
-            _addVariableTypePicker.LocalPosition = new Vector2(
+            _addVariableTypePicker.PositionRelativeTo(
                 Mathf.Max(0f, typeX + VariableNameWidth - _addVariableTypePicker.Size.x),
-                addActionY + AddActionBoxHeight + 2f);
+                addActionY, AddActionBoxHeight, 2f);
         }
         else
         {
@@ -795,10 +938,55 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
 
     private void UpdateSubTabToggles()
     {
-        _actionsTab.Toggled = _activeSubTab == SubTabKind.Actions;
-        _eventsTab.Toggled = _activeSubTab == SubTabKind.Events;
-        _variablesTab.Toggled = _activeSubTab == SubTabKind.Variables;
-        _sequencerTab.Toggled = _activeSubTab == SubTabKind.Sequencer;
+        for (int i = 0; i < _subTabs.Length; i++)
+        {
+            _subTabs[i].Toggled = _activeSubTab == (SubTabKind)i;
+        }
+    }
+
+    private bool IsDockVisible(SubTabKind kind)
+    {
+        switch (kind)
+        {
+            case SubTabKind.Actions: return _viewOptions.ShowActionsDock;
+            case SubTabKind.Events: return _viewOptions.ShowEventsDock;
+            case SubTabKind.Variables: return _viewOptions.ShowVariablesDock;
+            default: return _viewOptions.ShowSequencerDock;
+        }
+    }
+
+    // Picks up a change made in the View menu since the last frame. Polled rather than pushed - see
+    // FsmViewOptions' own comment on why it exposes a revision instead of an event.
+    //
+    // Everything the View menu can change is either which sub-tabs the strip offers (a layout change) or
+    // which rows/fields the current tab builds (a content change), so this always re-runs both. Turning
+    // the *active* sub-tab off additionally has to move the selection somewhere still visible, or the
+    // panel would keep showing a tab whose button is gone - FsmViewOptions won't let the last one be
+    // turned off, so there is always somewhere to move it to.
+    private void ApplyViewOptions()
+    {
+        if (_viewOptionsRevision == _viewOptions.Revision)
+        {
+            return;
+        }
+
+        _viewOptionsRevision = _viewOptions.Revision;
+
+        if (!IsDockVisible(_activeSubTab))
+        {
+            for (int i = 0; i < _subTabs.Length; i++)
+            {
+                if (IsDockVisible((SubTabKind)i))
+                {
+                    _activeSubTab = (SubTabKind)i;
+                    break;
+                }
+            }
+        }
+
+        UpdateSubTabToggles();
+        Layout();
+        RebuildContent(_cachedFsm, _cachedStateName);
     }
 
     // Called every frame by the owner (see FsmMasterPlugin.Update) with whatever FSM/state is
@@ -922,6 +1110,12 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
     // Called every frame regardless of whether Refresh() just rebuilt anything - see _valueRefreshers.
     public void RefreshLiveValues()
     {
+        // First, so a sub-tab that the View menu just switched off has already been moved away from
+        // before this frame's refreshers run against rows built for it.
+        ApplyViewOptions();
+
+        AdvanceGameObjectCatalog();
+
         foreach (Action refresh in _valueRefreshers)
         {
             refresh();
@@ -932,12 +1126,120 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
             refresh();
         }
 
+        UpdateTooltip();
+
         // Outside both loops on purpose - see _rebuildRequested.
         if (_rebuildRequested)
         {
             _rebuildRequested = false;
             RebuildContent(_cachedFsm, _cachedStateName);
         }
+    }
+
+    // Gives the loaded-GameObject scan its slice of this frame and, when one has just finished, refills the
+    // object picker if it's still open on the list that scan was started for. A scan long enough to still be
+    // running by the time the player has the dropdown open is exactly the case this exists for: the rows
+    // appear as soon as they're ready instead of the picker staying empty until it's closed and reopened.
+    private void AdvanceGameObjectCatalog()
+    {
+        _gameObjectCatalog.Step();
+
+        if (_gameObjectCatalogRevision == _gameObjectCatalog.Revision)
+        {
+            return;
+        }
+
+        _gameObjectCatalogRevision = _gameObjectCatalog.Revision;
+
+        if (_rowPickerShowsGameObjects && _rowPicker.IsOpen)
+        {
+            _rowPicker.RefreshRows();
+            RepositionRowPicker();
+        }
+    }
+
+    // Registers a name label as a tooltip source - a no-op when the action/field it belongs to declared
+    // no PlayMaker [Tooltip] text, so a label with nothing to show is never even checked against the
+    // mouse below.
+    private void RegisterTooltip(CanvasNode node, string tooltip)
+    {
+        if (!string.IsNullOrEmpty(tooltip))
+        {
+            _tooltipTargets.Add((node, tooltip));
+        }
+    }
+
+    // First registered label the pointer is currently over wins - labels never overlap each other, so at
+    // most one can be true at a time in practice. ActiveInHierarchy guards a label whose row has scrolled
+    // out of view or belongs to a subtab that isn't current: content.ClearChildren() only destroys rows
+    // torn down by the *next* RebuildContent, but a row hidden by the scroll view's own clip rect keeps its
+    // ActiveSelf true, so geometry alone (IsMouseOver) isn't enough - a clipped-away label sitting under
+    // the mouse's screen position would otherwise still show its tooltip through the clip.
+    private void UpdateTooltip()
+    {
+        // Switched off from the View menu's Tooltips row. Checked here rather than at RegisterTooltip time so
+        // flipping it back on needs no row rebuild - the targets stay registered either way, and the
+        // per-frame cost of not checking them is what's actually being skipped.
+        if (!_viewOptions.ShowTooltips)
+        {
+            _hoveredTooltipNode = null;
+            _tooltipPopup.ActiveSelf = false;
+            return;
+        }
+
+        foreach ((CanvasNode node, string text) in _tooltipTargets)
+        {
+            if (node.ActiveInHierarchy && node.IsMouseOver())
+            {
+                if (node != _hoveredTooltipNode)
+                {
+                    _hoveredTooltipNode = node;
+                    _tooltipHoverStartTime = Time.unscaledTime;
+                    _tooltipPopup.ActiveSelf = false;
+                }
+                else if (Time.unscaledTime - _tooltipHoverStartTime >= TooltipHoverDelay)
+                {
+                    ShowTooltip(text);
+                }
+
+                return;
+            }
+        }
+
+        _hoveredTooltipNode = null;
+        _tooltipPopup.ActiveSelf = false;
+    }
+
+    private void ShowTooltip(string text)
+    {
+        _tooltipText.Text = text;
+
+        // Width fixed first so Text.preferredHeight (read via TextComponent below) measures this text
+        // wrapped at that width rather than at whatever width the popup happened to have last time -
+        // same order StackedValueHeight's own callers already use.
+        _tooltipText.Size = new Vector2(TooltipWidth, RowHeight);
+        float textHeight = Mathf.Max(RowHeight, _tooltipText.TextComponent?.preferredHeight ?? RowHeight);
+        _tooltipText.Size = new Vector2(TooltipWidth, textHeight);
+        _tooltipText.LocalPosition = new Vector2(TooltipPadding, TooltipPadding);
+
+        // The background doesn't auto-follow _tooltipPopup's own Size the way IsBackground normally does
+        // (that only captures Parent.Size once, in Build() - fine for every other IsBackground box in
+        // this panel, whose parent's Size is fixed by the time Build() runs, but this popup's Size is
+        // decided fresh every time it's shown, well after Build already ran), so it's resized by hand here.
+        _tooltipPopup.Size = new Vector2(TooltipWidth + TooltipPadding * 2f, textHeight + TooltipPadding * 2f);
+        _tooltipBackground.Size = _tooltipPopup.Size;
+
+        // Same bottom-left-to-top-left screen conversion MoveDragGhost uses. The popup's own LocalPosition
+        // is its top-left corner (this class's own top-left, y-down convention), so anchoring its bottom-
+        // right corner at the mouse point means backing off by the popup's full size, not adding to it -
+        // clamped both ways so it never runs off any edge of this panel.
+        Vector2 mouseTopLeft = new(Input.mousePosition.x, Screen.height - Input.mousePosition.y);
+        Vector2 desired = mouseTopLeft - Position - _tooltipPopup.Size - new Vector2(14f, 14f);
+        desired.x = Mathf.Clamp(desired.x, 0f, Mathf.Max(0f, Size.x - _tooltipPopup.Size.x));
+        desired.y = Mathf.Clamp(desired.y, 0f, Mathf.Max(0f, Size.y - _tooltipPopup.Size.y));
+        _tooltipPopup.LocalPosition = desired;
+
+        _tooltipPopup.ActiveSelf = true;
     }
 
     private void RebuildContent(FsmInfo? fsm, string? stateName)
@@ -947,11 +1249,14 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
         // The variable picker anchors to the row arrow that opened it, and every one of those is about to
         // be destroyed - leaving it open would leave it hit-testing against a torn-down anchor, and pointing
         // at a row that no longer exists.
-        _variablePicker.Hide();
+        _rowPicker.Hide();
 
         content.ClearChildren();
         _valueRefreshers.Clear();
         _rebuildRequested = false;
+        _tooltipTargets.Clear();
+        _hoveredTooltipNode = null;
+        _tooltipPopup.ActiveSelf = false;
         _actionBlocks.Clear();
         _actionRowWidgets.Clear();
         _selectedBlock = null;
@@ -1118,16 +1423,28 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
             // parameters; individual private rows are only distinguished by their label color.
             bool anyPublicField = false;
             bool privateSeparatorDrawn = false;
+            bool showInternalFields = _viewOptions.ShowInternalFields;
             foreach (FsmActionFieldInfo field in action.Fields)
             {
                 if (!field.IsHidden)
                 {
                     anyPublicField = true;
                 }
-                else if (anyPublicField && !privateSeparatorDrawn)
+                else
                 {
-                    AddPrivateFieldSeparatorRow(content, cursor);
-                    privateSeparatorDrawn = true;
+                    // Switched off from the View menu's Internal Fields row, which leaves each action
+                    // showing only the parameters PlayMaker's own editor would - the divider goes with
+                    // them, since with nothing below it there's no group left for it to mark off.
+                    if (!showInternalFields)
+                    {
+                        continue;
+                    }
+
+                    if (anyPublicField && !privateSeparatorDrawn)
+                    {
+                        AddPrivateFieldSeparatorRow(content, cursor);
+                        privateSeparatorDrawn = true;
+                    }
                 }
 
                 AddActionFieldRow(content, cursor, fsmKey, state.Name, actionIndex, action, field);
@@ -1201,9 +1518,35 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
             }
         }
 
+        // An event field names an event rather than holding a value, so it gets the event list instead of
+        // the variable-reference control - the two never apply to the same field (an FsmEvent isn't a
+        // NamedVariable), so this returns rather than falling through to the value rows below.
+        if (field.Event.IsEvent)
+        {
+            AddEventFieldRow(content, cursor, label, labelColor, dotIndent, fsmKey, stateName, actionIndex, expectedActionTypeName,
+                fieldName, -1, () => FsmDataCollector.DescribeEventName(field.Field.GetValue(action.Action)), IsActionDisabled, field.Tooltip);
+            return;
+        }
+
+        // An object field holds a reference rather than a value, so it gets the loaded-object list - and,
+        // unlike an event field, it can *also* be reading one of the FSM's own GameObject variables, so the
+        // variable-reference overlay still goes on beside it (its arrow to the right of this one's).
+        // Deliberately ahead of the TryFormatValue check below: a plain GameObject field holding nothing is
+        // null, which is no reason to make it read-only.
+        if (field.GameObjectSlot.IsGameObject)
+        {
+            CanvasTextField objectField = AddGameObjectValueRow(content, cursor, label, labelColor, dotIndent,
+                field.GameObjectSlot.IsOwnerDefault, valueReserve,
+                () => FsmDataCollector.DescribeGameObjectValue(field.Field.GetValue(action.Action)),
+                address => SetActionFieldSlotValue(fsmKey, stateName, actionIndex, expectedActionTypeName, fieldName, -1, address),
+                IsActionDisabled, field.Tooltip);
+            AddOverlay(objectField.IsFocused);
+            return;
+        }
+
         if (!FsmEditManager.TryFormatValue(field.FieldValue, out string formatted))
         {
-            AddReadOnlyRow(content, cursor, label, () => FormatActionField(action.Action, field.Field.GetValue(action.Action)), _ui.ReadOnlyColor, dotIndent, labelColor, IsActionDisabled, valueReserve);
+            AddReadOnlyRow(content, cursor, label, () => FormatActionField(action.Action, field.Field.GetValue(action.Action)), _ui.ReadOnlyColor, dotIndent, labelColor, IsActionDisabled, valueReserve, field.Tooltip);
             AddOverlay(null);
             return;
         }
@@ -1223,7 +1566,7 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
                 {
                     _logger.LogWarning($"[FsmMaster] Failed to set action field '{stateName}'[{actionIndex}].{fieldName}: {e.Message}");
                 }
-            }, labelColor, IsActionDisabled, valueReserve);
+            }, labelColor, IsActionDisabled, valueReserve, field.Tooltip);
             AddOverlay(null);
             return;
         }
@@ -1241,7 +1584,7 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
             }
 
             return ReadCurrentFieldText();
-        }, labelColor, IsActionDisabled, valueReserve);
+        }, labelColor, IsActionDisabled, valueReserve, field.Tooltip);
 
         AddOverlay(valueField.IsFocused);
     }
@@ -1282,7 +1625,7 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
             }
 
             RebuildContent(_cachedFsm, _cachedStateName);
-        }, IsActionDisabled);
+        }, IsActionDisabled, field.Tooltip);
 
         for (int elementIndex = 0; elementIndex < array.Length; elementIndex++)
         {
@@ -1326,9 +1669,31 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
                 }
             }
 
+            // See AddActionFieldRow's matching branch - every element of an FsmEvent[] field is an event
+            // name, editable and pickable exactly like a lone event field.
+            if (field.Event.IsEventArray)
+            {
+                AddEventFieldRow(content, cursor, elementLabel, labelColor, dotIndent, fsmKey, stateName, actionIndex, expectedActionTypeName,
+                    fieldName, capturedIndex, () => FsmDataCollector.DescribeEventName(ReadCurrentElement(capturedIndex)), IsActionDisabled, field.Tooltip);
+                continue;
+            }
+
+            // See AddActionFieldRow's matching branch - every element of an FsmGameObject[] field is its own
+            // object reference, pickable exactly like a lone object field, and separately re-pointable at one
+            // of the FSM's variables like any other element.
+            if (field.GameObjectSlot.IsGameObjectArray)
+            {
+                CanvasTextField objectField = AddGameObjectValueRow(content, cursor, elementLabel, labelColor, dotIndent, false, valueReserve,
+                    () => FsmDataCollector.DescribeGameObjectValue(ReadCurrentElement(capturedIndex)),
+                    address => SetActionFieldSlotValue(fsmKey, stateName, actionIndex, expectedActionTypeName, fieldName, capturedIndex, address),
+                    IsActionDisabled, field.Tooltip);
+                AddOverlay(objectField.IsFocused);
+                continue;
+            }
+
             if (!FsmEditManager.TryFormatValue(element, out string formatted))
             {
-                AddReadOnlyRow(content, cursor, elementLabel, () => FormatActionField(action.Action, ReadCurrentElement(capturedIndex)), _ui.ReadOnlyColor, dotIndent, labelColor, IsActionDisabled, valueReserve);
+                AddReadOnlyRow(content, cursor, elementLabel, () => FormatActionField(action.Action, ReadCurrentElement(capturedIndex)), _ui.ReadOnlyColor, dotIndent, labelColor, IsActionDisabled, valueReserve, field.Tooltip);
                 AddOverlay(null);
                 continue;
             }
@@ -1345,7 +1710,7 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
                     {
                         _logger.LogWarning($"[FsmMaster] Failed to set action field '{stateName}'[{actionIndex}].{fieldName}[{capturedIndex}]: {e.Message}");
                     }
-                }, labelColor, IsActionDisabled, valueReserve);
+                }, labelColor, IsActionDisabled, valueReserve, field.Tooltip);
                 AddOverlay(null);
                 continue;
             }
@@ -1366,7 +1731,7 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
                 }
 
                 return ReadCurrentElementText();
-            }, labelColor, IsActionDisabled, valueReserve);
+            }, labelColor, IsActionDisabled, valueReserve, field.Tooltip);
 
             AddOverlay(valueField.IsFocused);
         }
@@ -1445,10 +1810,25 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
         {
             bool disabled = isDisabled();
             nameText.Color = disabled ? _ui.ActionDisabledTextColor : _ui.VariableReferenceColor;
-            arrow.ActiveSelf = !disabled
-                && (isValueFocused == null || isValueFocused() || (_variablePicker.IsOpen && _variablePicker.IsAnchoredTo(arrow)));
+            arrow.ActiveSelf = !disabled && (isValueFocused == null || isValueFocused() || ArrowStaysUp(arrow));
         });
     }
+
+    // Whether a row's dropdown arrow has to stay visible even though the row's value field is no longer
+    // focused. Pressing the arrow is itself what ends that focus - a pointer-down anywhere outside an
+    // InputField deselects it (see CanvasTextField's onEndEdit listener), and that happens while the button
+    // is still only half-clicked. Without this, the refresher below would deactivate the arrow's GameObject
+    // between its pointer-down and pointer-up, so uGUI never resolved the click at all and the picker
+    // simply never opened - which looked exactly like "clicking the arrow just unfocuses the value". Only a
+    // row whose value can't be focused in the first place (a bool toggle, a read-only value) was unaffected,
+    // since its arrow is up permanently.
+    //
+    // Hovering counts, not just the press itself, because the pointer is necessarily over the arrow for the
+    // whole gesture; a rect test rather than a hover event so it also holds while the button is inactive
+    // (CanvasNode.IsPointOver is pure geometry, and an inactive object receives no events to ask). Staying
+    // up while the picker it opened is anchored to it keeps it from vanishing under a click on a row.
+    private bool ArrowStaysUp(CanvasNode arrow) =>
+        arrow.IsMouseOver() || (_rowPicker.IsOpen && _rowPicker.IsAnchoredTo(arrow));
 
     // How much of the right end of its value box a variable-capable field's row gives up: the dropdown arrow
     // always, plus a strip for the "(VariableName)" tag when the field actually names a variable - a field
@@ -1477,13 +1857,14 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
     {
         // Only a second click on the same row's own arrow closes the picker - clicking a different row's
         // arrow moves the picker there rather than just dismissing it.
-        if (_variablePicker.IsOpen && _variablePicker.IsAnchoredTo(anchor))
+        if (_rowPicker.IsOpen && _rowPicker.IsAnchoredTo(anchor))
         {
-            _variablePicker.Hide();
+            _rowPicker.Hide();
             return;
         }
 
-        _variablePicker.ShowAllFor(anchor, () =>
+        _rowPickerShowsGameObjects = false;
+        _rowPicker.ShowAllFor(anchor, () =>
         {
             var entries = new List<(string DisplayName, string Value)> { (NoVariablePickerLabel, "") };
             entries.AddRange(_editManager.GetBindableVariables(fsmKey, stateName, actionIndex, expectedActionTypeName, fieldName, arrayIndex));
@@ -1505,16 +1886,469 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
             RebuildContent(_cachedFsm, _cachedStateName);
         });
 
-        // Right-aligned with the arrow rather than starting at it: the arrow sits at the panel's own right
-        // edge, so a popup growing rightward from there would hang off the panel. Rows live inside the
-        // scroll view, so their LocalPosition is content-relative and scrolls with it - Position is what
-        // both are measured in, and the picker's own LocalPosition is relative to this panel. Set after
-        // ShowAllFor, which is what sizes the popup to the list it's about to show, and computed per open
-        // rather than per build, since the row moves whenever the list scrolls.
-        Vector2 anchorTopLeft = anchor.Position - Position;
-        _variablePicker.LocalPosition = new Vector2(
-            anchorTopLeft.x + anchor.Size.x - _variablePicker.Size.x,
-            anchorTopLeft.y + anchor.Size.y);
+        PositionRowPicker(anchor);
+    }
+
+    // Drops the shared row picker under whichever arrow opened it, right-aligned with that arrow rather than
+    // starting at it: the arrow sits at the panel's own right edge, so a popup growing rightward from there
+    // would hang off the panel. Rows live inside the scroll view, so their LocalPosition is content-relative
+    // and scrolls with it - Position is what both are measured in, and the picker's own LocalPosition is
+    // relative to this panel. Called after ShowAllFor, which is what sizes the popup to the list it's about
+    // to show, and per open rather than per build, since the row moves whenever the list scrolls.
+    private void PositionRowPicker(CanvasNode anchor)
+    {
+        _rowPickerAnchor = anchor;
+        RepositionRowPicker();
+    }
+
+    // Re-places the picker against the arrow it's already anchored to - for the one case where its own row
+    // list changes size while it's open (see AdvanceGameObjectCatalog), which changes the popup's height and
+    // therefore whether it still fits below that arrow.
+    private void RepositionRowPicker()
+    {
+        if (_rowPickerAnchor == null)
+        {
+            return;
+        }
+
+        Vector2 anchorTopLeft = _rowPickerAnchor.Position - Position;
+
+        // Clamped at the panel's own left edge, same as the Add Variable type picker's placement: the
+        // popup now sizes itself to the panel (see FsmFlatListPicker.UpdateWidth), so on a panel narrow
+        // enough to leave it at its minimum width, right-aligning it against an arrow that isn't far
+        // enough right would otherwise push its left edge off the panel entirely.
+        _rowPicker.PositionRelativeTo(
+            Mathf.Max(0f, anchorTopLeft.x + _rowPickerAnchor.Size.x - _rowPicker.Size.x),
+            anchorTopLeft.y, _rowPickerAnchor.Size.y, 0f);
+    }
+
+    // ---------------- Action field events ----------------
+
+    // The picker row that clears an event field. Not an event name, so it can't come from
+    // FsmEditManager.GetAvailableEvents - it's prepended to that list instead (see OpenEventPicker).
+    private const string NoEventPickerLabel = "No Event";
+
+    // One action field (or one element of an FsmEvent[] field) whose value is the name of an event the
+    // action fires. Editable as text, because an event is only ever a name and the useful thing to type is
+    // frequently one this FSM doesn't list yet, plus a dropdown of the events it does know so the common
+    // case doesn't need typing at all. The arrow follows the same show-while-focused rule as the
+    // variable-reference one beside it (see AddVariableReferenceOverlay) - see AddEventPickerOverlay.
+    private void AddEventFieldRow(CanvasPanel content, RowCursor cursor, string label, Color? labelColor, float indent, string fsmKey,
+        string stateName, int actionIndex, string expectedActionTypeName, string fieldName, int arrayIndex, Func<string> readCurrent,
+        Func<bool> isDisabled, string tooltip = "")
+    {
+        float valueReserve = EventOverlayReserve(indent);
+        float rowY = cursor.Y;
+
+        CanvasTextField valueField = AddTextFieldRow(content, cursor, label, readCurrent, _ui.StringValueColor, indent, text =>
+        {
+            SetActionFieldSlotValue(fsmKey, stateName, actionIndex, expectedActionTypeName, fieldName, arrayIndex, text);
+            return readCurrent();
+        }, labelColor, isDisabled, valueReserve, tooltip);
+
+        AddEventPickerOverlay(content, cursor, rowY, indent, fsmKey, stateName, actionIndex, expectedActionTypeName, fieldName, arrayIndex,
+            isDisabled, valueField.IsFocused);
+    }
+
+    // Writes one value into a field or array element without caring which of the two the address is - the
+    // call both name-shaped row kinds end in (an event's name, an object's address), from the picker and from
+    // the row's own text field alike, so picking a row and typing what that row said are the identical edit.
+    private void SetActionFieldSlotValue(string fsmKey, string stateName, int actionIndex, string expectedActionTypeName, string fieldName,
+        int arrayIndex, string value)
+    {
+        try
+        {
+            if (arrayIndex < 0)
+            {
+                _editManager.SetActionField(fsmKey, stateName, actionIndex, expectedActionTypeName, fieldName, value);
+            }
+            else
+            {
+                _editManager.SetActionFieldArrayElement(fsmKey, stateName, actionIndex, expectedActionTypeName, fieldName, arrayIndex, value);
+            }
+        }
+        catch (Exception e)
+        {
+            _logger.LogWarning($"[FsmMaster] Failed to set '{stateName}'[{actionIndex}].{fieldName}{(arrayIndex < 0 ? "" : $"[{arrayIndex}]")}: {e.Message}");
+        }
+    }
+
+    // The dropdown arrow at the right end of an event field's value box. No name tag beside it, unlike the
+    // variable-reference overlay this mirrors - the value shown in the box already IS the event's name, so
+    // there's nothing extra to label it with.
+    private void AddEventPickerOverlay(CanvasPanel content, RowCursor cursor, float rowY, float indent, string fsmKey, string stateName,
+        int actionIndex, string expectedActionTypeName, string fieldName, int arrayIndex, Func<bool> isDisabled, Func<bool> isValueFocused)
+    {
+        (_, float valueX, float fullValueWidth) = ComputeColumns(indent);
+        float arrowX = valueX + fullValueWidth - ValueBoxInset - VariableArrowWidth;
+
+        CanvasButton arrow = content.Add(new CanvasButton($"Row{cursor.Count++}", _ui));
+        arrow.ActiveSelf = false;
+        arrow.Text.Text = "v";
+        arrow.Text.Overflow = HorizontalWrapMode.Overflow;
+        arrow.LocalPosition = new Vector2(arrowX, rowY);
+        arrow.Size = new Vector2(VariableArrowWidth, RowHeight);
+        arrow.Build();
+        arrow.OnClicked += () => OpenEventPicker(arrow, fsmKey, stateName, actionIndex, expectedActionTypeName, fieldName, arrayIndex);
+
+        // Same visibility rule (and the same reason for re-reading it every frame) as the variable arrow -
+        // see AddVariableReferenceOverlay's own refresher and ArrowStaysUp.
+        _valueRefreshers.Add(() =>
+            arrow.ActiveSelf = !isDisabled() && (isValueFocused() || ArrowStaysUp(arrow)));
+    }
+
+    // What an event field's row gives up at the right end of its value box: just the arrow, since there's
+    // no name tag to make room for. Clamped to half the column for the same reason VariableOverlayReserve
+    // clamps its own.
+    private float EventOverlayReserve(float indent)
+    {
+        (_, _, float fullValueWidth) = ComputeColumns(indent);
+        return Mathf.Min(ValueBoxInset + VariableArrowWidth + DotGap, fullValueWidth * 0.5f);
+    }
+
+    // Drops the shared row picker under the arrow that opened it, listing every event this FSM knows plus
+    // a first row for clearing the field. Same open/move/close rules as the variable picker beside it.
+    private void OpenEventPicker(CanvasNode anchor, string fsmKey, string stateName, int actionIndex, string expectedActionTypeName,
+        string fieldName, int arrayIndex)
+    {
+        if (_rowPicker.IsOpen && _rowPicker.IsAnchoredTo(anchor))
+        {
+            _rowPicker.Hide();
+            return;
+        }
+
+        _rowPickerShowsGameObjects = false;
+        _rowPicker.ShowAllFor(anchor, () =>
+        {
+            var entries = new List<(string DisplayName, string Value)> { (NoEventPickerLabel, "") };
+            entries.AddRange(_editManager.GetAvailableEvents(fsmKey));
+            return entries;
+        }, selection =>
+        {
+            SetActionFieldSlotValue(fsmKey, stateName, actionIndex, expectedActionTypeName, fieldName, arrayIndex, selection.Value);
+
+            // The row's own text field is driven by a live-value refresher, so it would pick the new name
+            // up on its own - but an event this FSM didn't declare before now belongs in every other event
+            // field's list too, which only a rebuild re-reads.
+            RebuildContent(_cachedFsm, _cachedStateName);
+        });
+
+        PositionRowPicker(anchor);
+    }
+
+    // ---------------- GameObject values (action fields and GameObject variables alike) ----------------
+
+    // The picker row that clears an object field. Not an address, so it can't come from the catalog - it's
+    // prepended to that list instead (see OpenGameObjectPicker).
+    private const string NoGameObjectPickerLabel = "None";
+
+    // The row that steps back out of one scene's object list to the scene list. Its value can't be mistaken
+    // for anything else offered at that step: every other row there is an address, and an address always
+    // carries its scene bucket in front of it.
+    private const string ScenesBackLabel = "< Scenes";
+    private const string ScenesBackValue = "..";
+
+    // One row whose value is a reference to a GameObject: an action field, one element of an
+    // FsmGameObject[] field, or a GameObject-typed FSM variable. Shown and edited as that object's address in
+    // the loaded hierarchy (see FsmGameObjectPath), plus a dropdown of every object currently loaded so the
+    // common case needs no typing - and so the player can point an action at something they can see in the
+    // room rather than having to already know its path. Editable as text as well, for the same reason an
+    // event field is: an address is worth being able to paste or hand-correct, and one that resolves to
+    // nothing simply leaves the value alone.
+    //
+    // variableReserve is however much of the right end of the value box the variable-reference overlay has
+    // already claimed (an FsmGameObject parameter can read one of the FSM's own GameObject variables, so both
+    // controls apply to the same row) - this row's own arrow sits to the left of it rather than on top of it.
+    // Zero for a row that can't reference a variable at all: an FsmOwnerDefault parameter, or a variable row.
+    private CanvasTextField AddGameObjectValueRow(CanvasPanel content, RowCursor cursor, string label, Color? labelColor, float indent,
+        bool isOwnerDefault, float variableReserve, Func<string> readCurrent, Action<string> apply, Func<bool> isDisabled, string tooltip = "")
+    {
+        float valueReserve = variableReserve + GameObjectOverlayReserve(indent);
+        float rowY = cursor.Y;
+
+        // Shown without the scene bucket the stored address carries (see FsmGameObjectPath.DisplayName): the
+        // box is narrow, and the scene is the part of an address the player already knows. Still resolves
+        // typed back in, since a scene-less path is matched against every loaded scene.
+        //
+        // Full Object Path (View menu) additionally decides whether the box shows that whole ancestry or
+        // just the object's own name (see FsmGameObjectPath.LeafName) - off by default's not the case here
+        // since the flag itself defaults on, matching the behavior before it was switchable.
+        Func<string> readDisplay = () => _viewOptions.ShowFullObjectPath
+            ? FsmGameObjectPath.DisplayName(readCurrent())
+            : FsmGameObjectPath.LeafName(readCurrent());
+
+        CanvasTextField valueField = AddTextFieldRow(content, cursor, label, readDisplay, _ui.StringValueColor, indent, text =>
+        {
+            // Text naming nothing currently loaded is almost always a half-typed filter rather than an
+            // address (see the refresher below - the box doubles as the object list's search box), and ending
+            // the edit by clicking a row in that list commits whatever is in the box on the way out. Applying
+            // it would record an override that changed nothing and an undo step to match, so an address that
+            // resolves to nothing is dropped here and the box snaps back to the value it was already showing.
+            // A preset naming an object from another room is the case that genuinely needs keeping, and it
+            // arrives through the edit layer rather than through this box (see FsmEditManager's own
+            // unresolvedObject branch).
+            if (isOwnerDefault && FsmGameObjectPath.IsUseOwner(text))
+            {
+                apply(FsmGameObjectPath.UseOwnerValue);
+            }
+            else if (FsmGameObjectPath.TryResolve(text, out GameObject? resolved))
+            {
+                // Whatever was typed is applied as the canonical address of the object it named, not verbatim:
+                // the box's own form carries no scene, and an override has to name one object unambiguously to
+                // still mean that object on a later visit. An empty box resolves to nothing, which is the
+                // address of "no object" and clears the field, exactly as the picker's None row does.
+                apply(FsmGameObjectPath.Describe(resolved));
+            }
+
+            return readDisplay();
+        }, labelColor, isDisabled, valueReserve, tooltip);
+
+        CanvasButton arrow = AddGameObjectPickerOverlay(content, cursor, rowY, indent, variableReserve, isOwnerDefault, isDisabled,
+            valueField.IsFocused, apply);
+
+        // Typing in the value box narrows the object list to whatever was typed, opening it on the first
+        // keystroke - a room holds thousands of objects, so paging through all of them is no way to find one,
+        // and the box is already where the address goes. Polled from the per-frame refreshers rather than
+        // hooked to the field's own change event, matching how the Add Action box drives its own search
+        // (and needing no unhook when the row is torn down and rebuilt, which happens constantly).
+        //
+        // lastText only tracks the box while it's focused: a value refreshed from the live FSM is not the
+        // user typing, and popping the list open over one would be an ambush. LiveText, not Text - a focused
+        // InputField writes keystrokes into its own buffer and leaves this wrapper's Text a frame or more
+        // behind (see CanvasTextField.LiveText).
+        string lastText = valueField.LiveText;
+        _valueRefreshers.Add(() =>
+        {
+            if (!valueField.IsFocused())
+            {
+                lastText = valueField.LiveText;
+                return;
+            }
+
+            if (valueField.LiveText == lastText)
+            {
+                return;
+            }
+
+            lastText = valueField.LiveText;
+
+            // Whichever row already has the shared picker open keeps it, rather than having it yanked away
+            // mid-click by another row's typing (which can only be the case while one row's box is focused and
+            // another's list is open - clicking into this box is what closed any other row's list).
+            if (_rowPicker.IsOpen && !_rowPicker.IsAnchoredTo(arrow))
+            {
+                return;
+            }
+
+            // Typing searches across every scene rather than within whichever one the list is browsing - a
+            // name is being looked for, and needing to have already picked the right scene to find it would
+            // make the search worse than useless. Clearing the box again lands back on the scene list.
+            //
+            // Only the keystroke that opens the list rescans: re-walking the scene per character would undo
+            // the whole point of scanning across frames, and the room can't have changed in between.
+            ShowGameObjectPicker(arrow, isOwnerDefault, apply, lastText, rescan: !_rowPicker.IsOpen, scene: null);
+        });
+
+        return valueField;
+    }
+
+    // The dropdown arrow at the right end of an object row's value box (or just left of the
+    // variable-reference arrow, when the row has one - see AddGameObjectValueRow's variableReserve). No name
+    // tag of its own: the value shown in the box already IS the object's address.
+    private CanvasButton AddGameObjectPickerOverlay(CanvasPanel content, RowCursor cursor, float rowY, float indent, float variableReserve,
+        bool isOwnerDefault, Func<bool> isDisabled, Func<bool> isValueFocused, Action<string> apply)
+    {
+        (_, float valueX, float fullValueWidth) = ComputeColumns(indent);
+        float arrowX = valueX + fullValueWidth - variableReserve - ValueBoxInset - VariableArrowWidth;
+
+        CanvasButton arrow = content.Add(new CanvasButton($"Row{cursor.Count++}", _ui));
+        arrow.ActiveSelf = false;
+        arrow.Text.Text = "v";
+        arrow.Text.Overflow = HorizontalWrapMode.Overflow;
+        arrow.LocalPosition = new Vector2(arrowX, rowY);
+        arrow.Size = new Vector2(VariableArrowWidth, RowHeight);
+        arrow.Build();
+        arrow.OnClicked += () => OpenGameObjectPicker(arrow, isOwnerDefault, apply);
+
+        // Same visibility rule (and the same reason for re-reading it every frame) as the variable arrow -
+        // see AddVariableReferenceOverlay's own refresher and ArrowStaysUp.
+        _valueRefreshers.Add(() =>
+            arrow.ActiveSelf = !isDisabled() && (isValueFocused() || ArrowStaysUp(arrow)));
+
+        return arrow;
+    }
+
+    // What an object field's row gives up at the right end of its value box for its own arrow - the same
+    // strip an event field's row does, and clamped for the same reason (see EventOverlayReserve). Whatever
+    // the variable-reference overlay claims is added on top of this by the caller, not here.
+    private float GameObjectOverlayReserve(float indent) => EventOverlayReserve(indent);
+
+    // Drops the shared row picker under the arrow that opened it. Picking an object is two steps rather than
+    // one: the scene first, then the object within it - a loaded room holds thousands of objects, which as one
+    // flat list is dozens of pages of paths whose only distinguishing part is off the right edge of the popup.
+    // The first step also carries the rows that aren't objects at all: clearing the field, and (for an
+    // FsmOwnerDefault parameter) putting it back on the FSM's own object. Same open/move/close rules as the two
+    // pickers beside it.
+    //
+    // Each open kicks off a fresh scan rather than reusing whatever was catalogued last time: the player has
+    // very likely moved rooms since, and a list naming objects from the previous one is worse than useless.
+    // The scan is spread over the following frames (see FsmGameObjectCatalog), so the list starts out as
+    // whatever the last completed scan found - empty on the first ever open - and is replaced in place the
+    // moment this one lands (see AdvanceGameObjectCatalog).
+    private void OpenGameObjectPicker(CanvasNode anchor, bool isOwnerDefault, Action<string> apply)
+    {
+        // Only a second click on the same row's own arrow closes the picker, same as the two beside it.
+        if (_rowPicker.IsOpen && _rowPicker.IsAnchoredTo(anchor))
+        {
+            _rowPicker.Hide();
+            return;
+        }
+
+        ShowGameObjectPicker(anchor, isOwnerDefault, apply, "", rescan: true, scene: null);
+    }
+
+    // Every way the object list is shown ends here: the arrow click above (the scene list), a scene row being
+    // picked (that scene's objects), the back row (the scene list again), and the row's own type-to-filter
+    // refresher (a search across every scene). scene is which scene's objects to list, null for the step
+    // before one has been chosen; only the arrow click rescans.
+    //
+    // stepped marks the two calls that move between steps of the drill-down from inside the picker's own
+    // selection callback. Those keep the same anchor and the same empty filter and change only which rows are
+    // wanted, which the popup's own no-op guard reads as "nothing to do" - and its row click would then close
+    // it, since as far as it knows the pick was consumed. Both hinge on being told, hence this flag.
+    private void ShowGameObjectPicker(CanvasNode anchor, bool isOwnerDefault, Action<string> apply, string filter, bool rescan, string? scene, bool stepped = false)
+    {
+        if (rescan)
+        {
+            _gameObjectCatalog.BeginScan();
+            _gameObjectCatalogRevision = _gameObjectCatalog.Revision;
+        }
+
+        _rowPickerShowsGameObjects = true;
+
+        // A search spans scenes, so its rows keep the scene bucket in front of each address - it's what tells
+        // two identically pathed objects in different rooms apart, and at that point it's information the
+        // player doesn't already have. Browsing one scene's own list drops it (see EntriesInScene).
+        bool searching = filter.Length > 0;
+
+        _rowPicker.ShowFilteredFor(anchor, () => GameObjectPickerEntries(isOwnerDefault, scene, searching),
+            selection =>
+            {
+                // Which step's rows these are decides what a click means, since the rows themselves are all
+                // just (label, value) pairs: at the scene step every row but the two fixed ones names a scene.
+                if (scene == null && !searching && selection.Value.Length > 0 && selection.Value != FsmGameObjectPath.UseOwnerValue)
+                {
+                    ShowGameObjectPicker(anchor, isOwnerDefault, apply, "", rescan: false, scene: selection.Value, stepped: true);
+                    return;
+                }
+
+                if (selection.Value == ScenesBackValue)
+                {
+                    ShowGameObjectPicker(anchor, isOwnerDefault, apply, "", rescan: false, scene: null, stepped: true);
+                    return;
+                }
+
+                apply(selection.Value);
+
+                // The row's own text field would pick the new address up through its live-value refresher, but
+                // a field that was reading a GameObject variable writes that variable instead of itself, which
+                // every other row reading the same variable now shows too.
+                RebuildContent(_cachedFsm, _cachedStateName);
+            }, filter, force: stepped);
+
+        PositionRowPicker(anchor);
+    }
+
+    // The object picker's row list for whichever step it is showing - the scene list, one scene's objects
+    // behind a row back out of it, or every catalogued object when a search is running. The two fixed rows
+    // (clear the field, and for an FsmOwnerDefault parameter put it back on the FSM's own object) belong to
+    // the steps that aren't inside a scene, so they stay reachable without having picked one. Cached - see
+    // _gameObjectPickerEntries.
+    private List<(string DisplayName, string Value)> GameObjectPickerEntries(bool isOwnerDefault, string? scene, bool searching)
+    {
+        if (_gameObjectPickerEntries != null
+            && _gameObjectPickerEntriesRevision == _gameObjectCatalog.Revision
+            && _gameObjectPickerEntriesViewOptionsRevision == _viewOptions.Revision
+            && _gameObjectPickerEntriesOwnerDefault == isOwnerDefault
+            && _gameObjectPickerEntriesScene == scene
+            && _gameObjectPickerEntriesSearching == searching)
+        {
+            return _gameObjectPickerEntries;
+        }
+
+        List<(string DisplayName, string Value)> entries;
+        if (scene != null)
+        {
+            entries = ApplyFullObjectPathOption(_gameObjectCatalog.EntriesInScene(scene), keepSceneBucket: false);
+            entries.Insert(0, (ScenesBackLabel, ScenesBackValue));
+        }
+        else
+        {
+            List<(string DisplayName, string Value)> objects = searching
+                ? ApplyFullObjectPathOption(_gameObjectCatalog.Entries, keepSceneBucket: true)
+                : SceneBucketRows();
+
+            entries = new List<(string DisplayName, string Value)>(objects.Count + 2);
+            if (isOwnerDefault)
+            {
+                entries.Add((FsmGameObjectPath.UseOwnerLabel, FsmGameObjectPath.UseOwnerValue));
+            }
+
+            entries.Add((NoGameObjectPickerLabel, ""));
+            entries.AddRange(objects);
+        }
+
+        _gameObjectPickerEntries = entries;
+        _gameObjectPickerEntriesRevision = _gameObjectCatalog.Revision;
+        _gameObjectPickerEntriesViewOptionsRevision = _viewOptions.Revision;
+        _gameObjectPickerEntriesOwnerDefault = isOwnerDefault;
+        _gameObjectPickerEntriesScene = scene;
+        _gameObjectPickerEntriesSearching = searching;
+        return entries;
+    }
+
+    // The Full Object Path toggle applied to a picker row list, in place - the catalog itself always stores
+    // the whole path as Value, and always computes DisplayName off that same whole path (see
+    // FsmGameObjectCatalog.EntriesInScene and .Entries), so it's this call site's job to shorten the label
+    // back down when the toggle is off, the same as the value box does (see AddGameObjectValueRow).
+    //
+    // keepSceneBucket is true only for a cross-scene search's own rows: those already carry their scene
+    // bucket in front of the path for the reason ShowGameObjectPicker's own comment gives (it's the one bit
+    // of an address the player doesn't already know at that step), and shortening away the path still
+    // shouldn't shorten away that. A within-scene list never had a bucket on its rows in the first place.
+    private List<(string DisplayName, string Value)> ApplyFullObjectPathOption(List<(string DisplayName, string Value)> entries, bool keepSceneBucket)
+    {
+        if (_viewOptions.ShowFullObjectPath)
+        {
+            return entries;
+        }
+
+        // Built as a new list rather than shortened in place: EntriesInScene hands back a fresh list every
+        // call, but Entries hands back the catalog's own cached list (see FsmGameObjectCatalog.Entries) -
+        // overwriting that one's labels here would still be showing leaf names after the toggle was turned
+        // back on, until the next rescan happened to rebuild it.
+        var shortened = new List<(string DisplayName, string Value)>(entries.Count);
+        foreach ((string _, string value) in entries)
+        {
+            string leaf = FsmGameObjectPath.LeafName(value);
+            string display = keepSceneBucket ? FsmGameObjectPath.SceneBucketOf(value) + ":" + leaf : leaf;
+            shortened.Add((display, value));
+        }
+
+        return shortened;
+    }
+
+    // The scene step's own rows: a scene is picked by name, so its label is its value.
+    private List<(string DisplayName, string Value)> SceneBucketRows()
+    {
+        List<string> buckets = _gameObjectCatalog.SceneBuckets;
+        var rows = new List<(string DisplayName, string Value)>(buckets.Count);
+        foreach (string bucket in buckets)
+        {
+            rows.Add((bucket, bucket));
+        }
+
+        return rows;
     }
 
     // ---------------- Events tab (no per-event "value" - clicking a row instead requests the graph
@@ -1522,12 +2356,13 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
 
     private void BuildEventsRows(CanvasPanel content, RowCursor cursor, string fsmKey, FsmInfo fsm)
     {
-        // Global events added this session (see CommitAddGlobalEvent) are listed alongside the FSM's own,
-        // in their own trailing rows rather than a separate block - an added event is an event like any
-        // other to everything that reads this tab, it's just the only kind that can be deleted again.
-        List<GlobalEventAddition> added = _editManager.GetActiveEditSet(fsmKey)?.GlobalEventAdditions ?? new List<GlobalEventAddition>();
+        // Every event FsmMaster added to this FSM - whether declared on its own (CommitAddEvent) or
+        // declared as part of installing a global transition (CommitAddGlobalEvent's older path) - is
+        // already in the FSM's own event list by the time this runs, so the list below covers both. Only
+        // the delete button distinguishes them, since an added event is the only kind that can be deleted.
+        List<GlobalEventAddition> globalAdditions = _editManager.GetActiveEditSet(fsmKey)?.GlobalEventAdditions ?? new List<GlobalEventAddition>();
 
-        if (fsm.Fsm.Events.Length == 0 && added.Count == 0)
+        if (fsm.Fsm.Events.Length == 0 && globalAdditions.Count == 0)
         {
             return;
         }
@@ -1536,29 +2371,42 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
 
         AddSectionHeaderRow(content, cursor, "Events", RowIndent);
 
+        var listed = new HashSet<string>();
         foreach (FsmEvent fsmEvent in fsm.Fsm.Events)
         {
-            // An added event whose name the FSM already declared before FsmMaster touched it is in this
-            // list too (see PlayMakerFsmOps.AddGlobalEventTransition) - drawn from the added rows below
-            // instead, so it gets its delete button rather than appearing twice.
-            if (!added.Exists(a => a.EventName == fsmEvent.Name))
+            if (fsmEvent != null && listed.Add(fsmEvent.Name))
             {
-                AddEventRow(content, cursor, fsmEvent.Name, fsmKey, isAdded: false);
+                AddEventRow(content, cursor, fsmEvent.Name, fsmKey, IsRemovableEvent(fsmKey, fsmEvent.Name, globalAdditions));
             }
         }
 
-        foreach (GlobalEventAddition addition in added)
+        // A global event added for a name the FSM had no declaration to extend (it already declared it, or
+        // the declaration didn't take) has no row above - it's still an addition of FsmMaster's and still
+        // needs somewhere to be deleted from.
+        foreach (GlobalEventAddition addition in globalAdditions)
         {
-            AddEventRow(content, cursor, addition.EventName, fsmKey, isAdded: true);
+            if (listed.Add(addition.EventName))
+            {
+                AddEventRow(content, cursor, addition.EventName, fsmKey, isAdded: true);
+            }
         }
 
         EndBlock(block, cursor);
     }
 
+    // Whether this event exists only because FsmMaster put it there, by either route - a declared event
+    // (Events tab add box) or a global transition installed for a name the FSM never listed.
+    private bool IsRemovableEvent(string fsmKey, string eventName, List<GlobalEventAddition> globalAdditions) =>
+        _editManager.IsAddedEvent(fsmKey, eventName) || globalAdditions.Exists(a => a.EventName == eventName);
+
     // Toggled reflects _cachedHighlightedEventName (set from FsmTabState.HighlightedEventName via
     // Refresh) rather than tracking its own click state - clicking just reports the click
     // (PendingEventHighlightToggle); the loader's Update loop decides whether that's a new highlight or
     // a toggle-off and writes the result back onto the active tab, which the next Refresh().
+    //
+    // Dragging a row onto a state in the graph makes the event global, leading to that state - see
+    // EndEventRowDrag. That gesture is why adding an event no longer installs a global transition of its
+    // own: which state should answer an event is a question the graph can be pointed at directly.
     private void AddEventRow(CanvasPanel content, RowCursor cursor, string eventName, string fsmKey, bool isAdded)
     {
         float available = Mathf.Max(0f, _scrollView.Size.x - FieldIndent - BlockRightGap);
@@ -1580,8 +2428,20 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
             deleteButton.Build();
             deleteButton.OnClicked += () =>
             {
-                _editManager.RemoveGlobalEvent(fsmKey, eventName);
-                _showStatus("Global Event Removed", _ui.SuccessColor);
+                // An event declared here takes its own global transition (if it ever got one) with it -
+                // RemoveEvent handles that ordering; an event that only ever existed as a global
+                // transition has no declaration of FsmMaster's to remove and goes the other way.
+                if (_editManager.IsAddedEvent(fsmKey, eventName))
+                {
+                    _editManager.RemoveEvent(fsmKey, eventName);
+                    _showStatus("Event Removed", _ui.SuccessColor);
+                }
+                else
+                {
+                    _editManager.RemoveGlobalEvent(fsmKey, eventName);
+                    _showStatus("Global Event Removed", _ui.SuccessColor);
+                }
+
                 RebuildContent(_cachedFsm, _cachedStateName);
             };
         }
@@ -1601,7 +2461,55 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
         row.Build();
         row.OnClicked += () => PendingEventHighlightToggle = eventName;
 
+        // Wired after Build for the same reason the Add box's own insert-drag is (see this panel's Build
+        // override) - AddEventTrigger needs the row's GameObject to exist. A drag that never leaves the
+        // row simply ends nowhere and leaves the click above to fire as usual.
+        row.AddEventTrigger(EventTriggerType.BeginDrag, e => BeginEventRowDrag(eventName, e));
+        row.AddEventTrigger(EventTriggerType.Drag, MoveDragGhost);
+        row.AddEventTrigger(EventTriggerType.EndDrag, e => EndEventRowDrag(fsmKey, e));
+
         cursor.Y += RowHeight;
+    }
+
+    // ---- Events tab drag-onto-a-state (makes an event global, leading to the state it's dropped on) ----
+
+    private void BeginEventRowDrag(string eventName, PointerEventData e)
+    {
+        _eventRowDragName = eventName;
+        ShowDragGhost(eventName, e);
+    }
+
+    // The graph is drawn in legacy IMGUI, not in this uGUI tree, so the drop target can't be hit-tested
+    // with CanvasNode.IsPointOver the way the Sequencer tab's own drops are - the graph owns that answer
+    // (see FsmGraphOverlay.TryResolveStateAtScreenPoint), which whoever built both this panel and the
+    // overlay wires up. Without that hook the gesture simply does nothing.
+    private void EndEventRowDrag(string fsmKey, PointerEventData e)
+    {
+        string? eventName = _eventRowDragName;
+        _eventRowDragName = null;
+        _dragGhost.ActiveSelf = false;
+
+        if (eventName == null || ResolveGraphStateAtScreenPoint == null)
+        {
+            return;
+        }
+
+        // Same top-left conversion MoveDragGhost does - PointerEventData is in Unity's bottom-left screen
+        // space, and every graph layout rect is in IMGUI's top-left one.
+        string? stateName = ResolveGraphStateAtScreenPoint(fsmKey, new Vector2(e.position.x, Screen.height - e.position.y));
+        if (stateName == null)
+        {
+            return;
+        }
+
+        if (!_editManager.AddGlobalEvent(fsmKey, eventName, stateName, out string failureReason))
+        {
+            _showStatus(failureReason, _ui.ErrorColor);
+            return;
+        }
+
+        _showStatus($"Global Event Added -> {stateName}", _ui.SuccessColor);
+        RebuildContent(_cachedFsm, _cachedStateName);
     }
 
     // ---------------- Variables tab ----------------
@@ -1621,9 +2529,15 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
         AddNamedVariableGroup(content, cursor, fsmKey, "Color", variables.ColorVariables);
         AddNamedVariableGroup(content, cursor, fsmKey, "Enum", variables.EnumVariables);
 
-        // Reference/collection-typed variables stay outside FsmEditManager.SupportedVariableTypes (see
-        // FsmEditManager.ApplyVariableOverride) - always read-only, own bespoke display untouched.
-        AddReadOnlyGroup(content, cursor, fsmKey, "GameObject", variables.GameObjectVariables, v => v.Value != null ? v.Value.name : "null");
+        // Editable like the scalar groups above, just not as a typed-in value: a GameObject variable holds a
+        // reference, so its row shows the object's address and offers the loaded-object picker (see
+        // AddNamedVariableRow's own object branch). It's the one reference-typed variable that can be
+        // repointed at all, since an address is something this panel can offer a real choice of.
+        AddNamedVariableGroup(content, cursor, fsmKey, "GameObject", variables.GameObjectVariables);
+
+        // The remaining reference/collection-typed variables stay outside
+        // FsmEditManager.SupportedVariableTypes (see FsmEditManager.ApplyVariableOverride) - always
+        // read-only, own bespoke display untouched.
         AddReadOnlyGroup(content, cursor, fsmKey, "Object", variables.ObjectVariables, v => v.Value != null ? v.Value.ToString() : "null");
         AddReadOnlyGroup(content, cursor, fsmKey, "Material", variables.MaterialVariables, v => v.Value != null ? v.Value.ToString() : "null");
         AddReadOnlyGroup(content, cursor, fsmKey, "Texture", variables.TextureVariables, v => v.Value != null ? v.Value.ToString() : "null");
@@ -1846,24 +2760,7 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
         string variableType = variable.VariableType.ToString();
         string ReadCurrentVariableText() => FsmEditManager.TryFormatValue(variable, out string current) ? current : formatted;
 
-        if (IsBoolLike(variable))
-        {
-            AddBoolRow(content, cursor, rowLabel, () => ToBool(variable), dotIndent, newValue =>
-            {
-                try
-                {
-                    _editManager.SetVariable(fsmKey, variableName, variableType, newValue.ToString(CultureInfo.InvariantCulture));
-                }
-                catch (Exception e)
-                {
-                    _logger.LogWarning($"[FsmMaster] Failed to set variable '{variableName}': {e.Message}");
-                }
-            });
-            return;
-        }
-
-        Color valueColor = ValueColorFor(variable);
-        AddTextFieldRow(content, cursor, rowLabel, ReadCurrentVariableText, valueColor, dotIndent, text =>
+        void ApplyVariableText(string text)
         {
             try
             {
@@ -1873,7 +2770,29 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
             {
                 _logger.LogWarning($"[FsmMaster] Failed to set variable '{variableName}': {e.Message}");
             }
+        }
 
+        // A GameObject variable holds a reference rather than a value, so it gets the loaded-object picker
+        // instead of a bare text box - the same row every GameObject-holding action field gets. No
+        // variable-reference reserve to leave room for: a variable doesn't reference another variable.
+        if (variable is FsmGameObject)
+        {
+            AddGameObjectValueRow(content, cursor, rowLabel, null, dotIndent, isOwnerDefault: false, variableReserve: 0f,
+                ReadCurrentVariableText, ApplyVariableText, () => false);
+            return;
+        }
+
+        if (IsBoolLike(variable))
+        {
+            AddBoolRow(content, cursor, rowLabel, () => ToBool(variable), dotIndent,
+                newValue => ApplyVariableText(newValue.ToString(CultureInfo.InvariantCulture)));
+            return;
+        }
+
+        Color valueColor = ValueColorFor(variable);
+        AddTextFieldRow(content, cursor, rowLabel, ReadCurrentVariableText, valueColor, dotIndent, text =>
+        {
+            ApplyVariableText(text);
             return ReadCurrentVariableText();
         });
     }
@@ -2778,29 +3697,30 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
         RebuildContent(_cachedFsm, _cachedStateName);
     }
 
-    // ---- "Add Global Event" box ----
+    // ---- "Add Event" box ----
 
-    // Installs a new global transition into the selected state, firing under the typed event name, so any
-    // FSM that broadcasts/sends that event can drive this FSM straight into that state from wherever it
-    // currently is. The name is taken verbatim (minus surrounding whitespace) rather than matched against
-    // an existing-events list: the whole point is naming an event this FSM doesn't listen for yet, which
-    // very often is one another FSM already sends.
-    private void CommitAddGlobalEvent()
+    // Declares the typed event on the FSM, with nothing wired to it - it can then be picked for any
+    // action's event field, or dragged onto a state to make it a global event leading there (see
+    // EndEventRowDrag). No state needs to be selected for this, unlike the global transition this box used
+    // to install. The name is taken verbatim (minus surrounding whitespace) rather than matched against an
+    // existing-events list: the whole point is naming an event this FSM doesn't have yet, which very often
+    // is one another FSM already sends.
+    private void CommitAddEvent()
     {
-        if (_cachedFsm?.Component == null || _cachedStateName == null)
+        if (_cachedFsm?.Component == null)
         {
-            _showStatus("Select A State First", _ui.ErrorColor);
+            _showStatus("No Live Fsm Selected", _ui.ErrorColor);
             return;
         }
 
         string fsmKey = FsmIdentity.GetFsmKey(_cachedFsm.Component);
-        if (!_editManager.AddGlobalEvent(fsmKey, _addEventNameField.LiveText, _cachedStateName, out string failureReason))
+        if (!_editManager.AddEvent(fsmKey, _addEventNameField.LiveText, out string failureReason))
         {
             _showStatus(failureReason, _ui.ErrorColor);
             return;
         }
 
-        _showStatus($"Global Event Added -> {_cachedStateName}", _ui.SuccessColor);
+        _showStatus("Event Added", _ui.SuccessColor);
         _addEventNameField.Text = "";
 
         RebuildContent(_cachedFsm, _cachedStateName);
@@ -2887,6 +3807,10 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
         if (_addActionSearchField.IsFocused())
         {
             _addActionPicker.ShowFiltered(text);
+
+            // Same reasoning as the arrow button's own reposition call: a filter narrowing/widening the
+            // match count changes the popup's Size, which the flip decision depends on.
+            _addActionPicker.PositionRelativeTo(0f, _addActionBox.LocalPosition.y, _addActionBox.Size.y, 2f);
         }
     }
 
@@ -3036,6 +3960,15 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
     private Color ValueColorFor(object? value)
     {
         object? unwrapped = value is NamedVariable nv ? nv.RawValue : value;
+
+        // An object reference reads as its address (see FsmGameObjectPath), which is text, not a number -
+        // and a GameObject-typed slot holding nothing is null, which only its declared type could tell apart
+        // from any other unset value, so the slot type is asked as well as the value.
+        if (value is FsmGameObject or FsmOwnerDefault || unwrapped is GameObject)
+        {
+            return _ui.StringValueColor;
+        }
+
         return unwrapped is string ? _ui.StringValueColor : _ui.NumericValueColor;
     }
 
@@ -3141,7 +4074,7 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
 
         _valueRefreshers.Add(() =>
         {
-            if (CanvasTextField.AnyFieldFocused || _variablePicker.IsOpen || _actionDragSourceIndex >= 0)
+            if (CanvasTextField.AnyFieldFocused || _rowPicker.IsOpen || _actionDragSourceIndex >= 0)
             {
                 return;
             }
@@ -3254,6 +4187,7 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
         header.Size = new Vector2(headerWidth, HeaderRowHeight);
         header.Build();
         _valueRefreshers.Add(() => header.Color = HeaderColor());
+        RegisterTooltip(header, action.Tooltip);
 
         CanvasButton deleteButton = content.Add(new CanvasButton($"Row{cursor.Count++}", _ui));
         deleteButton.NormalTint = _ui.DestructiveColor;
@@ -3457,7 +4391,7 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
     // changing the element count can't be reflected via a _valueRefreshers update alone the way an
     // in-place value edit can. Rebuilding from inside a submit handler is the same thing the Sequencer
     // block's loop-count field does (see SubmitLoopCount).
-    private void AddArrayLengthRow(CanvasPanel content, RowCursor cursor, string label, Color labelColor, float indent, Func<int> readLength, Action<int> onSetLength, Func<bool>? isDisabled = null)
+    private void AddArrayLengthRow(CanvasPanel content, RowCursor cursor, string label, Color labelColor, float indent, Func<int> readLength, Action<int> onSetLength, Func<bool>? isDisabled = null, string tooltip = "")
     {
         (float labelWidth, float valueX, float valueWidth) = ComputeColumns(indent);
 
@@ -3468,6 +4402,7 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
         labelText.LocalPosition = new Vector2(indent, cursor.Y);
         labelText.Size = new Vector2(labelWidth, RowHeight);
         labelText.Build();
+        RegisterTooltip(labelText, tooltip);
 
         bool startsDisabled = isDisabled != null && isDisabled();
         CanvasImage background = content.Add(new CanvasImage($"Row{cursor.Count++}", _ui) { Tint = startsDisabled ? _ui.ActionDisabledFieldBackgroundColor : _ui.ButtonNormal });
@@ -3548,7 +4483,7 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
     // an action field row - see AddActionFieldRow/AddActionFieldArrayRows' IsActionDisabled) overrides
     // both colors to ActionDisabledTextColor while that action is right-click-disabled, also re-read
     // every frame so it stays in sync without a full rebuild.
-    private void AddReadOnlyRow(CanvasPanel content, RowCursor cursor, string label, Func<string> readValue, Color valueColor, float indent, Color? labelColor = null, Func<bool>? isDisabled = null, float valueReserve = 0f)
+    private void AddReadOnlyRow(CanvasPanel content, RowCursor cursor, string label, Func<string> readValue, Color valueColor, float indent, Color? labelColor = null, Func<bool>? isDisabled = null, float valueReserve = 0f, string tooltip = "")
     {
         (float labelWidth, float valueX, float valueWidth) = ComputeColumns(indent);
 
@@ -3559,6 +4494,7 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
         labelText.LocalPosition = new Vector2(indent, cursor.Y);
         labelText.Size = new Vector2(labelWidth, RowHeight);
         labelText.Build();
+        RegisterTooltip(labelText, tooltip);
 
         CanvasText valueText = content.Add(new CanvasText($"Row{cursor.Count++}", _ui));
         valueText.Text = readValue();
@@ -3616,7 +4552,7 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
     // that overlay still sits inside the one box, but its True/False label centers in the space left over
     // rather than in the whole box - centered on the box, the label drifts right under the tag and reads
     // as off-centre for the space it actually has. Zero for every other caller, which centers as before.
-    private void AddBoolRow(CanvasPanel content, RowCursor cursor, string label, Func<bool> readCurrent, float indent, Action<bool> onToggle, Color? labelColor = null, Func<bool>? isDisabled = null, float valueReserve = 0f)
+    private void AddBoolRow(CanvasPanel content, RowCursor cursor, string label, Func<bool> readCurrent, float indent, Action<bool> onToggle, Color? labelColor = null, Func<bool>? isDisabled = null, float valueReserve = 0f, string tooltip = "")
     {
         (float labelWidth, float valueX, float valueWidth) = ComputeColumns(indent);
 
@@ -3627,6 +4563,7 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
         labelText.LocalPosition = new Vector2(indent, cursor.Y);
         labelText.Size = new Vector2(labelWidth, RowHeight);
         labelText.Build();
+        RegisterTooltip(labelText, tooltip);
 
         CanvasButton toggle = content.Add(new CanvasButton($"Row{cursor.Count++}", _ui));
         toggle.Toggled = readCurrent();
@@ -3688,7 +4625,7 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
     // comment - also greys the input box's background to look more deselected/inert. Returns the field it
     // built, for the one caller that needs to know whether the user is focused on it right now (see
     // AddActionFieldRow's variable-reference overlay); every other caller ignores it.
-    private CanvasTextField AddTextFieldRow(CanvasPanel content, RowCursor cursor, string label, Func<string> readCurrent, Color valueColor, float indent, Func<string, string> onSubmit, Color? labelColor = null, Func<bool>? isDisabled = null, float valueReserve = 0f)
+    private CanvasTextField AddTextFieldRow(CanvasPanel content, RowCursor cursor, string label, Func<string> readCurrent, Color valueColor, float indent, Func<string, string> onSubmit, Color? labelColor = null, Func<bool>? isDisabled = null, float valueReserve = 0f, string tooltip = "")
     {
         (float labelWidth, float valueX, float valueWidth) = ComputeColumns(indent);
 
@@ -3699,6 +4636,7 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
         labelText.LocalPosition = new Vector2(indent, cursor.Y);
         labelText.Size = new Vector2(labelWidth, RowHeight);
         labelText.Build();
+        RegisterTooltip(labelText, tooltip);
 
         // A visible input box - without it, an editable text field renders as plain colored text,
         // indistinguishable from a read-only row (CanvasButton's own background already gives bool

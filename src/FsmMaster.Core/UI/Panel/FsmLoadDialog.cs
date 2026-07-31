@@ -35,7 +35,7 @@ internal sealed class FsmLoadDialog : CanvasPanel
         ActiveSelf = false;
         Size = new Vector2(Width, HeaderHeight + RowHeight);
 
-        CanvasImage background = Add(new CanvasImage("Background", ui) { IsBackground = true, Tint = ui.PanelBackground });
+        CanvasImage background = Add(new CanvasImage("Background", ui) { IsBackground = true, Tint = ui.DropdownBackground });
         background.AddBorder(ui.PanelBorder);
 
         _headerText = Add(new CanvasText("Header", ui) { Text = "Load configuration:" });

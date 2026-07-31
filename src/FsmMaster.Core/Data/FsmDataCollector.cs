@@ -64,15 +64,18 @@ internal static class FsmDataCollector
     public static void RefreshStateActions(FsmStateInfo state)
     {
         state.Actions = CollectStateActions(state.State);
+        state.NamedEvents = FsmEventSenders.CollectNamedEvents(state.Actions, state.State.Fsm.FsmComponent);
     }
 
     private static FsmStateInfo CollectStateInfo(FsmState state)
     {
+        List<FsmActionInfo> actions = CollectStateActions(state);
         return new FsmStateInfo
         {
             State = state,
             Name = state.Name,
-            Actions = CollectStateActions(state),
+            Actions = actions,
+            NamedEvents = FsmEventSenders.CollectNamedEvents(actions, state.Fsm.FsmComponent),
             Transitions = CollectTransitions(state.Transitions),
         };
     }
@@ -170,14 +173,24 @@ internal static class FsmDataCollector
                     Field = field,
                     IsHidden = !field.IsPublic,
                     Binding = DescribeBinding(value),
+                    Event = DescribeEventField(field.FieldType),
+                    GameObjectSlot = DescribeGameObjectSlot(field.FieldType),
+                    Tooltip = GetTooltip(field),
                 });
             }
 
-            result.Add(new FsmActionInfo { Action = action, ActionType = actionType, Fields = fields });
+            result.Add(new FsmActionInfo { Action = action, ActionType = actionType, Fields = fields, Tooltip = GetTooltip(actionType) });
         }
 
         return result;
     }
+
+    // The author's own PlayMaker [Tooltip] text off an action type or one of its fields - both are
+    // MemberInfo, and TooltipAttribute (AttributeTargets.All) applies to either - or "" if none is
+    // declared. TooltipAttribute.Text is already HTML/markdown-stripped by PlayMaker itself (see its own
+    // constructor), so this needs no further cleanup before being shown as plain text.
+    private static string GetTooltip(MemberInfo member) =>
+        (Attribute.GetCustomAttribute(member, typeof(TooltipAttribute)) as TooltipAttribute)?.Text ?? "";
 
     // Reports whether one action-field value (or one element of an array-typed field, which is why this
     // takes a bare value rather than an FsmActionFieldInfo) currently reads and writes through one of the
@@ -207,6 +220,72 @@ internal static class FsmDataCollector
             VariableName = variable.Name ?? "",
             IsNone = variable.IsNone,
         };
+    }
+
+    // Whether a field names an event, decided from its declared type rather than the value it currently
+    // holds: PlayMaker leaves an unconfigured FsmEvent field null (there's no empty instance to inspect the
+    // way there is for a NamedVariable parameter), and a field that can be given an event is worth offering
+    // the event picker on whether or not one has been chosen yet.
+    public static FsmEventBinding DescribeEventField(Type declaredType)
+    {
+        return new FsmEventBinding
+        {
+            IsEvent = declaredType == typeof(FsmEvent),
+            IsEventArray = declaredType == typeof(FsmEvent[]),
+        };
+    }
+
+    // The event name one field/element currently holds, or "" when it holds none. Takes a bare value (like
+    // DescribeBinding) so an array element can be described without its own declared type in hand - which
+    // element type it is has already been answered once for the whole field by DescribeEventField.
+    public static string DescribeEventName(object? value) => value is FsmEvent fsmEvent ? fsmEvent.Name ?? "" : "";
+
+    // Whether a field holds a GameObject reference, decided from its declared type for the same reason
+    // DescribeEventField is: a plain GameObject field with nothing assigned yet is null, and a field that
+    // can be given an object is worth offering the object picker on either way.
+    //
+    // Arrays are narrowed to FsmGameObject[] on purpose - PlayMaker action arrays are always Fsm<Type>[],
+    // whose elements are NamedVariables the edit layer can write into one at a time (see
+    // FsmEditManager.ApplyActionFieldArrayElementOverride). A GameObject[]/FsmOwnerDefault[] field, which
+    // PlayMaker's own editor doesn't produce, keeps the read-only display it had.
+    public static FsmGameObjectSlot DescribeGameObjectSlot(Type declaredType)
+    {
+        return new FsmGameObjectSlot
+        {
+            IsGameObject = FsmEditManager.IsGameObjectSlot(declaredType),
+            IsGameObjectArray = declaredType == typeof(FsmGameObject[]),
+            IsOwnerDefault = declaredType == typeof(FsmOwnerDefault),
+        };
+    }
+
+    // The address of the object one field/element currently points at, or "" for none - the string form
+    // every GameObject-holding slot is read and written through (see FsmGameObjectPath, and
+    // FsmEditManager.TryFormatSlotValue, which formats the same three shapes for the edit layer). Takes a
+    // bare value like DescribeBinding/DescribeEventName do, so an array element can be described without
+    // its own declared type in hand.
+    public static string DescribeGameObjectValue(object? value)
+    {
+        switch (value)
+        {
+            case FsmGameObject fsmGameObject:
+                return FsmGameObjectPath.Describe(fsmGameObject.Value);
+
+            // An FsmOwnerDefault carries the use-owner/specify-object choice as well as the object, so its
+            // string form has to be able to say "owner": the resolved target isn't enough, since under
+            // UseOwner that's the FSM's own GameObject and points at nothing the user chose.
+            case FsmOwnerDefault ownerDefault:
+                return ownerDefault.OwnerOption == OwnerDefaultOption.UseOwner
+                    ? FsmGameObjectPath.UseOwnerValue
+                    : FsmGameObjectPath.Describe(ownerDefault.GameObject?.Value);
+
+            // Fully qualified rather than reached through a `using UnityEngine;` - that namespace declares a
+            // TooltipAttribute of its own, which would collide with PlayMaker's here (see GetTooltip).
+            case UnityEngine.GameObject gameObject:
+                return FsmGameObjectPath.Describe(gameObject);
+
+            default:
+                return "";
+        }
     }
 
     private static List<FsmTransitionInfo> CollectTransitions(FsmTransition[] transitions)

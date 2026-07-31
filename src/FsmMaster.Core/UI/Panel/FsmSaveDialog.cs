@@ -35,7 +35,7 @@ internal sealed class FsmSaveDialog : CanvasPanel
         ActiveSelf = false;
         Size = new Vector2(Width, HeaderHeight + FieldHeight + ButtonHeight + Padding * 4f);
 
-        CanvasImage background = Add(new CanvasImage("Background", ui) { IsBackground = true, Tint = ui.PanelBackground });
+        CanvasImage background = Add(new CanvasImage("Background", ui) { IsBackground = true, Tint = ui.DropdownBackground });
         background.AddBorder(ui.PanelBorder);
 
         _headerText = Add(new CanvasText("Header", ui) { Text = "Save configuration as:" });

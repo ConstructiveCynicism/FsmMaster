@@ -26,8 +26,24 @@ internal sealed class UICommon
     public Font? HeaderFont { get; }
 
     public Color PanelBackground { get; } = new(28f / 255f, 30f / 255f, 36f / 255f, 0.92f);
+
+    // Floating popups (FsmMenuDropdown, FsmOpenDropdown, FsmFlatListPicker) and every dialog hung off a
+    // menu-bar title button (Save/Load/Preferences/Panels/Docks) read against pure black rather than
+    // PanelBackground's blue-grey tint, so anything opened from the menu bar reads as distinctly
+    // "floating over" the panel behind it instead of blending into it.
+    public Color DropdownBackground { get; } = new(0f, 0f, 0f, 0.92f);
     public Color PanelBorder { get; } = new(70f / 255f, 74f / 255f, 84f / 255f, 1f);
     public Color ButtonNormal { get; } = new(42f / 255f, 45f / 255f, 53f / 255f, 0.95f);
+
+    // Resting fill for every clickable block inside a floating list popup - the selectable rows
+    // (FsmOpenDropdown's scene/object/FSM rows, FsmFlatListPicker's action-type/variable/variable-type
+    // rows) and that popup's own chrome buttons (Back, the page arrows) alike, so the whole popup reads
+    // as one dark surface instead of a black list wrapped in light-grey controls. A neutral dark grey
+    // rather than ButtonNormal's lighter blue-grey, and opaque where DropdownBackground is only 0.92, so
+    // nothing from the scene behind the popup bleeds through a label. Rows keep CanvasButton's hover
+    // border and ButtonActive toggle tint, so only the resting state changes.
+    public Color DropdownRowNormal { get; } = new(26f / 255f, 26f / 255f, 28f / 255f, 1f);
+
     public Color ButtonActive { get; } = new(58f / 255f, 98f / 255f, 150f / 255f, 0.95f);
     public Color AccentColor { get; } = new(120f / 255f, 170f / 255f, 235f / 255f, 1f);
     public Color TextColor { get; } = new(230f / 255f, 230f / 255f, 235f / 255f, 1f);

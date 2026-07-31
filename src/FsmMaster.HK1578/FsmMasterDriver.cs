@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: EUPL-1.2
+﻿// SPDX-License-Identifier: EUPL-1.2
 using System;
 using System.Collections.Generic;
 using HutongGames.PlayMaker;
@@ -36,6 +36,9 @@ internal class FsmMasterDriver : MonoBehaviour
     private FsmTabManager? _tabManager;
     private FsmGraphOverlay? _graphOverlay;
     private FsmMasterGlobalSettings? _settings;
+    private FsmMasterGraphPerformanceConfig? _graphPerformance;
+    private FsmViewOptions? _viewOptions;
+    private List<IFsmHotkey>? _hotkeys;
 
     private UICommon? _uiCommon;
     private GameObject? _canvasGameObject;
@@ -75,14 +78,31 @@ internal class FsmMasterDriver : MonoBehaviour
         EditManager = new FsmEditManager(_log);
         _variableTracker = new FsmVariableTracker(fsmKey => EditManager.GetLiveInstances(fsmKey));
         _tabManager = new FsmTabManager();
+
+        // Shared by the overlay (which owns the minimal-view half of it) and the right panel's View
+        // menu (which writes all of it), and read in Update for the monitor panel's own visibility -
+        // so it has to be built before any of the three. Most of it persists into the global settings -
+        // see IFsmViewOptionsConfig for the two flags that stay per-session and why.
+        _viewOptions = new FsmViewOptions(new FsmMasterViewOptionsConfig(_settings));
+        _graphPerformance = new FsmMasterGraphPerformanceConfig(_settings);
+
+        // Built once and shared with the right panel's Preferences dialog, which lists them as
+        // rebindable rows alongside the mod-settings menu's own keybind entries.
+        _hotkeys = new List<IFsmHotkey>
+        {
+            new KeyCodeHotkey("Toggle Overlay", () => _settings!.ToggleOverlayHotkey, key => _settings!.ToggleOverlayHotkey = key),
+            new KeyCodeHotkey("Toggle Minimal View", () => _settings!.ToggleMinimalViewHotkey, key => _settings!.ToggleMinimalViewHotkey = key),
+        };
+
         _graphOverlay = new FsmGraphOverlay(
             _log,
             EditManager,
             _tabManager,
-            new KeyCodeHotkey(() => _settings.ToggleOverlayHotkey),
-            new KeyCodeHotkey(() => _settings.ToggleMinimalViewHotkey),
+            _hotkeys[0],
+            _hotkeys[1],
             new FsmMasterGraphColorConfig(_settings),
-            new FsmMasterGraphPerformanceConfig(_settings));
+            _graphPerformance,
+            _viewOptions);
 
         // Fully qualified rather than relying on `using UnityEngine.SceneManagement;` - Assembly-CSharp.dll
         // declares its own global-namespace SceneManager class (a Team Cherry gameplay type unrelated to
@@ -236,14 +256,16 @@ internal class FsmMasterDriver : MonoBehaviour
         {
             // Deliberately NOT gated on SelectionUiVisible the way _rightPanel.ActiveSelf is above -
             // the monitor panel must survive the toggle-minimal-view hotkey (only locking/fading, see
-            // Locked below) rather than disappearing with the rest of the selection UI.
-            _monitorPanel.ActiveSelf = overlayVisible;
+            // Locked below) rather than disappearing with the rest of the selection UI. The View menu's
+            // own Panels > Monitor Panel row is the separate, explicit switch for hiding it.
+            bool monitorPanelActive = overlayVisible && _viewOptions!.ShowMonitorPanel;
+            _monitorPanel.ActiveSelf = monitorPanelActive;
 
             // Same visibility gate as the right panel: RefreshRows polls every tracked variable by
             // reflection (see FsmVariableTracker.GetTracked) every frame, pure waste while the monitor
             // isn't drawn. RefreshRows self-heals on the first visible frame - it diffs each row's value
             // against the last displayed one and updates whatever changed while hidden.
-            if (overlayVisible)
+            if (monitorPanelActive)
             {
                 _monitorPanel.Locked = !_graphOverlay!.SelectionUiVisible;
                 _monitorPanel.RefreshRows(_variableTracker!);
@@ -323,8 +345,17 @@ internal class FsmMasterDriver : MonoBehaviour
             new FsmMasterPanelLayoutConfig(
                 () => _settings!.RightPanelPosition, v => _settings!.RightPanelPosition = v,
                 () => _settings!.RightPanelSize, v => _settings!.RightPanelSize = v),
+            _graphPerformance!,
+            _viewOptions!,
             new FieldConfigValue<bool>(() => _settings!.AutoLoadLastConfiguration, v => _settings!.AutoLoadLastConfiguration = v),
+            _hotkeys!,
             () => _graphOverlay?.Hide());
+
+        // Lets an Events-tab row be dragged onto a state in the graph (see
+        // FsmActiveStatePanel.EndEventRowDrag). The panel is uGUI and the graph is legacy IMGUI, so only
+        // something holding both can connect the two.
+        _rightPanel.ActiveStatePanel.ResolveGraphStateAtScreenPoint =
+            (fsmKey, screenPoint) => _graphOverlay?.TryResolveStateAtScreenPoint(fsmKey, screenPoint);
 
         // CanvasNode defaults ActiveSelf to true, so without this, Build() below instantiates both
         // panels' GameObjects already active - visible for one frame even while the overlay is toggled

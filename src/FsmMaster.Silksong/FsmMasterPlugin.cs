@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: EUPL-1.2
+﻿// SPDX-License-Identifier: EUPL-1.2
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -35,8 +35,11 @@ public partial class FsmMasterPlugin : BaseUnityPlugin
     private FsmMonitorPanel? _monitorPanel;
     private FsmPanelLayoutConfig? _rightPanelLayout;
     private FsmPanelLayoutConfig? _monitorPanelLayout;
+    private FsmGraphPerformanceConfig? _graphPerformance;
+    private FsmViewOptions? _viewOptions;
     private ConfigEntry<bool>? _autoLoadConfig;
     private ConfigEntry<KeyboardShortcut>? _toggleOverlayHotkey;
+    private List<IFsmHotkey>? _hotkeys;
     private ConfigEntry<bool>? _firstRunComplete;
 
     // Persisted settings like panel UI layout that aren't meant to be edited
@@ -141,7 +144,7 @@ public partial class FsmMasterPlugin : BaseUnityPlugin
             "While the overlay is visible, switches between the full selection UI and a minimal graph-only view. Unbound by default.");
 
         FsmGraphColorConfig graphColors = FsmGraphColorConfig.Bind(Config);
-        FsmGraphPerformanceConfig graphPerformance = FsmGraphPerformanceConfig.Bind(Config);
+        _graphPerformance = FsmGraphPerformanceConfig.Bind(Config);
 
         _autoLoadConfig = Config.Bind(
             "General",
@@ -172,14 +175,31 @@ public partial class FsmMasterPlugin : BaseUnityPlugin
         _debugModCompat = DebugModCompatFactory.TryCreate(_editManager, RescanLiveFsmsForDebugModLoad, Logger);
         _variableTracker = new FsmVariableTracker(fsmKey => _editManager.GetLiveInstances(fsmKey));
         _tabManager = new FsmTabManager();
+
+        // Shared by the overlay (which owns the minimal-view half of it) and the right panel's View
+        // menu (which writes all of it), and read below for the monitor panel's own visibility - so it
+        // has to be built before any of the three. Most of it persists across sessions through the
+        // UI-state config file, alongside the panel layout above - see IFsmViewOptionsConfig for the
+        // two flags that stay per-session and why.
+        _viewOptions = new FsmViewOptions(FsmViewOptionsConfig.Bind(_uiStateConfig));
+
+        // Built once and shared with the right panel's Preferences dialog, which lists them as
+        // rebindable rows - Configuration Manager can reach them too, but only if it's installed.
+        _hotkeys = new List<IFsmHotkey>
+        {
+            new BepInExHotkey(_toggleOverlayHotkey),
+            new BepInExHotkey(toggleMinimalViewHotkey),
+        };
+
         _graphOverlay = new FsmGraphOverlay(
             _log,
             _editManager,
             _tabManager,
-            new BepInExHotkey(_toggleOverlayHotkey),
-            new BepInExHotkey(toggleMinimalViewHotkey),
+            _hotkeys[0],
+            _hotkeys[1],
             graphColors,
-            graphPerformance);
+            _graphPerformance,
+            _viewOptions);
         ActiveGraphOverlayForPatches = _graphOverlay;
 
         //SceneName exception handling, important for custom scenes/errors
@@ -244,6 +264,7 @@ public partial class FsmMasterPlugin : BaseUnityPlugin
         ActiveInstanceForPatches = null;
         _variableTracker = null;
         _tabManager = null;
+        _hotkeys = null;
 
         _graphOverlay?.Shutdown();
         _graphOverlay = null;
@@ -396,14 +417,16 @@ public partial class FsmMasterPlugin : BaseUnityPlugin
         {
             // Deliberately NOT gated on SelectionUiVisible the way _rightPanel.ActiveSelf is above -
             // the monitor panel must survive the toggle-minimal-view hotkey (only locking/fading, see
-            // Locked below) rather than disappearing with the rest of the selection UI.
-            _monitorPanel.ActiveSelf = overlayVisible;
+            // Locked below) rather than disappearing with the rest of the selection UI. The View menu's
+            // own Panels > Monitor Panel row is the separate, explicit switch for hiding it.
+            bool monitorPanelActive = overlayVisible && _viewOptions!.ShowMonitorPanel;
+            _monitorPanel.ActiveSelf = monitorPanelActive;
 
             // Same visibility gate as the right panel: RefreshRows polls every tracked variable by
             // reflection (see FsmVariableTracker.GetTracked) every frame, which is pure waste while the
             // monitor isn't drawn. RefreshRows self-heals on the first visible frame - it diffs each
             // row's value against the last displayed one and updates whatever changed while hidden.
-            if (overlayVisible)
+            if (monitorPanelActive)
             {
                 _monitorPanel.Locked = !_graphOverlay!.SelectionUiVisible;
                 _monitorPanel.RefreshRows(_variableTracker!);
@@ -480,8 +503,18 @@ public partial class FsmMasterPlugin : BaseUnityPlugin
             () => _graphOverlay?.CurrentSnapshot,
             _log!,
             _rightPanelLayout!,
+            _graphPerformance!,
+            _viewOptions!,
             new BepInExConfigValue<bool>(_autoLoadConfig!),
+            _hotkeys!,
             () => _graphOverlay?.Hide());
+
+        // Lets an Events-tab row be dragged onto a state in the graph (see
+        // FsmActiveStatePanel.EndEventRowDrag). The panel is uGUI and the graph is legacy IMGUI, so only
+        // something holding both can connect the two; the delegate is dropped along with the panel itself
+        // in DestroyRightPanel.
+        _rightPanel.ActiveStatePanel.ResolveGraphStateAtScreenPoint =
+            (fsmKey, screenPoint) => _graphOverlay?.TryResolveStateAtScreenPoint(fsmKey, screenPoint);
 
         _rightPanel.ActiveSelf = false;
         _rightPanel.Build(_canvasGameObject.transform);

@@ -1,27 +1,34 @@
 // SPDX-License-Identifier: EUPL-1.2
 using System;
+using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.EventSystems;
 
 namespace FsmMaster;
 
 // Composition root for FsmMaster's right-side uGUI panel - anchored top-right. Contains the title bar
-// (drag-to-reposition), the Open/Save/Load/Undo/Reset/Auto button row, the Open button's
-// Scene/Object/FSM dropdown, the FSM tab strip, the Actions/Events/Variables active-state panel, and
+// (drag-to-reposition), the File/Edit/View/Settings menu bar, the File menu's Scene/Object/FSM
+// dropdown, the FSM tab strip, the Actions/Events/Variables active-state panel, and
 // a resize handle in the bottom-left corner (bottom-left, not bottom-right, since this panel is
 // docked flush against the right edge of the screen - see OnResizeDragged) - drag/resize handling
 // mirrors FsmMonitorPanel's own (title-bar drag surface, corner CanvasResizeHandle), the one
 // difference being this panel has no separate "locked" state to gate on. Per-tab graph visibility
-// (minimize) now lives on each tab in the strip below instead of a single global toggle in this row -
-// see FsmTabStripPanel's minimize button and FsmTabState.IsMinimized.
+// (minimize) lives on each tab in the strip below rather than anywhere in the menu bar - see
+// FsmTabStripPanel's minimize button and FsmTabState.IsMinimized.
+//
+// The menu bar replaced a flat row of six buttons (Open/Save/Load/Undo/Reset/Auto), which was already
+// full at the panel's minimum width. Menus are four independent FsmMenuDropdowns plus the
+// one-open-at-a-time/hover-to-switch behavior in UpdateMenuInteraction; the three popups the File menu
+// opens still anchor to a button in this panel's own coordinate space (the File title), which is what
+// keeps FsmOpenDropdown/FsmSaveDialog/FsmLoadDialog's own positioning unchanged.
 internal sealed class FsmRightPanel : CanvasPanel
 {
     private const int PanelWidth = 355;
     private const int PanelHeight = 850;
     private const int ScreenMargin = 0;
     private const float TitleBarHeightDesign = 22f;
-    private const float ButtonRowHeight = 28f;
-    private const float ButtonGap = 4f;
+    private const float MenuBarHeight = 24f;
+    private const float MenuTitleGap = 2f;
     private const float SectionGap = 8f;
     private const float ResizeHandleSizeDesign = 14f;
     private const int MinPanelWidth = 260;
@@ -38,9 +45,14 @@ internal sealed class FsmRightPanel : CanvasPanel
     private static float TitleTextWidth => UICommon.ScaleWidth(TitleTextWidthDesign);
     private static float CloseAllButtonSize => UICommon.ScaleWidth(CloseAllButtonSizeDesign);
 
+    // Per-title widths, in menu-bar order (File, Edit, View, Settings) - left-packed at a width each
+    // label actually needs rather than stretched into four equal columns, which "Settings" doesn't fit
+    // at the panel's minimum width.
+    private static readonly float[] MenuTitleWidths = { 40f, 42f, 46f, 68f };
+
     // Topmost y-coordinate any content below the title bar starts from - the button row's own former
     // literal `10f` margin, now offset underneath the title bar rather than the panel's own top edge.
-    // The status line now shares the title row itself (see LayoutButtonRow) rather than reserving a
+    // The status line now shares the title row itself (see LayoutMenuBar) rather than reserving a
     // separate row beneath it, so this is just the title bar height plus a small gap.
     private static float ContentTop => TitleBarHeight + 6f;
 
@@ -64,15 +76,31 @@ internal sealed class FsmRightPanel : CanvasPanel
     private readonly CanvasText _titleText;
     private readonly CanvasText _statusText;
     private readonly CanvasButton _closeAllButton;
-    private readonly CanvasButton _autoButton;
-    private readonly CanvasButton _openButton;
-    private readonly CanvasButton _saveButton;
-    private readonly CanvasButton _loadButton;
-    private readonly CanvasButton _undoButton;
-    private readonly CanvasButton _resetButton;
+    private readonly CanvasButton[] _menuTitles;
+    private readonly FsmMenuDropdown[] _menus;
+    private readonly FsmViewOptions _viewOptions;
+
+    // Every checkable row in the View menu, paired with the flag it displays - see SyncViewMenuRows.
+    private readonly List<ViewMenuRow> _viewMenuRows = new();
+
+    private sealed class ViewMenuRow
+    {
+        public readonly FsmMenuDropdown.Row Row;
+        public readonly Func<bool> Read;
+
+        public ViewMenuRow(FsmMenuDropdown.Row row, Func<bool> read)
+        {
+            Row = row;
+            Read = read;
+        }
+    }
+
     private readonly FsmOpenDropdown _openDropdown;
     private readonly FsmSaveDialog _saveDialog;
     private readonly FsmLoadDialog _loadDialog;
+    private readonly FsmPreferencesDialog _preferencesDialog;
+    private readonly FsmToggleListDialog _panelsDialog;
+    private readonly FsmToggleListDialog _docksDialog;
     private readonly CanvasResizeHandle _resizeHandle;
     private readonly IFsmPanelLayoutConfig _layout;
 
@@ -80,11 +108,12 @@ internal sealed class FsmRightPanel : CanvasPanel
     private int _lastScreenHeight = -1;
     private float _statusHideAtUnscaledTime;
 
-    public FsmRightPanel(UICommon ui, FsmTabManager tabManager, FsmEditManager editManager, FsmVariableTracker tracker, Func<FsmSnapshot?> getSnapshot, IFsmLog logger, IFsmPanelLayoutConfig layout, IFsmConfigValue<bool> autoLoadConfig, Action onCloseAll)
+    public FsmRightPanel(UICommon ui, FsmTabManager tabManager, FsmEditManager editManager, FsmVariableTracker tracker, Func<FsmSnapshot?> getSnapshot, IFsmLog logger, IFsmPanelLayoutConfig layout, IFsmGraphPerformanceConfig performance, FsmViewOptions viewOptions, IFsmConfigValue<bool> autoLoadConfig, List<IFsmHotkey> hotkeys, Action onCloseAll)
         : base("FsmRightPanel")
     {
         _ui = ui;
         _layout = layout;
+        _viewOptions = viewOptions;
         Reposition();
 
         _background = Add(new CanvasImage("Background", ui) { IsBackground = true, Tint = ui.PanelBackground });
@@ -116,62 +145,100 @@ internal sealed class FsmRightPanel : CanvasPanel
         _closeAllButton.Text.Color = Color.white;
         _closeAllButton.OnClicked += () => onCloseAll();
 
-        _openButton = Add(new CanvasButton("OpenButton", ui));
-        _openButton.Text.Text = "Open";
+        CanvasButton fileTitle = AddMenuTitle("File");
+        CanvasButton editTitle = AddMenuTitle("Edit");
+        CanvasButton viewTitle = AddMenuTitle("View");
+        CanvasButton settingsTitle = AddMenuTitle("Settings");
 
-        _saveButton = Add(new CanvasButton("SaveButton", ui));
-        _saveButton.Text.Text = "Save";
-        _saveButton.OnClicked += () => OpenSaveDialog(tabManager, logger);
+        // Every row's callback runs at click time, so referencing _openDropdown/_saveDialog/_loadDialog
+        // (all constructed further down) through a lambda rather than a method group is deliberate - the
+        // null-forgiving operator is what tells the compiler's flow analysis that, which only sees a
+        // field it hasn't reached the assignment for yet.
+        FsmMenuDropdown fileMenu = Add(new FsmMenuDropdown(ui, "FileMenu", fileTitle));
+        fileMenu.AddRow("Open Fsm", () => _openDropdown!.Toggle());
+        fileMenu.AddRow("Fsm Picker", StartObjectPick);
+        fileMenu.AddRow("Save Edit Set", () => OpenSaveDialog(tabManager, logger));
+        fileMenu.AddRow("Load Edit Set", () => OpenLoadDialog(tabManager, logger));
 
-        _loadButton = Add(new CanvasButton("LoadButton", ui));
-        _loadButton.Text.Text = "Load";
-        _loadButton.OnClicked += () => OpenLoadDialog(tabManager, logger);
+        FsmMenuDropdown editMenu = Add(new FsmMenuDropdown(ui, "EditMenu", editTitle));
+        editMenu.AddRow("Undo", () => UndoActiveTab(tabManager, editManager, logger));
+        editMenu.AddRow("Redo", () => RedoActiveTab(tabManager, editManager, logger));
+        editMenu.AddRow("Reset", () => ResetActiveTab(tabManager, editManager, logger));
 
-        _undoButton = Add(new CanvasButton("UndoButton", ui));
-        _undoButton.Text.Text = "Undo";
-        _undoButton.OnClicked += () => UndoActiveTab(tabManager, editManager, logger);
+        FsmMenuDropdown viewMenu = Add(new FsmMenuDropdown(ui, "ViewMenu", viewTitle));
 
-        _resetButton = Add(new CanvasButton("ResetButton", ui));
-        _resetButton.Text.Text = "Reset";
-        _resetButton.OnClicked += () => ResetActiveTab(tabManager, editManager, logger);
+        // Panels and Docks used to expand inline as FsmMenuDropdown submenus; both now open a separate
+        // FsmToggleListDialog instead (built further down alongside the other popups, reached through a
+        // lambda for the same reason the File menu's rows are), so each row's own click is a plain
+        // command row rather than a group header - it closes the View menu the same as any other row.
+        viewMenu.AddRow("Panels", () => _panelsDialog!.Toggle());
+        viewMenu.AddRow("Docks", () => _docksDialog!.Toggle());
 
-        // Global toggle, not tied to any one tab's FSM, but shares this row with Open/Save/Load/Undo/
-        // Reset rather than living apart in the title bar - graph visibility is now a per-tab minimize
-        // button in the tab strip instead (see FsmTabStripPanel), so this row no longer needs a
-        // separate slot for it. Default-on per autoLoadConfig's own ConfigEntry default (see
-        // FsmMasterPlugin.Awake); label stays "Auto" regardless of state, with Toggled's tint (via
-        // CanvasButton.Toggled) as the on/off indicator.
-        _autoButton = Add(new CanvasButton("AutoButton", ui));
-        _autoButton.Text.Text = "Auto";
-        _autoButton.Toggled = autoLoadConfig.Value;
-        _autoButton.OnClicked += () =>
+        AddViewToggleRow(viewMenu, null, "Internal Fields", () => _viewOptions.ShowInternalFields, on => _viewOptions.ShowInternalFields = on);
+        AddViewToggleRow(viewMenu, null, "Tooltips", () => _viewOptions.ShowTooltips, on => _viewOptions.ShowTooltips = on);
+        AddViewToggleRow(viewMenu, null, "Full Object Path", () => _viewOptions.ShowFullObjectPath, on => _viewOptions.ShowFullObjectPath = on);
+
+        FsmMenuDropdown settingsMenu = Add(new FsmMenuDropdown(ui, "SettingsMenu", settingsTitle));
+
+        // Constructed further down alongside the other popups, so this reaches it through a lambda for
+        // the same reason the File menu's rows do - see that block's own comment. Auto Load Last Edits
+        // (the old "Auto Load Config" row) lives inside that dialog now rather than here.
+        settingsMenu.AddRow("Preferences", () => _preferencesDialog!.Toggle());
+
+        _menuTitles = new[] { fileTitle, editTitle, viewTitle, settingsTitle };
+        _menus = new[] { fileMenu, editMenu, viewMenu, settingsMenu };
+        for (int i = 0; i < _menuTitles.Length; i++)
         {
-            autoLoadConfig.Value = !autoLoadConfig.Value;
-            _autoButton.Toggled = autoLoadConfig.Value;
-        };
+            int index = i;
+            _menuTitles[i].OnClicked += () => ToggleMenu(index);
+        }
 
-        LayoutButtonRow();
+        LayoutMenuBar();
 
         TabStrip = Add(new FsmTabStripPanel(ui, tabManager));
         LayoutTabStrip();
 
-        ActiveStatePanel = Add(new FsmActiveStatePanel(ui, editManager, tracker, logger, (msg, color) => ShowStatus(msg, color)));
+        ActiveStatePanel = Add(new FsmActiveStatePanel(ui, editManager, tracker, logger, viewOptions, (msg, color) => ShowStatus(msg, color)));
         LayoutActiveStatePanel();
 
-        // Added last so it renders/hit-tests on top of the tab strip and active-state panel below it
-        // whenever it's shown (later-added siblings render in front - see CanvasButton's own hover
-        // border for the same convention). FsmOpenDropdown.Show additionally calls SetAsLastSibling
-        // on itself, so this stays true even if a future change adds more children to this panel after
-        // construction.
-        _openDropdown = Add(new FsmOpenDropdown(ui, tabManager, getSnapshot, _openButton, msg => ShowStatus(msg, _ui.SuccessColor)));
-        _openDropdown.LocalPosition = new Vector2(10f, ContentTop + ButtonRowHeight + 4f);
-        _openButton.OnClicked += _openDropdown.Toggle;
+        // Added last so they render/hit-test on top of the tab strip and active-state panel below them
+        // whenever shown (later-added siblings render in front - see CanvasButton's own hover border for
+        // the same convention). Each one additionally calls SetAsLastSibling on itself when shown, so
+        // this stays true even if a future change adds more children to this panel after construction -
+        // which is also what lets the menus themselves be added further up and still open on top.
+        //
+        // All three anchor to the File title, the menu that opens them. An anchor is only used for a
+        // popup's own outside-click exclusion and (for the two dialogs) its position, and the title sits
+        // where the old Open/Save/Load buttons did, so each one still appears just under the menu bar.
+        _openDropdown = Add(new FsmOpenDropdown(ui, tabManager, getSnapshot, fileTitle, msg => ShowStatus(msg, _ui.SuccessColor)));
+        _openDropdown.LocalPosition = new Vector2(10f, ContentTop + MenuBarHeight + 4f);
 
-        _saveDialog = Add(new FsmSaveDialog(ui, _saveButton));
+        _saveDialog = Add(new FsmSaveDialog(ui, fileTitle));
         _saveDialog.OnConfirm += (sceneName, fsmKey, saveName) => ConfirmSave(editManager, logger, sceneName, fsmKey, saveName);
 
-        _loadDialog = Add(new FsmLoadDialog(ui, _loadButton));
+        _loadDialog = Add(new FsmLoadDialog(ui, fileTitle));
         _loadDialog.OnSelected += (sceneName, fsmKey, saveName) => ConfirmLoad(editManager, logger, sceneName, fsmKey, saveName);
+
+        // Anchored on the Settings title for the same reason the three above are anchored on File: the
+        // menu that opens it. Unlike them it clamps itself into this panel's rect on open, the Settings
+        // title being far enough right that it would otherwise hang off the edge.
+        _preferencesDialog = Add(new FsmPreferencesDialog(ui, performance, autoLoadConfig, hotkeys, settingsTitle));
+
+        // Anchored on the View title, the menu that opens them - same reasoning as Preferences above.
+        // Main Panel is this very panel, so switching it off would ordinarily leave no control able to
+        // switch it back on. It doesn't, because it isn't a flag of its own: it's the graph overlay's
+        // minimal-view state, which the toggle-minimal-view hotkey drives too - see FsmViewOptions.
+        _panelsDialog = Add(new FsmToggleListDialog(ui, "Panels", viewTitle, msg => ShowStatus(msg, _ui.ErrorColor)));
+        _panelsDialog.AddRow("Main Panel", () => _viewOptions.ShowMainPanel, on => _viewOptions.ShowMainPanel = on);
+        _panelsDialog.AddRow("Monitor Panel", () => _viewOptions.ShowMonitorPanel, on => _viewOptions.ShowMonitorPanel = on);
+
+        // The active-state panel's own sub-tab strip, one row per tab. Turning the last remaining one off
+        // is refused rather than offered and then half-honored.
+        _docksDialog = Add(new FsmToggleListDialog(ui, "Docks", viewTitle, msg => ShowStatus(msg, _ui.ErrorColor)));
+        _docksDialog.AddRow("Actions", () => _viewOptions.ShowActionsDock, on => _viewOptions.ShowActionsDock = on, RefuseTurningOffLastDock);
+        _docksDialog.AddRow("Events", () => _viewOptions.ShowEventsDock, on => _viewOptions.ShowEventsDock = on, RefuseTurningOffLastDock);
+        _docksDialog.AddRow("Variables", () => _viewOptions.ShowVariablesDock, on => _viewOptions.ShowVariablesDock = on, RefuseTurningOffLastDock);
+        _docksDialog.AddRow("Sequencer", () => _viewOptions.ShowSequencerDock, on => _viewOptions.ShowSequencerDock = on, RefuseTurningOffLastDock);
 
         _resizeHandle = Add(new CanvasResizeHandle("ResizeHandle", ui));
         _resizeHandle.OnDragDelta += OnResizeDragged;
@@ -180,6 +247,19 @@ internal sealed class FsmRightPanel : CanvasPanel
 
         OnUpdate += ReflowOnResolutionChange;
         OnUpdate += UpdateStatusTimeout;
+        OnUpdate += UpdateMenuInteraction;
+    }
+
+    // File > Fsm Picker: hands the gesture over to the graph overlay, which owns the screen-space
+    // drawing and the mouse handling it needs, and which also lists the clicked object's FSMs at the cursor
+    // once the pick completes (see FsmGraphOverlay's pick mode and its pick menu) - nothing comes back to
+    // this panel. Any popup still up is closed first: the pick highlight is drawn over the whole screen and
+    // every one of these would sit on top of it while covering part of what's being aimed at.
+    private void StartObjectPick()
+    {
+        _openDropdown.ActiveSelf = false;
+        _viewOptions.ObjectPickActive = true;
+        ShowStatus("Click An Object", _ui.AccentColor);
     }
 
     public override void Build(Transform? rootParent = null)
@@ -220,7 +300,7 @@ internal sealed class FsmRightPanel : CanvasPanel
         LocalPosition = new Vector2(rightEdge - newWidth, LocalPosition.y);
         Size = new Vector2(newWidth, newHeight);
 
-        LayoutButtonRow();
+        LayoutMenuBar();
         LayoutTabStrip();
         LayoutActiveStatePanel();
         LayoutResizeHandle();
@@ -393,8 +473,38 @@ internal sealed class FsmRightPanel : CanvasPanel
         }
 
         editManager.Undo(active.FsmKey);
+
+        // Same reasoning as ConfirmLoad's own call: a field override re-reads its value live every
+        // frame and corrects itself, but undoing an added, removed or reordered action only shows up
+        // once the rows are rebuilt, and nothing about the panel's own selection changed to force one.
+        ActiveStatePanel.RebuildAfterExternalEdit();
         logger.LogInfo($"[FsmMaster] Undid last edit for '{active.FsmKey}'.");
         ShowStatus("Edit Undone", _ui.SuccessColor);
+    }
+
+    // Replays the most recently undone edit for the active tab - the exact mirror of UndoActiveTab, off
+    // the stack that one fills, and with the same "only active.FsmKey is needed" reasoning about a
+    // disconnected tab. Not every undone edit leaves something redoable behind (see
+    // FsmEditManager.Replay), so "nothing to redo" is a normal outcome even right after an undo.
+    private void RedoActiveTab(FsmTabManager tabManager, FsmEditManager editManager, IFsmLog logger)
+    {
+        FsmTabState? active = tabManager.GetActive();
+        if (active == null)
+        {
+            logger.LogInfo("[FsmMaster] Redo: no active tab.");
+            return;
+        }
+
+        if (!editManager.HasRedo(active.FsmKey))
+        {
+            logger.LogInfo($"[FsmMaster] Redo: nothing to redo for '{active.FsmKey}'.");
+            return;
+        }
+
+        editManager.Redo(active.FsmKey);
+        ActiveStatePanel.RebuildAfterExternalEdit();
+        logger.LogInfo($"[FsmMaster] Redid last undone edit for '{active.FsmKey}'.");
+        ShowStatus("Edit Redone", _ui.SuccessColor);
     }
 
     // Reverts every edit made this session on the active tab's FSM back to its pristine, as-loaded
@@ -416,7 +526,116 @@ internal sealed class FsmRightPanel : CanvasPanel
         ShowStatus("Edits Reset", _ui.SuccessColor);
     }
 
-    private void LayoutButtonRow()
+    // A menu-bar title: flat and transparent at rest, tinted while its menu is open (Toggled, synced in
+    // UpdateMenuInteraction), with CanvasButton's own hover border as the pointer feedback. NormalTint
+    // has to be assigned before Tint - the constructor already set Tint from the shared ButtonNormal
+    // palette, so only the second assignment reaches the transparent resting state. A Color.clear button
+    // still receives clicks, same as this panel's own title-bar drag surface.
+    private CanvasButton AddMenuTitle(string label)
+    {
+        CanvasButton title = Add(new CanvasButton($"{label}Menu", _ui));
+        title.NormalTint = Color.clear;
+        title.ToggledTint = _ui.ButtonActive;
+        title.Tint = Color.clear;
+        title.RemoveBorder();
+        title.Text.Text = label;
+        return title;
+    }
+
+    // A checkable View-menu row over one FsmViewOptions flag. The dot is set from the flag both now and
+    // after every click rather than tracked separately, so a flag something else can also change (Main
+    // Panel, which the toggle-minimal-view hotkey shares) can never leave the dot disagreeing with what
+    // the panel is actually doing - the row is re-synced from the source on the next open regardless,
+    // via SyncViewMenuRows.
+    private void AddViewToggleRow(FsmMenuDropdown menu, FsmMenuDropdown.Submenu? group, string label, Func<bool> read, Action<bool> write)
+    {
+        FsmMenuDropdown.Row? row = null;
+        row = menu.AddRow(label, () =>
+        {
+            write(!read());
+            row!.SetOn(read());
+        }, checkable: true, group: group);
+        row.SetOn(read());
+
+        _viewMenuRows.Add(new ViewMenuRow(row, read));
+    }
+
+    // Guard passed to the Docks dialog's rows: an active-state panel showing no sub-tab at all displays
+    // nothing and gives no clue which tab to switch back on, so turning off the last visible one is
+    // refused rather than offered and then half-honored. Only consulted on a click that would turn a row
+    // off, never on - see FsmToggleListDialog.Toggle.
+    private string? RefuseTurningOffLastDock() =>
+        _viewOptions.VisibleDockCount <= 1 ? "Keep One Dock Open" : null;
+
+    // Re-reads every View-menu row's dot from the flag behind it. Run when the View menu is opened, not
+    // every frame: Main Panel's flag is also driven by the toggle-minimal-view hotkey, so a dot set only
+    // at click time would be stale the first time the menu was opened after that hotkey was pressed.
+    private void SyncViewMenuRows()
+    {
+        foreach (ViewMenuRow row in _viewMenuRows)
+        {
+            row.Row.SetOn(row.Read());
+        }
+    }
+
+    private void ToggleMenu(int index)
+    {
+        bool open = !_menus[index].IsOpen;
+        CloseMenus();
+
+        if (open)
+        {
+            SyncViewMenuRows();
+            _menus[index].Show();
+        }
+    }
+
+    private void CloseMenus()
+    {
+        foreach (FsmMenuDropdown menu in _menus)
+        {
+            menu.Hide();
+        }
+    }
+
+    // Menu-bar behavior on top of the four otherwise-independent dropdowns: at most one open at a time,
+    // and hovering a different title while one is open switches to it without a second click. Each
+    // title's Toggled tint is derived from its own menu's IsOpen here rather than assigned at click
+    // time, because a click on another title first reaches the open menu's own outside-click check,
+    // which hides it without ever going through ToggleMenu - a tint assigned on click would be left
+    // stale by that path. Costs four IsMouseOver calls per frame only while a menu is actually open.
+    private void UpdateMenuInteraction()
+    {
+        int openIndex = -1;
+        for (int i = 0; i < _menus.Length; i++)
+        {
+            if (_menus[i].IsOpen)
+            {
+                openIndex = i;
+                break;
+            }
+        }
+
+        if (openIndex >= 0)
+        {
+            for (int i = 0; i < _menuTitles.Length; i++)
+            {
+                if (i != openIndex && _menuTitles[i].IsMouseOver())
+                {
+                    ToggleMenu(i);
+                    openIndex = i;
+                    break;
+                }
+            }
+        }
+
+        for (int i = 0; i < _menuTitles.Length; i++)
+        {
+            _menuTitles[i].Toggled = i == openIndex;
+        }
+    }
+
+    private void LayoutMenuBar()
     {
         // The background/border image is otherwise never touched after construction - IsBackground
         // only auto-copies the parent's Size once, at Build() time (see CanvasImage.Build) - so
@@ -434,46 +653,39 @@ internal sealed class FsmRightPanel : CanvasPanel
         _closeAllButton.LocalPosition = new Vector2(Size.x - CloseAllButtonSize - CloseAllButtonMargin, (TitleBarHeight - CloseAllButtonSize) / 2f);
         _closeAllButton.Size = new Vector2(CloseAllButtonSize, CloseAllButtonSize);
 
-        // The Auto button no longer shares this row - it moved down into the main button row below
-        // (see LayoutButtonRow's own comment on _autoButton) - so the status line gets the whole
-        // remaining width to the right of the title text, minus the close button's own reserved slot.
+        // Nothing shares the title row but the close button, so the status line gets the whole remaining
+        // width to the right of the title text, minus that button's own reserved slot.
         float statusX = 6f + TitleTextWidth + 4f;
         float statusWidth = Mathf.Max(0f, Size.x - statusX - CloseAllButtonSize - CloseAllButtonMargin - 10f);
         _statusText.LocalPosition = new Vector2(statusX, 0f);
         _statusText.Size = new Vector2(statusWidth, TitleBarHeight);
 
         float rowY = ContentTop;
-        float rowWidth = Size.x - 20f;
-        float buttonWidth = (rowWidth - ButtonGap * 5f) / 6f;
+        float titleX = 10f;
+        for (int i = 0; i < _menuTitles.Length; i++)
+        {
+            _menuTitles[i].LocalPosition = new Vector2(titleX, rowY);
+            _menuTitles[i].Size = new Vector2(MenuTitleWidths[i], MenuBarHeight);
+            titleX += MenuTitleWidths[i] + MenuTitleGap;
+        }
 
-        _openButton.LocalPosition = new Vector2(10f, rowY);
-        _openButton.Size = new Vector2(buttonWidth, ButtonRowHeight);
-
-        _saveButton.LocalPosition = new Vector2(10f + buttonWidth + ButtonGap, rowY);
-        _saveButton.Size = new Vector2(buttonWidth, ButtonRowHeight);
-
-        _loadButton.LocalPosition = new Vector2(10f + (buttonWidth + ButtonGap) * 2f, rowY);
-        _loadButton.Size = new Vector2(buttonWidth, ButtonRowHeight);
-
-        _undoButton.LocalPosition = new Vector2(10f + (buttonWidth + ButtonGap) * 3f, rowY);
-        _undoButton.Size = new Vector2(buttonWidth, ButtonRowHeight);
-
-        _resetButton.LocalPosition = new Vector2(10f + (buttonWidth + ButtonGap) * 4f, rowY);
-        _resetButton.Size = new Vector2(buttonWidth, ButtonRowHeight);
-
-        _autoButton.LocalPosition = new Vector2(10f + (buttonWidth + ButtonGap) * 5f, rowY);
-        _autoButton.Size = new Vector2(rowWidth - (buttonWidth + ButtonGap) * 5f, ButtonRowHeight);
+        // Re-hung on every layout pass, not just on open: a menu left open while the panel is resized
+        // would otherwise stay pinned where its title used to be.
+        foreach (FsmMenuDropdown menu in _menus)
+        {
+            menu.PositionUnderAnchor();
+        }
     }
 
     private void LayoutTabStrip()
     {
-        TabStrip.LocalPosition = new Vector2(10f, ContentTop + ButtonRowHeight + SectionGap);
+        TabStrip.LocalPosition = new Vector2(10f, ContentTop + MenuBarHeight + SectionGap);
         TabStrip.Size = new Vector2(Size.x - 20f, FsmTabStripPanel.TotalHeight);
     }
 
     private void LayoutActiveStatePanel()
     {
-        float y = ContentTop + ButtonRowHeight + SectionGap + FsmTabStripPanel.TotalHeight + SectionGap;
+        float y = ContentTop + MenuBarHeight + SectionGap + FsmTabStripPanel.TotalHeight + SectionGap;
         ActiveStatePanel.LocalPosition = new Vector2(10f, y);
         ActiveStatePanel.Size = new Vector2(Size.x - 20f, Mathf.Max(0f, Size.y - y - 10f));
     }
@@ -491,7 +703,7 @@ internal sealed class FsmRightPanel : CanvasPanel
         }
 
         Reposition();
-        LayoutButtonRow();
+        LayoutMenuBar();
         LayoutTabStrip();
         LayoutActiveStatePanel();
         LayoutResizeHandle();

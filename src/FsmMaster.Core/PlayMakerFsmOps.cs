@@ -73,13 +73,33 @@ internal static class PlayMakerFsmOps
     {
         FsmState state = fsm.MustGetState(stateName);
         FsmEvent fsmEvent = FsmEvent.GetFsmEvent(eventName);
-        state.Transitions = AppendToArray(state.Transitions, new FsmTransition
+        var transition = new FsmTransition
         {
             ToState = toState,
             FsmEvent = fsmEvent,
-        });
+        };
+        LinkTransitionTarget(fsm, transition);
+        state.Transitions = AppendToArray(state.Transitions, transition);
 
         return fsmEvent;
+    }
+
+    // Points a transition's cached destination-state reference at whatever state its ToState currently
+    // names. On the PlayMaker generation that has one, taking a transition reads only that cached reference
+    // (Fsm.DoTransition), and it's resolved once per FSM while the object initialises (Fsm.InitData), which
+    // has long since run by the time any transition is created or retargeted at runtime - so a fresh
+    // transition would be ignored outright (null reference, event silently swallowed) and a retargeted one
+    // would keep sending the FSM to its old destination, no matter what ToState says.
+    //
+    // agent-context: the older PlayMaker builds (hk1221/hk1315/hk1432, all net35 here) have no such cached
+    // reference at all - checked for the field/property in each platform's own PlayMaker.dll under
+    // .claude/agent-context/<platform>/Managed - and resolve the destination by name as the transition is
+    // taken, so there is nothing to keep in sync on those.
+    private static void LinkTransitionTarget(Fsm fsm, FsmTransition transition)
+    {
+    #if !NET35
+        transition.ToFsmState = string.IsNullOrEmpty(transition.ToState) ? null : fsm.GetState(transition.ToState);
+    #endif
     }
 
     // Deliberately non-interned, matching the existing (pre-shim) behavior: this builds a plain
@@ -89,11 +109,13 @@ internal static class PlayMakerFsmOps
     public static FsmEvent AddGlobalTransition(this Fsm fsm, string globalEventName, string toState)
     {
         var fsmEvent = new FsmEvent(globalEventName) { IsGlobal = true };
-        fsm.GlobalTransitions = AppendToArray(fsm.GlobalTransitions, new FsmTransition
+        var transition = new FsmTransition
         {
             ToState = toState,
             FsmEvent = fsmEvent,
-        });
+        };
+        LinkTransitionTarget(fsm, transition);
+        fsm.GlobalTransitions = AppendToArray(fsm.GlobalTransitions, transition);
 
         return fsmEvent;
     }
@@ -116,11 +138,13 @@ internal static class PlayMakerFsmOps
     {
         FsmEvent fsmEvent = FsmEvent.FindEvent(eventName) ?? FsmEvent.GetFsmEvent(new FsmEvent(eventName) { IsGlobal = true });
 
-        fsm.GlobalTransitions = AppendToArray(fsm.GlobalTransitions, new FsmTransition
+        var transition = new FsmTransition
         {
             ToState = toState,
             FsmEvent = fsmEvent,
-        });
+        };
+        LinkTransitionTarget(fsm, transition);
+        fsm.GlobalTransitions = AppendToArray(fsm.GlobalTransitions, transition);
 
         declaredOnFsm = !DeclaresEvent(fsm, eventName);
         if (declaredOnFsm)
@@ -144,6 +168,35 @@ internal static class PlayMakerFsmOps
         }
     }
 
+    // Declares an event on this FSM without wiring any transition to it - the FSM now lists the event
+    // (so it can be picked for an action's event field, or dragged onto a state to become a global
+    // transition later) but nothing responds to it yet. False when the FSM already declares that name,
+    // in which case there's nothing to add and nothing for a later removal to take back out.
+    //
+    // Goes through PlayMaker's process-wide interning table for the same reason
+    // AddGlobalEventTransition does: whatever eventually fires or listens for this event matches it by
+    // FsmEvent reference, so a declaration holding a private instance of the same name would never line
+    // up with the event a sender resolves.
+    public static bool AddEventDeclaration(this Fsm fsm, string eventName)
+    {
+        if (DeclaresEvent(fsm, eventName))
+        {
+            return false;
+        }
+
+        fsm.Events = AppendToArray(fsm.Events, FsmEvent.FindEvent(eventName) ?? FsmEvent.GetFsmEvent(new FsmEvent(eventName)));
+        return true;
+    }
+
+    // The counterpart to AddEventDeclaration - only ever called for a declaration that call actually
+    // added, matching RemoveGlobalEventTransition's own removeDeclaration contract.
+    public static void RemoveEventDeclaration(this Fsm fsm, string eventName)
+    {
+        fsm.Events = RemoveFromArray(fsm.Events, e => e != null && e.Name == eventName);
+    }
+
+    public static bool DeclaresEventNamed(this Fsm fsm, string eventName) => DeclaresEvent(fsm, eventName);
+
     private static bool DeclaresEvent(Fsm fsm, string eventName)
     {
         foreach (FsmEvent declared in fsm.Events)
@@ -166,6 +219,7 @@ internal static class PlayMakerFsmOps
         }
 
         transition.ToState = toState;
+        LinkTransitionTarget(fsm, transition);
         return true;
     }
 
@@ -178,6 +232,7 @@ internal static class PlayMakerFsmOps
         }
 
         transition.ToState = toState;
+        LinkTransitionTarget(fsm, transition);
         return true;
     }
 

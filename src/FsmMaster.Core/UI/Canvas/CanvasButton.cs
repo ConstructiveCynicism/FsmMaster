@@ -114,6 +114,12 @@ internal class CanvasButton : CanvasImage
         _hoverBorder.Size = Size;
     }
 
+    // Drops the hover highlight without waiting for the PointerExit that normally clears it. A recycled
+    // widget (see CanvasVirtualRowList) can be hidden - or have the popup it lives in closed - while the
+    // pointer is still over it, in which case that exit event never arrives at all and the highlight would
+    // simply reappear the next time the widget is shown, on whatever row it has been rebound to since.
+    public void ClearHover() => _hoverBorder.ActiveSelf = false;
+
     private void ApplyLabelSize() => _text.Size = new Vector2(_labelWidth ?? Size.x, Size.y);
 
     public override void Build(Transform? rootParent = null)

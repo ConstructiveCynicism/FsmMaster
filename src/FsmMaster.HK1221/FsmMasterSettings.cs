@@ -58,6 +58,58 @@ public class FsmMasterGlobalSettings : IModSettings
         set => SetBool(value);
     }
 
+    // View menu state - which panels and which of the active-state panel's sub-tabs are shown, plus the
+    // three display toggles alongside them. All default to on, matching what the View menu showed before
+    // any of it was remembered across sessions. See IFsmViewOptionsConfig for the two View flags that
+    // deliberately aren't stored here.
+    public bool ShowMonitorPanel
+    {
+        get => GetBool(true);
+        set => SetBool(value);
+    }
+
+    public bool ShowInternalFields
+    {
+        get => GetBool(true);
+        set => SetBool(value);
+    }
+
+    public bool ShowTooltips
+    {
+        get => GetBool(true);
+        set => SetBool(value);
+    }
+
+    public bool ShowFullObjectPath
+    {
+        get => GetBool(true);
+        set => SetBool(value);
+    }
+
+    public bool ShowActionsDock
+    {
+        get => GetBool(true);
+        set => SetBool(value);
+    }
+
+    public bool ShowEventsDock
+    {
+        get => GetBool(true);
+        set => SetBool(value);
+    }
+
+    public bool ShowVariablesDock
+    {
+        get => GetBool(true);
+        set => SetBool(value);
+    }
+
+    public bool ShowSequencerDock
+    {
+        get => GetBool(true);
+        set => SetBool(value);
+    }
+
     // Graph colors - plain fields rather than GetX/SetX-backed properties: IModSettings only exposes
     // scalar bool/int/float/string storage (StringValues/IntValues/BoolValues/FloatValues are its only
     // backing dictionaries), so Color values ride along on the framework's whole-object serialization

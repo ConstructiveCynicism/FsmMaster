@@ -35,6 +35,8 @@ internal sealed class FsmEditSet
     public List<ActionStructureOp> ActionStructureOps = new();
     public List<string> DisabledStates = new();
     public List<TransitionRetarget> TransitionRetargets = new();
+    public List<StateTransitionAddition> StateTransitionAdditions = new();
+    public List<EventAddition> EventAdditions = new();
     public List<GlobalEventAddition> GlobalEventAdditions = new();
     public List<SequencerOverride> SequencerOverrides = new();
 
@@ -52,6 +54,8 @@ internal sealed class FsmEditSet
         && ActionStructureOps.Count == 0
         && DisabledStates.Count == 0
         && TransitionRetargets.Count == 0
+        && StateTransitionAdditions.Count == 0
+        && EventAdditions.Count == 0
         && GlobalEventAdditions.Count == 0
         && SequencerOverrides.Count == 0;
 }
@@ -208,6 +212,18 @@ internal sealed class TransitionRetarget
     public string NewEventName = "";
 }
 
+// A brand-new event declared on an FSM that never listed one, with nothing wired to it yet - the Events
+// tab's add box. On its own this only makes the name available: to an action's event field (see
+// FsmEditManager.GetAvailableEvents), and to the drag-onto-a-state gesture that turns it into a global
+// transition, which is recorded separately as a GlobalEventAddition on top of this. Kept apart from that
+// for the same reason it's kept apart from TransitionRetarget - there's no original declaration to put
+// back, so reverting means deleting the declaration outright (see FsmPristineSnapshot.AddedEvents).
+[Serializable]
+internal sealed class EventAddition
+{
+    public string EventName = "";
+}
+
 // A brand-new global event installed on an FSM that never declared one: a global transition (event ->
 // ToState) plus, where the FSM didn't already declare the event, an entry in its own event list. Kept
 // separate from TransitionRetarget even though both end up as a global transition - a retarget always
@@ -218,6 +234,26 @@ internal sealed class TransitionRetarget
 [Serializable]
 internal sealed class GlobalEventAddition
 {
+    public string EventName = "";
+    public string ToState = "";
+}
+
+// A brand-new state-level transition on a state that had none for this event: the graph's drag-from-an
+// -event-row gesture, where the row stands for an event the state's own actions fire with nothing here
+// responding to it (see FsmStateInfo.NamedEvents). Kept separate from TransitionRetarget for the same
+// reason GlobalEventAddition is - a retarget moves a transition that already exists and is undone by
+// putting it back, while this one has no original, so reverting it deletes the transition outright (see
+// FsmPristineSnapshot.AddedStateTransitions). Retargeting or disabling one afterwards still records an
+// ordinary TransitionRetarget on top of it, exactly like an original transition.
+//
+// Deliberately doesn't declare the event on the FSM's own event list the way GlobalEventAddition can:
+// nothing in event dispatch consults that list (Fsm.ProcessEvent matches a state's transitions against
+// the fired event by reference), and the event is already named by an action right here, so there is no
+// picker or listing this would newly make it available to.
+[Serializable]
+internal sealed class StateTransitionAddition
+{
+    public string StateName = "";
     public string EventName = "";
     public string ToState = "";
 }
