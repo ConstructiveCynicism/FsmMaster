@@ -34,16 +34,15 @@ internal sealed class FsmPristineSnapshot
     // an existing capture on a second edit (recapturing the ALREADY-EDITED array as "pristine").
     public Dictionary<string, Dictionary<Fsm, FsmStateAction[]>> OriginalActionOrders { get; } = new();
 
-    // (state, action index, field, array index) -> owning Fsm -> the exact NamedVariable object that
-    // field/element held before FsmMaster first re-pointed it (null for an array slot that held nothing).
-    // Object references per instance, for the same reason OriginalActionOrders keeps them: a referencing
-    // field holds the FSM's own variable object and an inline one holds an action-private instance
-    // carrying that action's literal value plus PlayMaker's own None flag (see
-    // FsmDataCollector.DescribeBinding), and no by-name/by-value record can reconstruct either exactly.
-    // OriginalValues.ActionFieldBindings records the same slots in plain-data form alongside this, which is
-    // what the "has this been dialed back to how it started" comparison reads; restoring is always done
-    // from the object captured here.
-    public Dictionary<(string StateName, int ActionIndex, string FieldName, int ArrayIndex), Dictionary<Fsm, NamedVariable?>> OriginalActionFieldBindings { get; } = new();
+    // (state, action index, field, array index) -> owning Fsm -> the exact objects that field/element held
+    // before FsmMaster first re-pointed it. Object references per instance, for the same reason
+    // OriginalActionOrders keeps them: a referencing field holds the FSM's own variable object and an inline
+    // one holds an action-private instance carrying that action's literal value plus PlayMaker's own None
+    // flag (see FsmDataCollector.DescribeBinding), and no by-name/by-value record can reconstruct either
+    // exactly. OriginalValues.ActionFieldBindings records the same slots in plain-data form alongside this,
+    // which is what the "has this been dialed back to how it started" comparison reads; restoring is always
+    // done from the objects captured here.
+    public Dictionary<(string StateName, int ActionIndex, string FieldName, int ArrayIndex), Dictionary<Fsm, CapturedFieldBinding>> OriginalActionFieldBindings { get; } = new();
 
     // The synthetic exit action injected into each neutered state instance - one entry per live instance
     // touched, since every duplicate gets its own action object.
@@ -87,6 +86,28 @@ internal sealed class FsmPristineSnapshot
     // per key, on the same structurally-identical-duplicates assumption as NeuteredActionIndices above.
     public List<string> AddedVariables { get; } = new();
 
+    // States FsmMaster created on this FsmKey that the FSM never had (see FsmEditManager.AddState). Same
+    // "this shouldn't exist at all" case as the added global events above - no recorded value could put
+    // back a state that was never authored, so RestoreSnapshot deletes these outright, after the added
+    // transitions above so nothing is left pointing at a state that has gone. One shared list per key, on
+    // the same structurally-identical-duplicates assumption as NeuteredActionIndices above.
+    public List<string> AddedStates { get; } = new();
+
     public Dictionary<string, int> OriginalVariableArrayLengths { get; } = new();
     public Dictionary<(string StateName, int ActionIndex, string FieldName), int> OriginalActionFieldArrayLengths { get; } = new();
+}
+
+// What one variable-referencing slot held before FsmMaster first re-pointed it - see
+// FsmPristineSnapshot.OriginalActionFieldBindings and FsmEditManager.RestoreActionFieldBinding.
+internal sealed class CapturedFieldBinding
+{
+    // The exact object in the slot: the FSM's own variable if the slot referenced one, an action-private
+    // instance if it held its own value, or null for an array slot that held nothing at all.
+    public NamedVariable? Variable;
+
+    // Set only for an FsmOwnerDefault field, whose variable reference lives on the inner FsmGameObject
+    // (see FsmEditManager.TryResolveBindingSlot). Pointing such a parameter at a variable also makes it a
+    // specified-object parameter rather than an owner one, so the choice it started with has to be captured
+    // alongside the object or a reset would leave it specifying an object it never specified.
+    public OwnerDefaultOption? OwnerOption;
 }

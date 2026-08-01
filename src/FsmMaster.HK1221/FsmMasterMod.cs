@@ -69,6 +69,7 @@ public class FsmMaster : Mod<FsmMasterSaveSettings, FsmMasterGlobalSettings>, IM
         HarmonyInstance.PatchAll(typeof(FsmEnabledPatch));
         HarmonyInstance.PatchAll(typeof(ForceCursorVisiblePatch));
         HarmonyInstance.PatchAll(typeof(FocusOnHoverSuppressionPatch));
+        HarmonyInstance.PatchAll(typeof(FsmEventProcessedPatch));
 
         // Soft dependency, no-op if DebugMod isn't installed - see DebugModSavestateCompat's own
         // top comment for why this can't be an attribute-driven Harmony patch like the ones above.

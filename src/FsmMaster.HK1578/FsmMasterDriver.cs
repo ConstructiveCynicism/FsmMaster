@@ -396,35 +396,21 @@ internal class FsmMasterDriver : MonoBehaviour
     // FindObjectsOfType<T>() has no includeInactive overload on this Unity version, same as hk1221 -
     // an FSM whose owning GameObject starts out inactive (common for enemies/objects that only enable
     // themselves once a trigger/cutscene/state check fires) would otherwise never appear in the graph
-    // overlay at all. Resources.FindObjectsOfTypeAll<T>() includes inactive objects, but also matches
-    // objects that were never instantiated into any loaded scene at all - a prefab template sitting in
-    // memory, for instance.
+    // overlay at all. Resources.FindObjectsOfTypeAll<T>() includes inactive objects, and also matches the
+    // prefab templates sitting in memory that no scene ever claimed.
     //
-    // gameObject.scene.IsValid() alone false-negatives on a large class of genuinely live, persistent
-    // objects on this engine generation (confirmed on hk1221's identical Unity version via
-    // FsmActivatedPatch diagnostic logging - charm-slot and Hunter's Journal UI template FSMs report an
-    // invalid scene despite having already run Awake()/Preprocess() for real). Fsm.Preprocessed is kept
-    // alongside scene.IsValid() (not replacing it) for the same reason: a freshly-instantiated-but-not-
-    // yet-Preprocessed object still needs to match via the scene check.
-    // Not a LINQ .Where(...) - Enumerable.Where's Func<TSource,bool> predicate is one of the closed
-    // generic instantiations missing from hk1432's stripped mscorlib.dll (see ConfigGetter<T>'s own
-    // comment in Config/FieldConfigValue.cs for the full story), and unlike FieldConfigValue's own
-    // delegates this one can't be swapped for an FsmMaster-owned type - Where's signature is fixed by
-    // System.Core. A plain filtering loop sidesteps needing that instantiation at all.
-    private static PlayMakerFSM[] FindAllPlayMakerFsms()
-    {
-        PlayMakerFSM[] all = Resources.FindObjectsOfTypeAll<PlayMakerFSM>();
-        var matching = new List<PlayMakerFSM>(all.Length);
-        foreach (PlayMakerFSM fsm in all)
-        {
-            if (fsm.gameObject.scene.IsValid() || fsm.Fsm.Preprocessed)
-            {
-                matching.Add(fsm);
-            }
-        }
-
-        return matching.ToArray();
-    }
+    // Those templates are kept rather than filtered out: an FSM's structure is worth reading whether or
+    // not a copy of it happens to be placed in the room, and a template is the one place a graph layout
+    // can be arranged before the object it belongs to ever appears. They're listed under a bucket of
+    // their own (see FsmDataCollector.CollectSnapshot) and never edited through (see
+    // FsmIdentity.CollectLiveInstances), which is what keeps them out of the way of ordinary use.
+    //
+    // Telling a template from a live instance is not just gameObject.scene.IsValid(): that
+    // false-negatives on a large class of genuinely live, persistent objects on this engine generation
+    // (charm-slot and Hunter's Journal UI template FSMs report an invalid scene despite having already
+    // run Awake()/Preprocess() for real), which is what Fsm.Preprocessed covers - Preprocess() only ever
+    // runs from a component's own Awake()/Init() path.
+    private static PlayMakerFSM[] FindAllPlayMakerFsms() => Resources.FindObjectsOfTypeAll<PlayMakerFSM>();
 
     // Called from DebugModSavestateCompat.PollLoadingTransition once the DebugMod savestate load it's
     // watching finishes, with exactly the edit sets that savestate captured (null/empty if it never
@@ -495,18 +481,9 @@ internal class FsmMasterDriver : MonoBehaviour
 
         Dictionary<string, List<PlayMakerFSM>> groups = FsmIdentity.DiscoverFsmGroups(components);
 
-        var instancesByKey = new Dictionary<string, List<Fsm>>();
-        foreach (KeyValuePair<string, List<PlayMakerFSM>> group in groups)
-        {
-            var fsms = new List<Fsm>(group.Value.Count);
-            foreach (PlayMakerFSM component in group.Value)
-            {
-                fsms.Add(component.Fsm);
-            }
-
-            instancesByKey[group.Key] = fsms;
-        }
-        EditManager.ReplaceLiveInstances(instancesByKey);
+        // Grouped instances minus the prefab templates - a template is listed and inspectable, but an
+        // edit is only ever written through the copies actually placed in a scene.
+        EditManager.ReplaceLiveInstances(FsmIdentity.CollectLiveInstances(groups));
 
         if (!_settings!.AutoLoadLastConfiguration)
         {

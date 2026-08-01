@@ -34,6 +34,8 @@ internal sealed class FsmEditSet
     public List<ActionReorder> ActionReorders = new();
     public List<ActionStructureOp> ActionStructureOps = new();
     public List<string> DisabledStates = new();
+    public List<StateAddition> StateAdditions = new();
+    public List<StatePositionOverride> StatePositions = new();
     public List<TransitionRetarget> TransitionRetargets = new();
     public List<StateTransitionAddition> StateTransitionAdditions = new();
     public List<EventAddition> EventAdditions = new();
@@ -53,6 +55,8 @@ internal sealed class FsmEditSet
         && ActionReorders.Count == 0
         && ActionStructureOps.Count == 0
         && DisabledStates.Count == 0
+        && StateAdditions.Count == 0
+        && StatePositions.Count == 0
         && TransitionRetargets.Count == 0
         && StateTransitionAdditions.Count == 0
         && EventAdditions.Count == 0
@@ -185,6 +189,48 @@ internal sealed class ActionStructureOp
     // !IsInsert: guards against removing the wrong action if the list has drifted since this op was
     // recorded, same convention as ActionFieldOverride/ActionEnabledOverride's ExpectedActionTypeName.
     public string ExpectedActionTypeName = "";
+}
+
+// A brand-new state FsmMaster created on an FSM that never had one - the graph's right-click-on-empty-
+// canvas gesture. Kept separate from every other edit kind for the same reason GlobalEventAddition is kept
+// separate from TransitionRetarget: there's no original to put back, so reverting means deleting the state
+// outright (see FsmPristineSnapshot.AddedStates).
+//
+// The state arrives empty - no actions, no transitions, nothing pointing at it. Everything that makes it do
+// something is an ordinary edit recorded on top: actions through ActionStructureOp, incoming/outgoing
+// transitions through StateTransitionAddition (or a TransitionRetarget onto it), a hand-placed node through
+// StatePositionOverride. That's why the coordinates are carried here as well as there: they're where the
+// state is *created*, so a set replayed against a fresh instance puts the node where it was drawn even with
+// no move ever recorded for it.
+[Serializable]
+internal sealed class StateAddition
+{
+    public string StateName = "";
+    public float X;
+    public float Y;
+}
+
+// Where one state's node sits on the graph canvas, once it has been dragged somewhere other than the
+// position the FSM was authored with. Absolute rather than a delta, same reasoning as VariableOverride
+// storing a final value instead of a diff, and one entry per StateName - a state with no entry here is
+// still wherever the FSM put it.
+//
+// The stored coordinates are PlayMaker's own editor-canvas space (FsmState.Position), which is what the
+// graph already lays out from, so a saved layout survives being reapplied against a fresh instance of the
+// same FSM without needing any of the overlay's pan/zoom state recorded alongside it. Only the corner is
+// kept: node height is content-driven (see FsmGraphOverlay.ComputeNodeWorldHeight) and the width is left as
+// authored, so neither is a user-editable quantity there would be anything to restore.
+//
+// This is the one edit kind that changes nothing about how the FSM behaves - FsmState.Position is layout
+// metadata PlayMaker's runtime never reads. It still goes through the ordinary edit/undo/save machinery
+// rather than being kept as overlay-side view state, because a hand-arranged layout is exactly the kind of
+// thing worth keeping in a preset next to the edits it was arranged to explain.
+[Serializable]
+internal sealed class StatePositionOverride
+{
+    public string StateName = "";
+    public float X;
+    public float Y;
 }
 
 // Covers both retargeting where a transition leads (its to-state) and relocating which state it leads

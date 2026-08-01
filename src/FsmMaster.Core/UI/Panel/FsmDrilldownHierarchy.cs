@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: EUPL-1.2
 using System.Collections.Generic;
 using UnityEngine;
-using UnityEngine.SceneManagement;
 
 namespace FsmMaster;
 
@@ -30,30 +29,18 @@ internal static class FsmDrilldownHierarchy
 
             GameObject gameObject = fsm.Component.gameObject;
 
-            // Three cases, bucketed under readable pseudo-scene names rather than an empty-string scene
-            // entry in the Open dropdown's scene list:
+            // Four cases, bucketed under readable pseudo-scene names rather than an empty-string scene
+            // entry in the Open dropdown's scene list - all decided by FsmDataCollector.CollectSnapshot,
+            // since telling the last two apart needs PlayMaker state this layer can't reach:
             //  - a real, named, valid scene: used as-is.
             //  - a valid scene with no name (the normal shape of Unity's own DontDestroyOnLoad pseudo-
             //    scene on most platforms): "DontDestroyOnLoad".
-            //  - no valid scene at all - only reachable via FsmMasterDriver.FindAllPlayMakerFsms' own
-            //    Fsm.Preprocessed fallback (see that method's comment: on hk1221, hundreds of genuinely
-            //    live, persistent objects - charm-slot and Hunter's Journal UI templates, confirmed via
-            //    FsmActivatedPatch diagnostic logging - report an invalid scene despite having already
-            //    run Awake()/Preprocess() for real): "Preprocessed".
-            Scene scene = gameObject.scene;
-            string sceneName;
-            if (scene.IsValid() && !string.IsNullOrEmpty(scene.name))
-            {
-                sceneName = scene.name;
-            }
-            else if (scene.IsValid())
-            {
-                sceneName = "DontDestroyOnLoad";
-            }
-            else
-            {
-                sceneName = "Preprocessed";
-            }
+            //  - no valid scene, but already preprocessed: "Preprocessed". Hundreds of genuinely live,
+            //    persistent objects on these engine generations (charm-slot and Hunter's Journal UI
+            //    templates, for instance) report an invalid scene despite having run Awake() for real.
+            //  - no valid scene and never preprocessed: "Prefabs" - a template held in memory, listed so
+            //    an FSM can be read (and its layout arranged) without a copy of it being in the room.
+            string sceneName = fsm.SceneBucket;
 
             if (!scenesByName.TryGetValue(sceneName, out SceneGroup? sceneGroup))
             {

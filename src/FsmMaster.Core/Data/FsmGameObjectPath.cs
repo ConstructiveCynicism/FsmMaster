@@ -36,9 +36,17 @@ internal static class FsmGameObjectPath
 
     // The bucket a GameObject with no scene of its own is addressed under. Unity's DontDestroyOnLoad
     // pseudo-scene is a valid scene whose name is empty on most platforms; an object reporting no valid
-    // scene at all is one this game preprocessed before any scene claimed it (see
-    // FsmDrilldownHierarchy.Build, which buckets FSMs by these same three cases).
+    // scene at all belongs to the engine's unnamed asset pseudo-scene - the prefab templates sitting in
+    // memory, plus the handful of objects this game builds before any scene claims them.
     public const string DontDestroyOnLoadBucket = "DontDestroyOnLoad";
+    public const string PrefabBucket = "Prefabs";
+
+    // What an FSM whose owning object has no scene but has already run Preprocess() is listed under
+    // instead - a genuinely live, persistent instance rather than an unplaced template (see
+    // FsmDataCollector.CollectSnapshot, the only place that can tell the two apart, and
+    // FsmDrilldownHierarchy.Build, which groups by what it decided). Not used for addressing: an
+    // address has to stay the same string for as long as the object exists, and Preprocessed flips from
+    // false to true the first time the object is enabled.
     public const string PreprocessedBucket = "Preprocessed";
 
     private const char SceneSeparator = ':';
@@ -86,7 +94,7 @@ internal static class FsmGameObjectPath
         return path;
     }
 
-    // Which scene bucket an object is addressed under - see the two bucket constants above.
+    // Which scene bucket an object is addressed under - see the bucket constants above.
     public static string SceneBucketName(Scene scene)
     {
         if (scene.IsValid())
@@ -94,8 +102,15 @@ internal static class FsmGameObjectPath
             return string.IsNullOrEmpty(scene.name) ? DontDestroyOnLoadBucket : scene.name;
         }
 
-        return PreprocessedBucket;
+        return PrefabBucket;
     }
+
+    // Whether an object belongs to no loaded scene at all: a prefab template held in memory rather than
+    // something placed in a room. These are addressable and inspectable like anything else - editing a
+    // template is how a change reaches every copy instantiated from it later - but they are deliberately
+    // kept in a bucket of their own, since a room's worth of real objects is what a player is normally
+    // looking for and there are far more templates loaded than there are objects in any one scene.
+    public static bool IsPrefabObject(GameObject gameObject) => !gameObject.scene.IsValid();
 
     // Whether a string names the FSM's own object rather than a specific one - either spelling, since the
     // label is what a row shows and therefore what someone hand-editing that row is most likely to type back.
@@ -255,8 +270,12 @@ internal static class FsmGameObjectPath
     }
 
     // How many same-named siblings come before this one. Root objects are ordered by their scene's own
-    // root list, which is stable for as long as the scene stays loaded; a scene that can't be enumerated
-    // (an object with no valid scene) reports 0, so those addresses only stay unique while their names do.
+    // root list, which is stable for as long as the scene stays loaded; a root with no scene to enumerate
+    // (a prefab template) is counted against CollectRoots' own list instead, which is the same order
+    // FindRoots resolves an occurrence index against. That order comes from
+    // Resources.FindObjectsOfTypeAll and isn't promised to be stable across frames, so a template
+    // address is only as unique as its own name once it has been stored and re-read - which is the same
+    // best-effort contract every address here carries (see TryResolve).
     private static int OccurrenceOf(Transform transform)
     {
         Transform? parent = transform.parent;
@@ -281,10 +300,34 @@ internal static class FsmGameObjectPath
             return occurrence;
         }
 
+        GameObject rootObject = transform.gameObject;
         int rootOccurrence = 0;
-        foreach (GameObject root in RootsOf(transform.gameObject.scene))
+        if (rootObject.scene.IsValid())
         {
-            if (root.transform == transform)
+            foreach (GameObject root in RootsOf(rootObject.scene))
+            {
+                if (root.transform == transform)
+                {
+                    return rootOccurrence;
+                }
+
+                if (root.name == transform.name)
+                {
+                    rootOccurrence++;
+                }
+            }
+
+            return rootOccurrence;
+        }
+
+        foreach ((string bucket, GameObject root) in CollectRoots())
+        {
+            if (root == null || bucket != PrefabBucket)
+            {
+                continue;
+            }
+
+            if (root == rootObject)
             {
                 return rootOccurrence;
             }
@@ -330,8 +373,9 @@ internal static class FsmGameObjectPath
     //
     // SceneManager's own scene list is walked first, and then every remaining root found among all loaded
     // GameObjects: Unity's DontDestroyOnLoad pseudo-scene is not one of the scenes SceneManager reports,
-    // yet the objects living in it are exactly the persistent ones worth pointing an FSM at. Objects with
-    // no valid scene at all are skipped - those are the loaded prefab assets, which would swamp the list.
+    // yet the objects living in it are exactly the persistent ones worth pointing an FSM at. Roots with no
+    // valid scene at all are the prefab templates held in memory; they come last, under their own bucket
+    // (see IsPrefabObject), so they're reachable without being mixed in with the room the player is in.
     public static List<(string SceneBucket, GameObject Root)> CollectRoots()
     {
         if (_cachedRoots != null && _cachedRootsFrame == Time.frameCount)
@@ -370,7 +414,7 @@ internal static class FsmGameObjectPath
             }
 
             Scene scene = gameObject.scene;
-            if (!scene.IsValid() || seenScenes.Contains(scene))
+            if (scene.IsValid() && seenScenes.Contains(scene))
             {
                 continue;
             }

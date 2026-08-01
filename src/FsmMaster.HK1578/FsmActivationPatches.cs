@@ -113,6 +113,35 @@ internal static class FsmActivationPatches
         Cursor.visible = GameManager.instance != null && GameManager.instance.isPaused;
     }
 
+    // Fsm.ProcessEvent is where an event either finds a transition or is dropped, and PlayMaker reports
+    // the difference nowhere else - no callback, no return value. Forwarded through Core's
+    // FsmEventDispatchBridge so FsmEditManager can notice a state firing an event whose transition
+    // FsmMaster has disabled and let the state fall through to its next action rather than stall on it.
+    //
+    // Installed for the process's whole lifetime alongside the hooks above rather than on demand like
+    // OnFsmEnterState, even though this is the hotter of the two: everything that made that one worth
+    // toggling is behind the Listening check here instead. That flag stays false until some FSM actually
+    // has a disabled transition, so with nothing disabled this hook is one static bool read on top of the
+    // original call.
+    internal static void OnFsmProcessEvent(On.HutongGames.PlayMaker.Fsm.orig_ProcessEvent orig, Fsm self, FsmEvent fsmEvent, FsmEventData eventData)
+    {
+        orig(self, fsmEvent, eventData);
+
+        if (!FsmEventDispatchBridge.Listening)
+        {
+            return;
+        }
+
+        try
+        {
+            FsmEventDispatchBridge.RaiseEventProcessed(self, fsmEvent);
+        }
+        catch (Exception ex)
+        {
+            FsmMasterMod.Instance?.LogError($"OnFsmProcessEvent threw: Fsm={self?.Name}, Event={fsmEvent?.Name}, Exception={ex}");
+        }
+    }
+
     // EnterState(FsmState) is the one place every state entry funnels through - this loader generation
     // has no Fsm.StateChanged field on hk1432 (same PlayMaker build as hk1221) and Core's net472 build
     // is shared between hk1432 and hk1578, so both route through FsmStateChangeBridge uniformly instead

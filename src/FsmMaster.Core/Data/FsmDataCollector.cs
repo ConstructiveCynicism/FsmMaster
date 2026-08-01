@@ -21,16 +21,45 @@ internal static class FsmDataCollector
         var fsms = new List<FsmIdentityInfo>(components.Length);
         foreach (PlayMakerFSM component in components)
         {
-            fsms.Add(new FsmIdentityInfo
-            {
-                Component = component,
-                FsmName = component.FsmName,
-                GameObjectName = component.gameObject.name,
-            });
+            fsms.Add(CollectIdentity(component));
         }
 
         return new FsmSnapshot { SceneName = sceneName, Fsms = fsms };
     }
+
+    // One snapshot entry. Also used for an FSM that goes live mid-scene (see
+    // FsmGraphOverlay.TryAddFsm), so both paths classify an FSM the same way.
+    public static FsmIdentityInfo CollectIdentity(PlayMakerFSM component)
+    {
+        bool isPrefab = IsPrefabFsm(component);
+        return new FsmIdentityInfo
+        {
+            Component = component,
+            FsmName = component.FsmName,
+            GameObjectName = component.gameObject.name,
+            SceneBucket = isPrefab
+                ? FsmGameObjectPath.PrefabBucket
+                : DescribeLiveSceneBucket(component.gameObject),
+            IsPrefab = isPrefab,
+        };
+    }
+
+    // Whether an FSM belongs to a prefab template held in memory rather than to a real, live object.
+    // Two signals, because neither is sufficient on its own: an object placed in a loaded scene is
+    // always live, and so is one that has already run Preprocess(), which only ever happens from a
+    // component's own Awake()/Init() path. That second case is not rare - on these engine generations
+    // hundreds of genuinely live, persistent objects (UI templates cloned at startup, for instance)
+    // report no valid scene at all for the rest of the session.
+    public static bool IsPrefabFsm(PlayMakerFSM component) =>
+        FsmGameObjectPath.IsPrefabObject(component.gameObject) && !component.Fsm.Preprocessed;
+
+    // The bucket a live FSM's object is listed under. Splits off the scene-less-but-preprocessed case
+    // above, which addresses under the prefab bucket (an address can't depend on state that flips at
+    // runtime) but is worth listing apart from the templates it would otherwise be buried among.
+    private static string DescribeLiveSceneBucket(UnityEngine.GameObject gameObject) =>
+        FsmGameObjectPath.IsPrefabObject(gameObject)
+            ? FsmGameObjectPath.PreprocessedBucket
+            : FsmGameObjectPath.SceneBucketName(gameObject.scene);
 
     public static FsmInfo CollectFsmInfo(PlayMakerFSM component)
     {
@@ -172,7 +201,7 @@ internal static class FsmDataCollector
                     FieldValue = value,
                     Field = field,
                     IsHidden = !field.IsPublic,
-                    Binding = DescribeBinding(value),
+                    Binding = DescribeBinding(value, field.FieldType),
                     Event = DescribeEventField(field.FieldType),
                     GameObjectSlot = DescribeGameObjectSlot(field.FieldType),
                     Tooltip = GetTooltip(field),
@@ -207,11 +236,28 @@ internal static class FsmDataCollector
     // Deliberately doesn't read NamedVariable.VariableType: it throws on the base class, and nothing here
     // needs it - the "can this reference a variable" question is answered by the field's own declared type
     // over in FsmEditManager, which is also what decides which variables are assignable to it.
-    public static FsmVariableBinding DescribeBinding(object? value)
+    // declaredType is the slot's own type where the caller has it (the field's type, or an array field's
+    // element type). It's what answers "could this reference a variable" for a slot that currently holds
+    // nothing - an action FsmMaster constructed itself starts with null parameters, and a slot declared as
+    // an FsmGameObject is worth offering the picker on whether or not PlayMaker has ever filled it in.
+    public static FsmVariableBinding DescribeBinding(object? value, Type? declaredType = null)
     {
+        // An FsmOwnerDefault parameter isn't a NamedVariable, but the object half of it is one and can
+        // reference a GameObject variable exactly like a bare FsmGameObject parameter - that inner half is
+        // the slot the edit layer re-points, so it's the one described here too (see
+        // FsmEditManager.TryResolveBindingSlot).
+        if (declaredType == typeof(FsmOwnerDefault))
+        {
+            declaredType = typeof(FsmGameObject);
+            value = (value as FsmOwnerDefault)?.GameObject;
+        }
+
         if (value is not NamedVariable variable)
         {
-            return new FsmVariableBinding();
+            return new FsmVariableBinding
+            {
+                IsBindable = declaredType != null && typeof(NamedVariable).IsAssignableFrom(declaredType),
+            };
         }
 
         return new FsmVariableBinding

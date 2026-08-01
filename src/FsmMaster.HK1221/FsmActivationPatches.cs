@@ -129,6 +129,39 @@ internal static class ForceCursorVisiblePatch
     }
 }
 
+// Fsm.ProcessEvent is where an event either finds a transition or is dropped, and PlayMaker reports the
+// difference nowhere else - no callback, no return value. Forwarded through Core's FsmEventDispatchBridge
+// so FsmEditManager can notice a state firing an event whose transition FsmMaster has disabled and let the
+// state fall through to its next action rather than stall on it.
+//
+// Installed for the process's whole lifetime rather than on demand like FsmStateEnteredPatch below, even
+// though this is the hotter of the two: everything that made that one worth toggling is behind the
+// Listening check here instead. That flag stays false until some FSM actually has a disabled transition,
+// so with nothing disabled this postfix is one static bool read and a return - cheaper than the patch/
+// unpatch churn an on-demand install would need, since a transition can be disabled and re-enabled by a
+// single right-click.
+[HarmonyPatch(typeof(Fsm), nameof(Fsm.ProcessEvent), new[] { typeof(FsmEvent), typeof(FsmEventData) })]
+internal static class FsmEventProcessedPatch
+{
+    [HarmonyPostfix]
+    private static void Postfix(Fsm __instance, FsmEvent fsmEvent)
+    {
+        if (!FsmEventDispatchBridge.Listening)
+        {
+            return;
+        }
+
+        try
+        {
+            FsmEventDispatchBridge.RaiseEventProcessed(__instance, fsmEvent);
+        }
+        catch (Exception ex)
+        {
+            FsmMaster.Instance?.LogError($"FsmEventProcessedPatch threw: Fsm={__instance?.Name}, Event={fsmEvent?.Name}, Exception={ex}");
+        }
+    }
+}
+
 // This PlayMaker version's Fsm class has no StateChanged hook of its own (confirmed by reflecting
 // every field/event on Fsm - there's no such member at all, public or private). EnterState(FsmState) is
 // the one place every state entry funnels through - non-public, but Harmony patches by method name

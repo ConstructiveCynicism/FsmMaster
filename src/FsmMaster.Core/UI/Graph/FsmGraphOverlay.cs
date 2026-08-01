@@ -170,6 +170,10 @@ internal sealed class FsmGraphOverlay
     // long as that tab stayed open, instead of failing fast after the first miss.
     private readonly HashSet<string> _notFoundThisScene = new();
 
+    // Last FsmEditManager.StateStructureGeneration the two caches above were known to agree with - see
+    // ResolveFsmInfo, which drops both whenever it has moved.
+    private int _stateStructureGeneration;
+
     // Working copy of whichever tab is currently active - synced in from FsmTabState at the top of
     // OnGUI and back out at the bottom (see OnGUI), rather than threading an FsmTabState parameter
     // through every one of the ~20 call sites below that read pan/zoom while drawing the graph (GL
@@ -242,6 +246,19 @@ internal sealed class FsmGraphOverlay
             return null;
         }
 
+        // A state added or deleted since the last look invalidates the whole collection, not one state's
+        // worth of it - every transition, node and picker row is indexed off the state list. Checked here
+        // rather than at each editing call site so it covers the paths the graph isn't driving (Undo/Redo,
+        // Reset, an imported or scene-load-reapplied edit set) as well as its own right-click gesture. Only
+        // the collected DTOs are dropped: the retained layout/mesh caches key off
+        // FsmEditManager.EditGeneration, which every one of those paths bumps too.
+        if (_stateStructureGeneration != _editManager.StateStructureGeneration)
+        {
+            _stateStructureGeneration = _editManager.StateStructureGeneration;
+            _fullInfoCache.Clear();
+            _notFoundThisScene.Clear();
+        }
+
         // Re-checked on every call (not just on the cache-miss path below) so a component destroyed
         // mid-scene, after already being collected and cached once this scene visit, still goes back
         // to returning null the same way the cache-miss path's own identity.Component == null check
@@ -278,10 +295,29 @@ internal sealed class FsmGraphOverlay
         // template's GameObject name (TryAddFsm appends the clone after the scene-load scan already
         // added the template), and the freshly-live clone - not the stale template - is the one whose
         // state this key's open tab should actually track.
-        for (int i = _snapshot.Fsms.Count - 1; i >= 0; i--)
+        //
+        // Prefab templates are passed over on the first walk for the same reason, and only resolved on a
+        // second one: an object placed in a room shares its key with the template it was instantiated
+        // from, and the placed one is always the one worth tracking. A template is still resolvable on
+        // its own, which is what lets its graph be opened when no copy of it exists anywhere.
+        FsmInfo? resolved = ResolveFsmInfoAmong(fsmKey, prefabs: false) ?? ResolveFsmInfoAmong(fsmKey, prefabs: true);
+        if (resolved != null)
+        {
+            return resolved;
+        }
+
+        _notFoundThisScene.Add(fsmKey);
+        return null;
+    }
+
+    // One back-to-front walk of the snapshot for a matching FsmKey, restricted to either the placed
+    // objects or the prefab templates - see ResolveFsmInfo, which runs it once for each.
+    private FsmInfo? ResolveFsmInfoAmong(string fsmKey, bool prefabs)
+    {
+        for (int i = _snapshot!.Fsms.Count - 1; i >= 0; i--)
         {
             FsmIdentityInfo identity = _snapshot.Fsms[i];
-            if (identity.Component == null)
+            if (identity.Component == null || identity.IsPrefab != prefabs)
             {
                 continue;
             }
@@ -295,7 +331,6 @@ internal sealed class FsmGraphOverlay
             }
         }
 
-        _notFoundThisScene.Add(fsmKey);
         return null;
     }
 
@@ -544,6 +579,10 @@ internal sealed class FsmGraphOverlay
     // transition's pseudo-node (no real originating state to relocate away from a plain retarget, only a
     // rebind onto another event node - see HandleTransitionDrag).
     private DraggingTransition? _draggingTransition;
+
+    // Node drag-to-move state - see HandleNodeDrag. Armed by the same MouseDown that used to select a
+    // node outright, since a press on a node is not yet known to be a click or the start of a move.
+    private DraggingNode? _draggingNode;
 
     public FsmGraphOverlay(
         IFsmLog logger,
@@ -845,12 +884,7 @@ internal sealed class FsmGraphOverlay
             }
         }
 
-        _snapshot.Fsms.Add(new FsmIdentityInfo
-        {
-            Component = component,
-            FsmName = component.FsmName,
-            GameObjectName = component.gameObject.name,
-        });
+        _snapshot.Fsms.Add(FsmDataCollector.CollectIdentity(component));
 
         string fsmKey = FsmIdentity.GetFsmKey(component);
         _fullInfoCache.Remove(fsmKey);
@@ -1007,6 +1041,14 @@ internal sealed class FsmGraphOverlay
             // instead - until something else happened to reset it. Aborting the drag here the moment
             // its own frame goes missing keeps a single dropped event from wedging every attempt after it.
             _draggingTransition = null;
+        }
+        else if (_draggingNode != null)
+        {
+            // Same gap, same abort, for the node move gesture - it can't wedge the way the drag above
+            // does (arming it doesn't require it to be null first), but a press left armed across a
+            // missing frame would otherwise commit a move measured from a press position the graph has
+            // since panned or zoomed away from.
+            _draggingNode = null;
         }
 
         if (_pickMenuOpen)
@@ -1864,6 +1906,15 @@ internal sealed class FsmGraphOverlay
         return (worldPoint - _panWorldCenter) * _zoom + canvasCenter;
     }
 
+    // WorldToScreen's inverse - only needed where a screen point has to become a position stored on the
+    // FSM itself (creating a state at the cursor), not for hit-testing, which compares against the screen
+    // rects the layout cache already holds.
+    private Vector2 ScreenToWorld(Vector2 screenPoint, Rect canvasRect)
+    {
+        Vector2 canvasCenter = canvasRect.position + canvasRect.size / 2f;
+        return (screenPoint - canvasCenter) / _zoom + _panWorldCenter;
+    }
+
     private Rect WorldToScreen(Rect worldRect, Rect canvasRect)
     {
         Vector2 topLeft = WorldToScreen(worldRect.position, canvasRect);
@@ -1977,6 +2028,7 @@ internal sealed class FsmGraphOverlay
         {
             HandlePanAndZoom(canvasRect);
             HandleTransitionDrag(fsm);
+            HandleNodeDrag(fsm);
         }
 
         GUI.EndGroup();
@@ -2703,6 +2755,29 @@ internal sealed class FsmGraphOverlay
                 }
             }
 
+            // Live ghost for an in-progress node move (see HandleNodeDrag): the dragged node's own box,
+            // outlined at where releasing now would put it. Outline only - a transparent fill - so the
+            // node's title/rows and everything the ghost passes over stay readable underneath, which is
+            // the whole point of arranging a layout by eye. Drawn in DragTransitionColor for the same
+            // reason the transition rubber-band is: it marks a gesture that hasn't been committed yet,
+            // and borrowing it costs no new palette entry for all five loaders to bind. Goes into the
+            // per-frame dynamic buffer rather than the cached base chrome, since it moves every event
+            // and must leave no trace once the drag ends.
+            //
+            // The node itself deliberately stays drawn where it is until the move commits - a preview
+            // that also hid the original would leave nothing to judge the new position against.
+            if (interactive && _draggingNode is { HasCrossedThreshold: true }
+                && _currentCache.NodeLayoutCache.TryGetValue(_draggingNode.StateName, out NodeLayout? draggedNode))
+            {
+                Vector2 dragOffset = Event.current.mousePosition - _draggingNode.MouseDownScreenPos;
+                var ghostRect = new Rect(
+                    draggedNode.ScreenRect.x + dragOffset.x,
+                    draggedNode.ScreenRect.y + dragOffset.y,
+                    draggedNode.ScreenRect.width,
+                    draggedNode.ScreenRect.height);
+                AddRoundedRectOutlineToChromeBuffer(ghostRect, Color.clear, _colors.DragTransitionColor.Value, NodeBorderThickness * _zoom);
+            }
+
             if (diag)
             {
                 _profiler.Record(GraphProfiler.Phase.ChromeGather, chromeGatherStart, chromeGatherStartBytes);
@@ -2837,6 +2912,7 @@ internal sealed class FsmGraphOverlay
                 return;
             }
 
+            bool hitNode = false;
             foreach (NodeLayout node in _currentCache.NodeLayoutCache.Values)
             {
                 if (!node.ScreenRect.Contains(mousePos))
@@ -2844,9 +2920,26 @@ internal sealed class FsmGraphOverlay
                     continue;
                 }
 
+                hitNode = true;
                 if (Event.current.button == 0)
                 {
-                    HandleNodeLeftClick(fsm, node.Name);
+                    // Not yet known to be a click or a move - HandleNodeDrag resolves that once the
+                    // mouse either crosses DragStartThreshold (move) or comes back up first (click,
+                    // fired there via HandleNodeLeftClick), the same tentative-gesture shape the
+                    // transition endpoint drag above uses. Selection therefore lands on MouseUp now
+                    // rather than MouseDown; the double-click-to-force-state window is measured
+                    // between consecutive resolved clicks either way.
+                    FsmStateInfo? pressed = FindStateInfo(fsm, node.Name);
+                    _draggingNode = new DraggingNode
+                    {
+                        StateName = node.Name,
+                        MouseDownScreenPos = mousePos,
+                        OriginalWorldPosition = pressed != null ? pressed.State.Position.position : Vector2.zero,
+                        // A state the snapshot no longer describes can still be clicked (the node came
+                        // from that same snapshot) - it just has no authored position to move relative
+                        // to, so the press stays click-only rather than being dropped outright.
+                        CanMove = pressed != null,
+                    };
                 }
                 else if (Event.current.button == 1)
                 {
@@ -2855,6 +2948,16 @@ internal sealed class FsmGraphOverlay
 
                 Event.current.Use();
                 break;
+            }
+
+            // Nothing under the cursor to act on, so the click is about the canvas itself - which on the
+            // right button means "put a new state here", the last of the three right-click meanings the
+            // graph carries (transition row > node > empty canvas, in the same decreasing-specificity
+            // order the hit tests above run in).
+            if (!hitNode && Event.current.button == 1)
+            {
+                AddStateAt(fsm, ScreenToWorld(mousePos, canvasRect));
+                Event.current.Use();
             }
         }
     }
@@ -2905,9 +3008,44 @@ internal sealed class FsmGraphOverlay
         }
     }
 
+    // Creates an empty state with its top-left corner at the clicked point, under a generated name, and
+    // selects it - so the panel is already showing it and the Actions tab's add box is the next thing to
+    // hand. Deliberately doesn't ask for a name first: naming a state before there is anything in it is
+    // the wrong order round, and the node is right there to be judged once it exists.
+    private void AddStateAt(FsmInfo fsm, Vector2 worldPoint)
+    {
+        string fsmKey = FsmIdentity.GetFsmKey(fsm.Component);
+        string stateName = _editManager.GenerateStateName(fsmKey);
+
+        if (!_editManager.AddState(fsmKey, stateName, worldPoint.x, worldPoint.y, out string failureReason))
+        {
+            _logger.LogWarning($"[FsmMaster] Couldn't add a state to fsm '{fsm.FsmName}' on '{fsm.GameObjectName}': {failureReason}.");
+            return;
+        }
+
+        _selectedStateName = stateName;
+    }
+
+    // A state FsmMaster created is deleted, an authored one is disabled/re-enabled - the same "added
+    // things are deleted, authored things are disabled" split the Events and Variables tabs draw with
+    // their own red "x", and for the same reason: disabling keeps an original revertible, while a state
+    // that was never there has nothing to revert to.
     private void HandleNodeRightClick(FsmInfo fsm, string stateName)
     {
         string fsmKey = FsmIdentity.GetFsmKey(fsm.Component);
+
+        if (_editManager.IsAddedState(fsmKey, stateName))
+        {
+            _editManager.RemoveState(fsmKey, stateName);
+
+            if (_selectedStateName == stateName)
+            {
+                _selectedStateName = null;
+            }
+
+            return;
+        }
+
         FsmEditSet? editSet = _editManager.GetActiveEditSet(fsmKey);
         bool isDisabled = editSet != null && editSet.DisabledStates.Contains(stateName);
 
@@ -3098,7 +3236,19 @@ internal sealed class FsmGraphOverlay
         // instantiated FSM reaches TryAddFsm, and this scan is now suspended across frames, so the live
         // list can very much change underneath it. An FSM that appears after the search starts simply
         // isn't part of it, which is what the previous single-frame scan also did.
-        var candidates = new List<FsmIdentityInfo>(_snapshot.Fsms);
+        //
+        // Prefab templates are left out: the question this answers is which FSM currently in play can
+        // send the clicked event here, and a template isn't running - including them would also mean
+        // paying for a full reflected collection of every FSM loaded in the game rather than of the ones
+        // in the room.
+        var candidates = new List<FsmIdentityInfo>(_snapshot.Fsms.Count);
+        foreach (FsmIdentityInfo identity in _snapshot.Fsms)
+        {
+            if (!identity.IsPrefab)
+            {
+                candidates.Add(identity);
+            }
+        }
 
         _logger.LogInfo($"[FsmMaster] Event search: searching {candidates.Count} live FSM(s) in scene '{_snapshot.SceneName}' for one that can send '{eventName}' here...");
 
@@ -3482,6 +3632,66 @@ internal sealed class FsmGraphOverlay
         CommitTransitionDrag(fsm, dragging, current.mousePosition);
     }
 
+    // ---- Node drag-to-move ----
+
+    // Called every OnGUI pass alongside HandleTransitionDrag - a no-op unless a press on a node armed the
+    // gesture there. A press that comes back up without crossing DragStartThreshold resolves as the plain
+    // node click it always was (selection, and the double-click force-state check); one that crosses it
+    // moves the state's node instead, committed once on release rather than written through on every
+    // MouseDrag: a move bumps the edit generation, which is a full RebuildNodeLayoutCache, and paying for
+    // one of those per drag event on a large FSM is exactly the per-frame relayout DrawGraph's pan-only
+    // fast path exists to avoid. The in-progress position is shown as an outline ghost instead (see
+    // DrawCachedGraph's dynamic chrome pass).
+    private void HandleNodeDrag(FsmInfo fsm)
+    {
+        if (_draggingNode == null)
+        {
+            return;
+        }
+
+        Event current = Event.current;
+
+        if (current.type == EventType.MouseDrag)
+        {
+            if (_draggingNode.CanMove && !_draggingNode.HasCrossedThreshold
+                && Vector2.Distance(current.mousePosition, _draggingNode.MouseDownScreenPos) >= DragStartThreshold)
+            {
+                _draggingNode.HasCrossedThreshold = true;
+            }
+
+            current.Use();
+            return;
+        }
+
+        if (current.type != EventType.MouseUp)
+        {
+            return;
+        }
+
+        DraggingNode dragging = _draggingNode;
+        _draggingNode = null;
+        current.Use();
+
+        if (!dragging.HasCrossedThreshold)
+        {
+            HandleNodeLeftClick(fsm, dragging.StateName);
+            return;
+        }
+
+        // World delta rather than screen: FsmState.Position is in PlayMaker's own unbounded editor-canvas
+        // space, which the graph draws through WorldToScreen's pan/zoom, so the cursor's travel has to be
+        // divided back out by the zoom to land the node under where it was released. Panning mid-drag
+        // isn't possible (the same left button is held), so _panWorldCenter can't have moved underneath
+        // this.
+        Vector2 worldDelta = (current.mousePosition - dragging.MouseDownScreenPos) / _zoom;
+        Vector2 moved = dragging.OriginalWorldPosition + worldDelta;
+
+        // No InvalidateGraphCaches here, unlike the transition edits: those change data the FsmInfo DTO
+        // froze at collect time, while a node's position is read live off FsmState.Position on every
+        // layout rebuild - and MoveState's own edit-generation bump is already what forces that rebuild.
+        _editManager.MoveState(FsmIdentity.GetFsmKey(fsm.Component), dragging.StateName, moved.x, moved.y);
+    }
+
     // Resolves the drag preview's anchor point AND its exit direction together, re-picked against the
     // live mouse position every call (not cached from layout time) - see the Repaint call site above.
     // For a per-state row this re-runs the same left/right-edge choice PickExitDirection makes for a
@@ -3653,7 +3863,11 @@ internal sealed class FsmGraphOverlay
             _panWorldCenter -= current.delta / _zoom;
             current.Use();
         }
-        else if (current.type == EventType.ScrollWheel && canvasRect.Contains(current.mousePosition) && !IsPointerOverUi())
+        // Zooming is suppressed for as long as a press on a node is unresolved (see HandleNodeDrag): that
+        // gesture measures its move as a screen delta divided by the zoom it committed at, so a zoom
+        // landing part-way through it would move the node by a different distance than the ghost showed.
+        else if (current.type == EventType.ScrollWheel && _draggingNode == null
+            && canvasRect.Contains(current.mousePosition) && !IsPointerOverUi())
         {
             _zoom = Mathf.Clamp(_zoom - current.delta.y * ZoomSpeed, MinZoom, MaxZoom);
             current.Use();
@@ -5042,6 +5256,19 @@ internal sealed class FsmGraphOverlay
         // - dropping this end onto a state retargets ToState (the existing ApplyTransitionRetarget path).
         public bool DraggingSourceEnd;
         public Vector2 MouseDownScreenPos;
+        public bool HasCrossedThreshold;
+    }
+
+    // Node drag-to-move state, held only while a press on a node is unresolved or a move is in progress
+    // (null otherwise) - see HandleNodeDrag. OriginalWorldPosition is read once, at press time, rather
+    // than re-read per drag event: the commit applies one absolute move relative to where the node
+    // started, so nothing accumulates rounding across the frames the drag spans.
+    private sealed class DraggingNode
+    {
+        public string StateName = "";
+        public Vector2 MouseDownScreenPos;
+        public Vector2 OriginalWorldPosition;
+        public bool CanMove;
         public bool HasCrossedThreshold;
     }
 }

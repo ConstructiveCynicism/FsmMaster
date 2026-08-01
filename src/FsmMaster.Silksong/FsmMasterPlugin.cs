@@ -131,6 +131,7 @@ public partial class FsmMasterPlugin : BaseUnityPlugin
         _harmony.PatchAll(typeof(FsmEnabledPatch));
         _harmony.PatchAll(typeof(GameFileLoadedPatch));
         _harmony.PatchAll(typeof(FocusOnHoverSuppressionPatch));
+        _harmony.PatchAll(typeof(FsmEventProcessedPatch));
 
         _toggleOverlayHotkey = Config.Bind(
             "Hotkeys",
@@ -204,7 +205,7 @@ public partial class FsmMasterPlugin : BaseUnityPlugin
 
         //SceneName exception handling, important for custom scenes/errors
         string sceneName = FsmSceneNaming.GetSafeSceneName(() => SceneManager.GetActiveScene().name, _log);
-        PlayMakerFSM[] fsms = Object.FindObjectsByType<PlayMakerFSM>(FindObjectsInactive.Include, FindObjectsSortMode.None);
+        PlayMakerFSM[] fsms = FindAllPlayMakerFsms();
 
         Dictionary<string, List<PlayMakerFSM>> groups = ApplyPersistedEditsForScene(sceneName, fsms);
         _graphOverlay.RefreshSnapshot(sceneName, fsms);
@@ -557,7 +558,7 @@ public partial class FsmMasterPlugin : BaseUnityPlugin
     internal void RescanLiveFsmsForDebugModLoad()
     {
         string sceneName = FsmSceneNaming.GetSafeSceneName(() => SceneManager.GetActiveScene().name, _log);
-        PlayMakerFSM[] fsms = Object.FindObjectsByType<PlayMakerFSM>(FindObjectsInactive.Include, FindObjectsSortMode.None);
+        PlayMakerFSM[] fsms = FindAllPlayMakerFsms();
         Dictionary<string, List<PlayMakerFSM>> groups = ApplyPersistedEditsForScene(sceneName, fsms);
         _graphOverlay?.RefreshSnapshot(sceneName, fsms);
         _tabManager?.RebindAfterRefresh(groups);
@@ -566,7 +567,7 @@ public partial class FsmMasterPlugin : BaseUnityPlugin
     private void OnSceneLoaded(Scene scene, LoadSceneMode mode)
     {
         string loadedSceneName = FsmSceneNaming.GetSafeSceneName(() => scene.name, _log);
-        PlayMakerFSM[] fsms = Object.FindObjectsByType<PlayMakerFSM>(FindObjectsInactive.Include, FindObjectsSortMode.None);
+        PlayMakerFSM[] fsms = FindAllPlayMakerFsms();
         Dictionary<string, List<PlayMakerFSM>> groups = ApplyPersistedEditsForScene(loadedSceneName, fsms);
 
         // Have to refresh on reload
@@ -574,6 +575,30 @@ public partial class FsmMasterPlugin : BaseUnityPlugin
 
         // Track dead tabs in case they come back
         _tabManager?.RebindAfterRefresh(groups);
+    }
+
+    // Every PlayMakerFSM worth listing: the ones in loaded scenes (inactive ones included - plenty of
+    // objects here only enable themselves once a trigger or cutscene fires), plus the prefab templates
+    // sitting in memory that no scene has ever claimed.
+    //
+    // FindObjectsByType only ever reports the first group, so the templates are gathered separately with
+    // Resources.FindObjectsOfTypeAll, which reports both - the scene objects it also returns are dropped
+    // here so they aren't listed twice. A template is inspectable but never edited through: see
+    // FsmIdentity.CollectLiveInstances.
+    private static PlayMakerFSM[] FindAllPlayMakerFsms()
+    {
+        PlayMakerFSM[] inScene = Object.FindObjectsByType<PlayMakerFSM>(FindObjectsInactive.Include, FindObjectsSortMode.None);
+
+        var all = new List<PlayMakerFSM>(inScene);
+        foreach (PlayMakerFSM fsm in Resources.FindObjectsOfTypeAll<PlayMakerFSM>())
+        {
+            if (FsmGameObjectPath.IsPrefabObject(fsm.gameObject))
+            {
+                all.Add(fsm);
+            }
+        }
+
+        return all.ToArray();
     }
 
     //Find all edits in scene, track them, apply them
@@ -585,7 +610,11 @@ public partial class FsmMasterPlugin : BaseUnityPlugin
         }
 
         Dictionary<string, List<PlayMakerFSM>> groups = FsmIdentity.DiscoverFsmGroups(components);
-        _editManager.ReplaceLiveInstances(groups.ToDictionary(g => g.Key, g => g.Value.Select(c => c.Fsm).ToList()));
+
+        // Grouped instances minus the prefab templates - a template is listed and inspectable, but an
+        // edit is only ever written through the copies actually placed in a scene. See
+        // FsmIdentity.CollectLiveInstances.
+        _editManager.ReplaceLiveInstances(FsmIdentity.CollectLiveInstances(groups));
 
         if (_autoLoadConfig is not { Value: true })
         {
@@ -708,6 +737,29 @@ internal static class GameFileLoadedPatch
         {
             instance.ShowFirstRunUiIfNeeded();
         }
+    }
+}
+
+// Fsm.ProcessEvent is where an event either finds a transition or is dropped, and PlayMaker reports the
+// difference nowhere else - no callback, no return value. Forwarded through Core's FsmEventDispatchBridge
+// so FsmEditManager can notice a state firing an event whose transition FsmMaster has disabled and let the
+// state fall through to its next action rather than stall on it.
+//
+// This runs on every event of every live FSM in the game, so the Listening check comes first and is
+// deliberately a plain static bool read: it stays false until some FSM actually has a disabled transition,
+// which for most sessions is the whole time.
+[HarmonyPatch(typeof(Fsm), nameof(Fsm.ProcessEvent), new System.Type[] { typeof(FsmEvent), typeof(FsmEventData) })]
+internal static class FsmEventProcessedPatch
+{
+    [HarmonyPostfix]
+    private static void Postfix(Fsm __instance, FsmEvent fsmEvent)
+    {
+        if (!FsmEventDispatchBridge.Listening)
+        {
+            return;
+        }
+
+        FsmEventDispatchBridge.RaiseEventProcessed(__instance, fsmEvent);
     }
 }
 

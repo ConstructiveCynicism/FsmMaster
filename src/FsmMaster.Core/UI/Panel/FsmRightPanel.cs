@@ -20,7 +20,7 @@ namespace FsmMaster;
 // full at the panel's minimum width. Menus are four independent FsmMenuDropdowns plus the
 // one-open-at-a-time/hover-to-switch behavior in UpdateMenuInteraction; the three popups the File menu
 // opens still anchor to a button in this panel's own coordinate space (the File title), which is what
-// keeps FsmOpenDropdown/FsmSaveDialog/FsmLoadDialog's own positioning unchanged.
+// keeps FsmOpenDropdown/FsmExportDialog/FsmImportDialog's own positioning unchanged.
 internal sealed class FsmRightPanel : CanvasPanel
 {
     private const int PanelWidth = 355;
@@ -96,8 +96,8 @@ internal sealed class FsmRightPanel : CanvasPanel
     }
 
     private readonly FsmOpenDropdown _openDropdown;
-    private readonly FsmSaveDialog _saveDialog;
-    private readonly FsmLoadDialog _loadDialog;
+    private readonly FsmExportDialog _exportDialog;
+    private readonly FsmImportDialog _importDialog;
     private readonly FsmPreferencesDialog _preferencesDialog;
     private readonly FsmToggleListDialog _panelsDialog;
     private readonly FsmToggleListDialog _docksDialog;
@@ -150,19 +150,20 @@ internal sealed class FsmRightPanel : CanvasPanel
         CanvasButton viewTitle = AddMenuTitle("View");
         CanvasButton settingsTitle = AddMenuTitle("Settings");
 
-        // Every row's callback runs at click time, so referencing _openDropdown/_saveDialog/_loadDialog
+        // Every row's callback runs at click time, so referencing _openDropdown/_exportDialog/_importDialog
         // (all constructed further down) through a lambda rather than a method group is deliberate - the
         // null-forgiving operator is what tells the compiler's flow analysis that, which only sees a
         // field it hasn't reached the assignment for yet.
         FsmMenuDropdown fileMenu = Add(new FsmMenuDropdown(ui, "FileMenu", fileTitle));
         fileMenu.AddRow("Open Fsm", () => _openDropdown!.Toggle());
         fileMenu.AddRow("Fsm Picker", StartObjectPick);
-        fileMenu.AddRow("Save Edit Set", () => OpenSaveDialog(tabManager, logger));
-        fileMenu.AddRow("Load Edit Set", () => OpenLoadDialog(tabManager, logger));
+        fileMenu.AddRow("Export Edit Set", () => OpenExportDialog(tabManager, logger));
+        fileMenu.AddRow("Import Edit Set", () => OpenImportDialog(tabManager, logger));
 
         FsmMenuDropdown editMenu = Add(new FsmMenuDropdown(ui, "EditMenu", editTitle));
         editMenu.AddRow("Undo", () => UndoActiveTab(tabManager, editManager, logger));
         editMenu.AddRow("Redo", () => RedoActiveTab(tabManager, editManager, logger));
+        editMenu.AddRow("Reset Layout", () => ResetActiveLayout(tabManager, editManager, logger));
         editMenu.AddRow("Reset", () => ResetActiveTab(tabManager, editManager, logger));
 
         FsmMenuDropdown viewMenu = Add(new FsmMenuDropdown(ui, "ViewMenu", viewTitle));
@@ -213,11 +214,14 @@ internal sealed class FsmRightPanel : CanvasPanel
         _openDropdown = Add(new FsmOpenDropdown(ui, tabManager, getSnapshot, fileTitle, msg => ShowStatus(msg, _ui.SuccessColor)));
         _openDropdown.LocalPosition = new Vector2(10f, ContentTop + MenuBarHeight + 4f);
 
-        _saveDialog = Add(new FsmSaveDialog(ui, fileTitle));
-        _saveDialog.OnConfirm += (sceneName, fsmKey, saveName) => ConfirmSave(editManager, logger, sceneName, fsmKey, saveName);
+        _exportDialog = Add(new FsmExportDialog(ui, fileTitle));
+        _exportDialog.OnSave += (sceneName, fsmKey, saveName) => ConfirmSave(editManager, logger, sceneName, fsmKey, saveName);
+        _exportDialog.OnCopyJson += fsmKey => CopyActiveEditsToClipboard(editManager, logger, fsmKey, asCSharp: false);
+        _exportDialog.OnCopyCSharp += fsmKey => CopyActiveEditsToClipboard(editManager, logger, fsmKey, asCSharp: true);
 
-        _loadDialog = Add(new FsmLoadDialog(ui, fileTitle));
-        _loadDialog.OnSelected += (sceneName, fsmKey, saveName) => ConfirmLoad(editManager, logger, sceneName, fsmKey, saveName);
+        _importDialog = Add(new FsmImportDialog(ui, fileTitle));
+        _importDialog.OnSelected += (sceneName, fsmKey, saveName) => ConfirmLoad(editManager, logger, sceneName, fsmKey, saveName);
+        _importDialog.OnPaste += fsmKey => ConfirmPaste(editManager, logger, fsmKey);
 
         // Anchored on the Settings title for the same reason the three above are anchored on File: the
         // menu that opens it. Unlike them it clamps itself into this panel's rect on open, the Settings
@@ -339,33 +343,57 @@ internal sealed class FsmRightPanel : CanvasPanel
     // from the FSM's own scene (active.Component.gameObject.scene.name), not the globally-active
     // scene, matching how FsmSaveDataStore/FsmDrilldownHierarchy already key by gameObject.scene.name.
     // Neither one persists/loads anything itself - each just opens the corresponding popup
-    // (FsmSaveDialog's text field, FsmLoadDialog's row list), which raises OnConfirm/OnSelected once
+    // (FsmExportDialog's text field, FsmImportDialog's row list), which raises OnSave/OnSelected once
     // the user actually picks a name - see ConfirmSave/ConfirmLoad below.
-    private void OpenSaveDialog(FsmTabManager tabManager, IFsmLog logger)
+    private void OpenExportDialog(FsmTabManager tabManager, IFsmLog logger)
     {
         FsmTabState? active = tabManager.GetActive();
         if (active?.Component == null)
         {
-            logger.LogInfo("[FsmMaster] Save: no active tab.");
+            logger.LogInfo("[FsmMaster] Export: no active tab.");
             return;
         }
 
         string sceneName = FsmSceneNaming.GetSafeSceneName(() => active.Component.gameObject.scene.name, logger);
         string defaultName = FsmSaveDataStore.GetLastChosenSaveName(sceneName, active.FsmKey) ?? "";
-        _saveDialog.Show(sceneName, active.FsmKey, defaultName);
+        _exportDialog.Show(sceneName, active.FsmKey, defaultName);
     }
 
-    private void OpenLoadDialog(FsmTabManager tabManager, IFsmLog logger)
+    private void OpenImportDialog(FsmTabManager tabManager, IFsmLog logger)
     {
         FsmTabState? active = tabManager.GetActive();
         if (active?.Component == null)
         {
-            logger.LogInfo("[FsmMaster] Load: no active tab.");
+            logger.LogInfo("[FsmMaster] Import: no active tab.");
             return;
         }
 
         string sceneName = FsmSceneNaming.GetSafeSceneName(() => active.Component.gameObject.scene.name, logger);
-        _loadDialog.Show(sceneName, active.FsmKey);
+        _importDialog.Show(sceneName, active.FsmKey);
+    }
+
+    // Export dialog's Copy As JSON/C# buttons: puts fsmKey's current edit set straight on the system
+    // clipboard, no save-slot name needed - for pasting a repro into a bug report or, for the C# form,
+    // baking a preset straight into a loader's own source (see FsmCSharpExporter). fsmKey comes from
+    // whichever tab was active when the dialog opened (see OpenExportDialog/FsmExportDialog.Show), not
+    // re-resolved against the currently active tab - the dialog can outlive a tab switch while it's open.
+    // Reuses FsmEditManager.GetActiveEditSet the same way ConfirmSave does, rather than requiring the FSM
+    // to still be live - an already-open tab's edits should stay exportable even if its GameObject went
+    // away this session.
+    private void CopyActiveEditsToClipboard(FsmEditManager editManager, IFsmLog logger, string fsmKey, bool asCSharp)
+    {
+        FsmEditSet editSet = editManager.GetActiveEditSet(fsmKey) ?? new FsmEditSet { FsmKey = fsmKey };
+        if (editSet.IsEmpty)
+        {
+            logger.LogInfo($"[FsmMaster] Copy Edits: '{fsmKey}' has no edits to export.");
+            ShowStatus("No Edits To Copy", _ui.ErrorColor);
+            return;
+        }
+
+        string text = asCSharp ? FsmCSharpExporter.ToCSharp(editSet) : FsmSaveDataStore.ToJson(editSet);
+        GUIUtility.systemCopyBuffer = text;
+        logger.LogInfo($"[FsmMaster] Copied edits for '{fsmKey}' as {(asCSharp ? "C#" : "JSON")}:\n{text}");
+        ShowStatus(asCSharp ? "Copied As C#" : "Copied As JSON", _ui.SuccessColor);
     }
 
     // Saves the active edit set for fsmKey under the user-chosen name and remembers it as the
@@ -425,6 +453,44 @@ internal sealed class FsmRightPanel : CanvasPanel
         {
             logger.LogError($"[FsmMaster] Load failed for '{saveName}' ('{fsmKey}' in scene '{sceneName}') at '{filePath}': {ex}");
             ShowStatus("Load Failed", _ui.ErrorColor);
+        }
+    }
+
+    // Import dialog's Paste From Clipboard button - the counterpart to CopyActiveEditsToClipboard's JSON
+    // form. The clipboard's own FsmKey (whatever FSM it was originally copied from) is deliberately
+    // overwritten with fsmKey rather than trusted: pasting is a "apply this to the tab I have open right
+    // now" gesture, not a "route to whichever FSM the JSON happens to name" one, and a mismatched FsmKey
+    // would otherwise leave ApplyEditSet's live-instance lookup finding nothing.
+    private void ConfirmPaste(FsmEditManager editManager, IFsmLog logger, string fsmKey)
+    {
+        // Trim-then-IsNullOrEmpty rather than IsNullOrWhiteSpace - not available on net35 (see CLAUDE.md's
+        // net35-safe-idioms rule), and this file builds against it even though only the HK loaders that
+        // still target net35 actually run it.
+        string clipboard = (GUIUtility.systemCopyBuffer ?? "").Trim();
+        FsmEditSet? editSet = string.IsNullOrEmpty(clipboard) ? null : FsmSaveDataStore.FromJson(clipboard);
+        if (editSet == null)
+        {
+            logger.LogInfo($"[FsmMaster] Paste: clipboard did not contain a valid edit set for '{fsmKey}'.");
+            ShowStatus("Paste Failed", _ui.ErrorColor);
+            return;
+        }
+
+        editSet.FsmKey = fsmKey;
+
+        try
+        {
+            editManager.ApplyEditSet(editSet);
+
+            // Same reasoning as ConfirmLoad's own call - a structural edit only shows up once the rows
+            // are rebuilt, and nothing about the panel's own selection changed to force one.
+            ActiveStatePanel.RebuildAfterExternalEdit();
+            logger.LogInfo($"[FsmMaster] Pasted edit set for '{fsmKey}' from clipboard.");
+            ShowStatus("Edits Pasted", _ui.SuccessColor);
+        }
+        catch (Exception ex)
+        {
+            logger.LogError($"[FsmMaster] Paste failed for '{fsmKey}': {ex}");
+            ShowStatus("Paste Failed", _ui.ErrorColor);
         }
     }
 
@@ -524,6 +590,31 @@ internal sealed class FsmRightPanel : CanvasPanel
         ActiveStatePanel.ClearSequencerBlocks(active.FsmKey);
         logger.LogInfo($"[FsmMaster] Reset all edits for '{active.FsmKey}'.");
         ShowStatus("Edits Reset", _ui.SuccessColor);
+    }
+
+    // Puts every node dragged on the active tab's graph back where the FSM authored it, leaving every
+    // other edit in place - the counterpart to Reset above for the one edit kind that changes nothing
+    // about how the FSM behaves. Reported as "nothing to do" rather than silently succeeding on a graph
+    // that was never rearranged, matching the shape the export dialog's copy buttons use on an empty
+    // edit set.
+    private void ResetActiveLayout(FsmTabManager tabManager, FsmEditManager editManager, IFsmLog logger)
+    {
+        FsmTabState? active = tabManager.GetActive();
+        if (active == null)
+        {
+            logger.LogInfo("[FsmMaster] Reset Layout: no active tab.");
+            return;
+        }
+
+        if (!editManager.HasMovedStates(active.FsmKey))
+        {
+            ShowStatus("Layout Unchanged", _ui.WarningColor);
+            return;
+        }
+
+        editManager.ResetLayout(active.FsmKey);
+        logger.LogInfo($"[FsmMaster] Reset graph layout for '{active.FsmKey}'.");
+        ShowStatus("Layout Reset", _ui.SuccessColor);
     }
 
     // A menu-bar title: flat and transparent at rest, tinted while its menu is open (Toggled, synced in

@@ -3,6 +3,7 @@
 // Modifications Copyright (c) 2026 ConstructiveCynicism. Modified since 2026-07-20.
 using System;
 using HutongGames.PlayMaker;
+using UnityEngine;
 
 namespace FsmMaster;
 
@@ -35,6 +36,96 @@ internal static class PlayMakerFsmOps
         }
 
         return state;
+    }
+
+    // ---- States ----
+
+    // Height is layout metadata the graph never reads back (node height is content-driven), so this is
+    // only ever what PlayMaker's own editor would show; the width, by contrast, is what the graph draws a
+    // new node at, so it's taken from whatever this FSM's own states were authored with rather than fixed
+    // here - a node the same width as its neighbours reads as part of the same graph.
+    private const float NewStateHeight = 40f;
+    private const float FallbackStateWidth = 100f;
+
+    // Declares a brand-new, completely empty state on this Fsm: no actions, no transitions, nothing
+    // pointing at it. Everything that makes it do something is layered on afterwards through the ordinary
+    // action/transition edits.
+    //
+    // Actions is assigned explicitly rather than left for the lazy getter to fill: reading FsmState.Actions
+    // with no array set deserializes the state's ActionData against the live Fsm, and while a fresh
+    // ActionData holds nothing to deserialize, going through that path at all makes an empty state's
+    // behaviour depend on PlayMaker's own load routine for no gain. Set here it never runs.
+    public static FsmState AddState(this Fsm fsm, string stateName, float x, float y)
+    {
+        var state = new FsmState(fsm)
+        {
+            Name = stateName,
+            Actions = new FsmStateAction[0],
+            Transitions = new FsmTransition[0],
+            Position = new Rect(x, y, AuthoredStateWidth(fsm), NewStateHeight),
+        };
+
+        fsm.States = AppendToArray(fsm.States, state);
+        return state;
+    }
+
+    // The counterpart to AddState - only ever called for a state that call actually created, since a state
+    // the FSM shipped with has no way back once its actions and transitions are gone.
+    //
+    // Any transition still naming this state is left holding a name that resolves to nothing, which is what
+    // an unreachable destination already looks like to PlayMaker (Fsm.DoTransition treats it as "not
+    // handled" and carries on). The generation with a cached destination reference has to be told, though:
+    // that reference would otherwise keep the removed state reachable, and switching into a state the FSM
+    // no longer lists is a far worse outcome than a dead transition.
+    public static bool RemoveState(this Fsm fsm, string stateName)
+    {
+        FsmState? state = fsm.GetState(stateName);
+        if (state == null)
+        {
+            return false;
+        }
+
+        fsm.States = RemoveFromArray(fsm.States, s => s.Name == stateName);
+        UnlinkTransitionsTo(fsm, stateName);
+        return true;
+    }
+
+    private static void UnlinkTransitionsTo(Fsm fsm, string stateName)
+    {
+    #if !NET35
+        foreach (FsmTransition transition in fsm.GlobalTransitions)
+        {
+            if (transition.ToState == stateName)
+            {
+                transition.ToFsmState = null;
+            }
+        }
+
+        foreach (FsmState state in fsm.States)
+        {
+            foreach (FsmTransition transition in state.Transitions)
+            {
+                if (transition.ToState == stateName)
+                {
+                    transition.ToFsmState = null;
+                }
+            }
+        }
+    #endif
+    }
+
+    private static float AuthoredStateWidth(Fsm fsm)
+    {
+        foreach (FsmState state in fsm.States)
+        {
+            float width = state.Position.width;
+            if (width > 0f)
+            {
+                return width;
+            }
+        }
+
+        return FallbackStateWidth;
     }
 
     public static FsmTransition? GetTransition(this FsmState state, string eventName)

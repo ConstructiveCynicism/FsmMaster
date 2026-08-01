@@ -78,7 +78,10 @@ internal static class FsmScenePicker
         {
             // Same guard FsmDrilldownHierarchy.Build carries: a snapshot can outlive some of the
             // components in it (Unity fake-null), and reaching .gameObject on one of those throws.
-            if (fsm.Component != null)
+            // Prefab templates are skipped throughout this class: nothing outside a loaded scene is
+            // drawn on screen, so projecting one can only cost time and produce a candidate that can
+            // never be aimed at.
+            if (fsm.Component != null && !fsm.IsPrefab)
             {
                 fsmOwnerIds.Add(fsm.Component.gameObject.GetInstanceID());
             }
@@ -90,7 +93,7 @@ internal static class FsmScenePicker
         for (int i = 0; i < snapshot.Fsms.Count; i++)
         {
             FsmIdentityInfo fsm = snapshot.Fsms[i];
-            if (fsm.Component == null)
+            if (fsm.Component == null || fsm.IsPrefab)
             {
                 continue;
             }

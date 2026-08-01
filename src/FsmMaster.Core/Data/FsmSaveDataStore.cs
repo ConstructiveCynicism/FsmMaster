@@ -124,9 +124,32 @@ internal static class FsmSaveDataStore
             Directory.CreateDirectory(fsmDirectory);
         }
 
-        string json = JsonUtility.ToJson(ToWire(edits), prettyPrint: true);
+        string json = ToJson(edits);
         File.WriteAllText(GetFilePath(sceneName, edits.FsmKey, saveName), json);
         return json;
+    }
+
+    // Same wire shape Save() writes to disk, without touching the filesystem - the Export Edit Set
+    // dialog's "Copy Edit Set To JSON" button (see FsmRightPanel.CopyActiveEditsToClipboard), which puts
+    // this directly on the clipboard instead of under a named save slot.
+    public static string ToJson(FsmEditSet edits) => JsonUtility.ToJson(ToWire(edits), prettyPrint: true);
+
+    // The other direction of ToJson above - the Import Edit Set dialog's "Paste Edit Set From Clipboard"
+    // button (see FsmRightPanel.ConfirmPaste). Returns null on anything JsonUtility can't parse into the
+    // expected wire shape (e.g. clipboard text that isn't this format at all) rather than throwing, so
+    // the caller can show a plain "paste failed" status instead of an unhandled exception reaching the
+    // UI event dispatch - JsonUtility itself throws ArgumentException on malformed JSON.
+    public static FsmEditSet? FromJson(string json)
+    {
+        try
+        {
+            FsmEditSetWire? wire = JsonUtility.FromJson<FsmEditSetWire>(json);
+            return wire == null ? null : FromWire(wire);
+        }
+        catch (ArgumentException)
+        {
+            return null;
+        }
     }
 
     // Deletes every named save for one FsmKey in a scene, plus its remembered last-chosen entry (used by
@@ -267,6 +290,8 @@ internal static class FsmSaveDataStore
         public List<string> ActionReorders = new();
         public List<string> ActionStructureOps = new();
         public List<string> DisabledStates = new();
+        public List<string> StateAdditions = new();
+        public List<string> StatePositions = new();
         public List<string> TransitionRetargets = new();
         public List<string> StateTransitionAdditions = new();
         public List<string> EventAdditions = new();
@@ -373,6 +398,26 @@ internal static class FsmSaveDataStore
         }
 
         wire.DisabledStates.AddRange(edits.DisabledStates);
+
+        // "R" for the same reason the node positions below use it - where a state was created is a cursor
+        // position, not a round number.
+        foreach (StateAddition addition in edits.StateAdditions)
+        {
+            wire.StateAdditions.Add(JoinPairs(
+                "state", addition.StateName,
+                "x", addition.X.ToString("R", CultureInfo.InvariantCulture),
+                "y", addition.Y.ToString("R", CultureInfo.InvariantCulture)));
+        }
+
+        // "R" rather than the default ToString: a node position dragged by hand is rarely a round number,
+        // and the default format would quietly round the layout a little further on every save/load cycle.
+        foreach (StatePositionOverride p in edits.StatePositions)
+        {
+            wire.StatePositions.Add(JoinPairs(
+                "state", p.StateName,
+                "x", p.X.ToString("R", CultureInfo.InvariantCulture),
+                "y", p.Y.ToString("R", CultureInfo.InvariantCulture)));
+        }
 
         foreach (TransitionRetarget t in edits.TransitionRetargets)
         {
@@ -521,6 +566,32 @@ internal static class FsmSaveDataStore
         }
 
         edits.DisabledStates.AddRange(wire.DisabledStates);
+
+        // Missing list entirely = a file saved before states could be created; JsonUtility gives back the
+        // field's own empty default in that case, so no version check is needed here.
+        foreach (string s in wire.StateAdditions)
+        {
+            Dictionary<string, string> p = SplitPairs(s);
+            edits.StateAdditions.Add(new StateAddition
+            {
+                StateName = p["state"],
+                X = float.Parse(p["x"], CultureInfo.InvariantCulture),
+                Y = float.Parse(p["y"], CultureInfo.InvariantCulture),
+            });
+        }
+
+        // Missing list entirely = a file saved before states could be moved; JsonUtility gives back the
+        // field's own empty default in that case, so no version check is needed here.
+        foreach (string s in wire.StatePositions)
+        {
+            Dictionary<string, string> p = SplitPairs(s);
+            edits.StatePositions.Add(new StatePositionOverride
+            {
+                StateName = p["state"],
+                X = float.Parse(p["x"], CultureInfo.InvariantCulture),
+                Y = float.Parse(p["y"], CultureInfo.InvariantCulture),
+            });
+        }
 
         foreach (string s in wire.TransitionRetargets)
         {

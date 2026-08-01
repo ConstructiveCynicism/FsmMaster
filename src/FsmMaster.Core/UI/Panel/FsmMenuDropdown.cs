@@ -9,7 +9,7 @@ namespace FsmMaster;
 // One drop-down list of rows hung under a menu-bar title button - File/Edit/View/Settings, see
 // FsmRightPanel's own menu bar. Rows are declared once at construction and never rebuilt, so opening a
 // menu allocates nothing; the show/hide contract (an anchor button, raw-Input outside-click polling,
-// SetAsLastSibling on reveal) deliberately matches FsmSaveDialog/FsmLoadDialog/FsmOpenDropdown rather
+// SetAsLastSibling on reveal) deliberately matches FsmExportDialog/FsmImportDialog/FsmOpenDropdown rather
 // than introducing a second popup convention alongside them.
 //
 // A row is a full-width transparent CanvasButton with an empty label, plus a separate CanvasText for

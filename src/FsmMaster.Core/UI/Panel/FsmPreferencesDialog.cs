@@ -7,7 +7,7 @@ namespace FsmMaster;
 
 // The Settings menu's Preferences popup - an in-game editor for the graph-rendering detail settings
 // behind IFsmGraphPerformanceConfig plus the mod's keybinds, anchored below the Settings title the same
-// way FsmSaveDialog and FsmLoadDialog anchor below theirs, and following the same show/hide/
+// way FsmExportDialog and FsmImportDialog anchor below theirs, and following the same show/hide/
 // outside-click contract.
 //
 // These settings are the ones with no in-game home on most of the targets FsmMaster ships to: only the

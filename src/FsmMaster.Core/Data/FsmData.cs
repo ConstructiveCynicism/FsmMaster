@@ -24,6 +24,16 @@ internal sealed class FsmIdentityInfo
     public PlayMakerFSM Component { get; set; } = null!;
     public string FsmName { get; set; } = "";
     public string GameObjectName { get; set; } = "";
+
+    // Which group this FSM is listed under in the Open dropdown - the owning object's scene, or one of
+    // the pseudo-scene buckets FsmGameObjectPath declares. Decided here rather than by the UI, which
+    // can't reach the PlayMaker state the prefab/preprocessed distinction is made from.
+    public string SceneBucket { get; set; } = "";
+
+    // Whether this FSM lives on a prefab template rather than on an object placed in a loaded scene:
+    // inspectable, but not on screen and not something edits are applied to (see
+    // FsmIdentity.CollectLiveInstances).
+    public bool IsPrefab { get; set; }
 }
 
 // Full reflected snapshot of one FSM's states/actions/transitions, collected on demand for whichever
