@@ -76,6 +76,7 @@ internal static class PlayMakerFsmOps
         state.Transitions = AppendToArray(state.Transitions, new FsmTransition
         {
             ToState = toState,
+            ToFsmState = fsm.GetState(toState),
             FsmEvent = fsmEvent,
         });
 
@@ -92,6 +93,7 @@ internal static class PlayMakerFsmOps
         fsm.GlobalTransitions = AppendToArray(fsm.GlobalTransitions, new FsmTransition
         {
             ToState = toState,
+            ToFsmState = fsm.GetState(toState),
             FsmEvent = fsmEvent,
         });
 
@@ -107,6 +109,7 @@ internal static class PlayMakerFsmOps
         }
 
         transition.ToState = toState;
+        transition.ToFsmState = fsm.GetState(toState);
         return true;
     }
 
@@ -119,6 +122,7 @@ internal static class PlayMakerFsmOps
         }
 
         transition.ToState = toState;
+        transition.ToFsmState = fsm.GetState(toState);
         return true;
     }
 
