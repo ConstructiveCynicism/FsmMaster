@@ -52,7 +52,7 @@
 
     <!-- Same debug-symbol path trimming FsmMaster.Core applies to its own Release build, since Core's
          source is compiled here too. -->
-    <PathMap Condition="'$(Configuration)' == 'Release'">$(MSBuildProjectDirectory)/../FsmMaster.Core=/;$(MSBuildProjectDirectory)=/</PathMap>
+    <PathMap Condition="'$(Configuration)' == 'Release'">$([MSBuild]::NormalizeDirectory('$(MSBuildProjectDirectory)', '..', 'FsmMaster.Core'))=/,$(MSBuildProjectDirectory)=/</PathMap>
 
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <RepositoryUrl>https://github.com/ConstructiveCynicism/FsmMaster</RepositoryUrl>
