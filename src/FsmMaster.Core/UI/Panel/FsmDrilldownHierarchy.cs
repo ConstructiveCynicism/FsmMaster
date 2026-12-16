@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: EUPL-1.2
 using System.Collections.Generic;
 using UnityEngine;
-using UnityEngine.SceneManagement;
 
 namespace FsmMaster;
 
@@ -15,6 +14,21 @@ internal static class FsmDrilldownHierarchy
         var scenesByName = new Dictionary<string, SceneGroup>();
         var objectsByScene = new Dictionary<string, Dictionary<int, ObjectGroup>>();
 
+        // How many live, placed objects share each FsmKey - what tells the Open dropdown an FSM has
+        // duplicates worth offering a this-copy-only row for (see FsmIdentity's instance keys). Templates
+        // and prefabs are left out: an edit never reaches them, so they are never what the row is about.
+        var liveCopiesByKey = new Dictionary<string, int>();
+        foreach (FsmIdentityInfo fsm in snapshot.Fsms)
+        {
+            if (fsm.IsPrefab || fsm.Template != null || fsm.Component == null)
+            {
+                continue;
+            }
+
+            liveCopiesByKey.TryGetValue(fsm.FsmKey, out int count);
+            liveCopiesByKey[fsm.FsmKey] = count + 1;
+        }
+
         for (int i = 0; i < snapshot.Fsms.Count; i++)
         {
             FsmIdentityInfo fsm = snapshot.Fsms[i];
@@ -23,37 +37,37 @@ internal static class FsmDrilldownHierarchy
             // rebuilt from a stale FsmSnapshot mid scene-transition, before RefreshSnapshot has
             // replaced it with a freshly-collected one - accessing .gameObject on it throws
             // NullReferenceException (see the identical guard in FsmGraphOverlay.ResolveFsmInfo).
-            if (fsm.Component == null)
+            // A template asset has no component by construction and is grouped by its own instance ID
+            // instead - it lands in a bucket of its own (see FsmGameObjectPath.TemplateBucket), so its ID
+            // can't collide with a GameObject's within a group.
+            int instanceId;
+            if (fsm.Template != null)
+            {
+                instanceId = fsm.Template.GetInstanceID();
+            }
+            else if (fsm.Component == null)
             {
                 continue;
             }
+            else
+            {
+                instanceId = fsm.Component.gameObject.GetInstanceID();
+            }
 
-            GameObject gameObject = fsm.Component.gameObject;
-
-            // Three cases, bucketed under readable pseudo-scene names rather than an empty-string scene
-            // entry in the Open dropdown's scene list:
+            // Five cases, bucketed under readable pseudo-scene names rather than an empty-string scene
+            // entry in the Open dropdown's scene list - all decided by FsmDataCollector.CollectSnapshot,
+            // since telling the last two apart needs PlayMaker state this layer can't reach:
             //  - a real, named, valid scene: used as-is.
             //  - a valid scene with no name (the normal shape of Unity's own DontDestroyOnLoad pseudo-
             //    scene on most platforms): "DontDestroyOnLoad".
-            //  - no valid scene at all - only reachable via FsmMasterDriver.FindAllPlayMakerFsms' own
-            //    Fsm.Preprocessed fallback (see that method's comment: on hk1221, hundreds of genuinely
-            //    live, persistent objects - charm-slot and Hunter's Journal UI templates, confirmed via
-            //    FsmActivatedPatch diagnostic logging - report an invalid scene despite having already
-            //    run Awake()/Preprocess() for real): "Preprocessed".
-            Scene scene = gameObject.scene;
-            string sceneName;
-            if (scene.IsValid() && !string.IsNullOrEmpty(scene.name))
-            {
-                sceneName = scene.name;
-            }
-            else if (scene.IsValid())
-            {
-                sceneName = "DontDestroyOnLoad";
-            }
-            else
-            {
-                sceneName = "Preprocessed";
-            }
+            //  - no valid scene, but already preprocessed: "Preprocessed". Hundreds of genuinely live,
+            //    persistent objects on these engine generations (charm-slot and Hunter's Journal UI
+            //    templates, for instance) report an invalid scene despite having run Awake() for real.
+            //  - no valid scene and never preprocessed: "Prefabs" - a template held in memory, listed so
+            //    an FSM can be read (and its layout arranged) without a copy of it being in the room.
+            //  - no object at all: "Templates" - an FSM template asset, which is authored FSM data with
+            //    no owning object anywhere, read-only for the same reason.
+            string sceneName = fsm.SceneBucket;
 
             if (!scenesByName.TryGetValue(sceneName, out SceneGroup? sceneGroup))
             {
@@ -63,7 +77,6 @@ internal static class FsmDrilldownHierarchy
             }
 
             Dictionary<int, ObjectGroup> objectsById = objectsByScene[sceneName];
-            int instanceId = gameObject.GetInstanceID();
             if (!objectsById.TryGetValue(instanceId, out ObjectGroup? objectGroup))
             {
                 objectGroup = new ObjectGroup { InstanceId = instanceId, Label = fsm.GameObjectName };
@@ -73,6 +86,7 @@ internal static class FsmDrilldownHierarchy
 
             objectGroup.FsmIndices.Add(i);
             objectGroup.FsmLabels.Add(fsm.FsmName);
+            objectGroup.FsmLiveCopies.Add(!fsm.IsPrefab && liveCopiesByKey.TryGetValue(fsm.FsmKey, out int copies) ? copies : 1);
         }
 
         var sceneGroups = new List<SceneGroup>(scenesByName.Values);
@@ -96,14 +110,17 @@ internal static class FsmDrilldownHierarchy
 
                 var sortedIndices = new List<int>(order.Count);
                 var sortedLabels = new List<string>(order.Count);
+                var sortedCopies = new List<int>(order.Count);
                 foreach (int i in order)
                 {
                     sortedIndices.Add(objectGroup.FsmIndices[i]);
                     sortedLabels.Add(objectGroup.FsmLabels[i]);
+                    sortedCopies.Add(objectGroup.FsmLiveCopies[i]);
                 }
 
                 objectGroup.FsmIndices = sortedIndices;
                 objectGroup.FsmLabels = sortedLabels;
+                objectGroup.FsmLiveCopies = sortedCopies;
             }
         }
 
@@ -127,4 +144,7 @@ internal sealed class ObjectGroup
     public string Label = "";
     public List<int> FsmIndices = new();
     public List<string> FsmLabels = new();
+
+    // Parallel to the two above: how many live objects share that FSM's key, 1 when this is the only one.
+    public List<int> FsmLiveCopies = new();
 }

@@ -1,5 +1,6 @@
-// SPDX-License-Identifier: EUPL-1.2
-﻿using System.Collections.Generic;
+﻿// SPDX-License-Identifier: EUPL-1.2
+﻿using System.Collections;
+using System.Collections.Generic;
 using HutongGames.PlayMaker;
 using UnityEngine;
 using UnityEngine.EventSystems;
@@ -36,6 +37,14 @@ internal sealed class FsmGraphOverlay
     private const float MinNodeWidth = 60f;
     private const float TitleBarHeight = 16f;
     private const float TransitionRowHeight = 16f;
+    // The hollow marker that stands in for the arrow a row with no target hasn't got (see
+    // TransitionRow.HasTarget): a small ring at the row's trailing edge, sized and inset in the same
+    // world-ish units as the row itself so it scales with zoom exactly like the box around it. Kept inside
+    // the row rather than dangling outside the node, so it can never be mistaken for a line to a neighbour
+    // and needs no space reserved between nodes the FSM's own authored layout didn't leave.
+    private const float UncoveredEventMarkerSize = 7f;
+    private const float UncoveredEventMarkerInset = 8f;
+
     private const float GlobalPseudoNodeHeight = 22f;
     private const float GlobalPseudoNodeGap = 10f;
     private const float GlobalPseudoNodeOffset = 40f;
@@ -45,6 +54,12 @@ internal sealed class FsmGraphOverlay
     private const float NodeBorderThickness = 2f;
     private const float NodeActiveOutlineThickness = 3f;
     private const float NodeSelectedOutlineThickness = 3f;
+
+    // Extra band width on the selection ring around a searched event's own pseudo-node, past the ring a
+    // selected state gets - the pseudo-node is a short, wide box rather than a full node, and needs the
+    // slightly heavier outline to read as selected at the same glance. Matched states themselves carry
+    // no ring at all; they pulse their whole body instead (see GatherNodeChrome).
+    private const float NodeSearchOutlineThickness = 3f;
     private const float BezierControlOffset = 40f;
     private const float BezierTargetSegmentLength = 14f;
     private const int MinBezierSegments = 6;
@@ -74,6 +89,24 @@ internal sealed class FsmGraphOverlay
 
     // Action-zone/drag-to-rebind tuning - fixed screen pixels, not scaled by zoom (see
     // TryHitTestTransitionLine's own comment on why click-precision tolerances stay fixed).
+    // How long the cross-scene event search may run per frame before suspending itself until the next one
+    // (see RunEventSearch). Deliberately a fraction of a 60fps frame's 16.7ms: the search's per-FSM cost
+    // is the full reflection walk in FsmDataCollector.CollectFsmInfo for every FSM in the room that isn't
+    // already cached, which in a busy scene is far more than one frame's worth of work, and the graph is
+    // still being drawn and interacted with while it runs.
+    private const float EventSearchFrameBudgetSeconds = 0.002f;
+
+    // One shared pulse period for everything the event search animates, so a matched state's body, the
+    // tab strip's attention pulse and the empty-search flash all breathe at the same rate and read as
+    // one feature rather than three unrelated animations. Slow on purpose: these mark things the player
+    // is reading, and anything faster reads as an alarm rather than as a highlight.
+    //
+    // The empty-search flash is the only finite one - NoResultBlinkCount pulses on the pseudo-node, then
+    // done, because it answers something the player just did rather than marking anything that persists.
+    // A red flash left running on a node they are looking straight at reads as a stuck error state.
+    internal const float SearchPulsePeriodSeconds = 0.9f;
+    private const int NoResultBlinkCount = 3;
+
     private const float TransitionLineHitTolerance = 6f;
     private const float DragStartThreshold = 4f;
     private const double DoubleClickWindowSeconds = 0.35;
@@ -87,6 +120,14 @@ internal sealed class FsmGraphOverlay
     private readonly IFsmGraphColorConfig _colors;
     private readonly IFsmGraphPerformanceConfig _performance;
 
+    // Per-frame memory sampler, created lazily the first time diagnostics are on and torn down in
+    // Shutdown. Driven from here rather than from each loader's own Update so all five targets get it
+    // without any per-loader wiring. Null whenever diagnostics are off or the log file could not be
+    // opened - see _leakProfilerAttempted, which stops a failed open being retried every frame.
+    private LeakProfiler? _leakProfiler;
+    private bool _leakProfilerAttempted;
+    private bool _leakProfilerLastUiOpen;
+
     // Unlit, vertex-colored built-in shader shared by every GL batch this overlay draws (transition
     // lines and node chrome alike) instead of one GUI.DrawTexture call per line segment/rounded-rect
     // piece - ships with every Unity player, so this is not a new asset or package dependency.
@@ -96,14 +137,21 @@ internal sealed class FsmGraphOverlay
     private bool _glMaterialFailed;
 
     private Font? _dynamicFont;
-    private GUIStyle? _titleStyle;
-    private GUIStyle? _eventStyle;
-    private GUIStyle? _globalEventStyle;
-    private float _textStyleBuiltForZoom = -1f;
+    private bool _dynamicFontOwned;
+
+    // Bumped by Font.textureRebuilt. A dynamic font repacks its atlas whenever it is asked for glyphs
+    // that do not fit, which moves every glyph already in it - so every UV read before the repack is
+    // stale and the label mesh has to be regathered. Part of the label cache key for exactly that.
+    private int _fontTextureVersion;
     private GUIStyle? _editIndicatorStyle;
 
     private bool _isVisible;
-    private bool _selectionUiVisible = true;
+
+    // The minimal-view state lives on FsmViewOptions rather than in a field here because the View
+    // menu's own Panels > Main Panel row is the same switch as the toggle-minimal-view hotkey below -
+    // see FsmViewOptions' own comment on why that's one flag and not two.
+    private readonly FsmViewOptions _viewOptions;
+
     private FsmSnapshot? _snapshot;
 
     // Lazily-collected full FsmInfo (the reflection-heavy state/action/field walk - see
@@ -123,6 +171,10 @@ internal sealed class FsmGraphOverlay
     // long as that tab stayed open, instead of failing fast after the first miss.
     private readonly HashSet<string> _notFoundThisScene = new();
 
+    // Last FsmEditManager.StateStructureGeneration the two caches above were known to agree with - see
+    // ResolveFsmInfo, which drops both whenever it has moved.
+    private int _stateStructureGeneration;
+
     // Working copy of whichever tab is currently active - synced in from FsmTabState at the top of
     // OnGUI and back out at the bottom (see OnGUI), rather than threading an FsmTabState parameter
     // through every one of the ~20 call sites below that read pan/zoom while drawing the graph (GL
@@ -130,8 +182,52 @@ internal sealed class FsmGraphOverlay
     // existing, already-tuned rendering code unchanged while still giving each tab its own persisted
     // pan/zoom/selected-state across switches - the observable behavior the tab system needs.
     private string? _selectedStateName;
+
+    // The active tab's own FsmTabState.SelectedStateNames - the whole selected group, primary included -
+    // held by reference for the duration of a DrawGraph call, the same way _visitedSearchMatches is, so
+    // there's no write-back step for it. _selectedStateName above stays the group's primary: a group is
+    // what gets moved/disabled/deleted together, while the panel and the selected-transition outline both
+    // describe exactly one state and keep reading that.
+    private HashSet<string> _selectedStateNames = new();
+
     private Vector2 _panWorldCenter;
     private float _zoom = 1f;
+
+    // Synced in from FsmTabState.HighlightedEventName alongside _selectedStateName above (see DrawGraph) -
+    // set by an Events-tab row click (FsmActiveStatePanel.PendingEventHighlightToggle, applied to the tab
+    // by the loader's own Update loop), never mutated from within this class. _searchMatchStateNames is
+    // the per-frame result of resolving it against this tab's own fsm.States - which states currently
+    // pulse in SearchBackgroundColor (see GatherNodeChrome) - recomputed each DrawGraph call rather than
+    // cached, since it's cheap (reuses FsmDataCollector's already-reflected FsmActionInfo.Fields via
+    // FindActionIndexForEvent, no new reflection) and only runs at all while a search is active.
+    private string? _highlightedEventName;
+    private readonly HashSet<string> _searchMatchStateNames = new();
+
+    // The active tab's own FsmTabState.VisitedSearchMatches, held by reference for the duration of a
+    // DrawGraph call so the match list above can filter against it and HandleNodeLeftClick can add to it.
+    private HashSet<string> _visitedSearchMatches = new();
+
+    // Synced in from FsmTabState.NoResultEventName/NoResultBlinkStartTime the same way - set alongside
+    // _highlightedEventName, not instead of it, and drives only the finite SearchNoResultColor flash over
+    // that event's pseudo-node fill (see MarkSearchEmpty and the pseudo-node pass in DrawCachedGraph).
+    private string? _noResultEventName;
+    private float _noResultBlinkStartTime;
+
+    // FsmKey of the FSM whose Events tab (or global pseudo-node) started the current search - the one
+    // every match has to be able to actually deliver the event to, see
+    // FsmEventSenders.FindSendingActionIndex. Single-valued rather than per-tab because there is only
+    // ever one search running: HighlightEventAcrossScene sets the same event on every matching tab at
+    // once. Null once nothing is being searched for, or if that FSM has since been destroyed - which
+    // widens the search back to "anyone who sends this" rather than narrowing it to nothing.
+    private string? _searchOriginFsmKey;
+
+    // The in-flight cross-scene event search, or null when none is running - see RunEventSearch, which
+    // this holds suspended between frames, and StepEventSearch, which advances it from Update. Held as a
+    // plain IEnumerator pumped by hand rather than handed to StartCoroutine: Core has no MonoBehaviour of
+    // its own (and shouldn't grow a loader seam for one), pumping it here keeps the per-frame budget under
+    // this class's control, and cancelling is just dropping the field - no teardown to get wrong on a
+    // ScriptEngine reload.
+    private IEnumerator? _eventSearch;
 
     // Exposed so FsmMasterPlugin can hand the same snapshot to FsmTabManager.RebindAfterRefresh
     // instead of collecting a second, independent one via FsmDataCollector after every
@@ -159,13 +255,53 @@ internal sealed class FsmGraphOverlay
             return null;
         }
 
+        // A state added or deleted since the last look invalidates the whole collection, not one state's
+        // worth of it - every transition, node and picker row is indexed off the state list. Checked here
+        // rather than at each editing call site so it covers the paths the graph isn't driving (Undo/Redo,
+        // Reset, an imported or scene-load-reapplied edit set) as well as its own right-click gesture. Only
+        // the collected DTOs are dropped: the retained layout/mesh caches key off
+        // FsmEditManager.EditGeneration, which every one of those paths bumps too.
+        if (_stateStructureGeneration != _editManager.StateStructureGeneration)
+        {
+            _stateStructureGeneration = _editManager.StateStructureGeneration;
+            _fullInfoCache.Clear();
+            _notFoundThisScene.Clear();
+        }
+
         // Re-checked on every call (not just on the cache-miss path below) so a component destroyed
         // mid-scene, after already being collected and cached once this scene visit, still goes back
         // to returning null the same way the cache-miss path's own identity.Component == null check
         // does - matching this method's original per-call safety before the lazy cache existed.
         if (_fullInfoCache.TryGetValue(fsmKey, out FsmInfo? cached))
         {
-            return cached.Component == null ? null : cached;
+            // A template has no component and never gets one, so the destroyed-component check below
+            // would throw it away on every call - and there is nothing about it that can go stale either,
+            // since nothing initializes or edits a template.
+            if (cached.Template != null)
+            {
+                return cached;
+            }
+
+            if (cached.Component == null)
+            {
+                return null;
+            }
+
+            // A collection made while the FSM was still uninitialized carries no actions at all (see
+            // FsmDataCollector.CollectStateActions), and unlike everything else in an FsmInfo that isn't
+            // a property of the FSM that stays true for the scene visit - the moment its object goes
+            // active, Fsm.InitData() loads the real action arrays. Re-collect once, then cache normally.
+            if (!cached.ActionsUnavailable || !cached.Fsm.Initialized)
+            {
+                SyncActionData(fsmKey, cached);
+                return cached;
+            }
+
+            FsmInfo recollected = FsmDataCollector.CollectFsmInfo(cached.Component);
+            recollected.FsmKey = fsmKey;
+            StampActionData(fsmKey, recollected);
+            _fullInfoCache[fsmKey] = recollected;
+            return recollected;
         }
 
         if (_notFoundThisScene.Contains(fsmKey))
@@ -173,23 +309,108 @@ internal sealed class FsmGraphOverlay
             return null;
         }
 
-        foreach (FsmIdentityInfo identity in _snapshot.Fsms)
+        // Walked back-to-front: two entries can share the same FsmKey when a clone reuses its source
+        // template's GameObject name (TryAddFsm appends the clone after the scene-load scan already
+        // added the template), and the freshly-live clone - not the stale template - is the one whose
+        // state this key's open tab should actually track.
+        //
+        // Prefab templates are passed over on the first walk for the same reason, and only resolved on a
+        // second one: an object placed in a room shares its key with the template it was instantiated
+        // from, and the placed one is always the one worth tracking. A template is still resolvable on
+        // its own, which is what lets its graph be opened when no copy of it exists anywhere.
+        FsmInfo? resolved = ResolveFsmInfoAmong(fsmKey, prefabs: false) ?? ResolveFsmInfoAmong(fsmKey, prefabs: true);
+        if (resolved != null)
         {
-            if (identity.Component == null)
+            return resolved;
+        }
+
+        _notFoundThisScene.Add(fsmKey);
+        return null;
+    }
+
+    // One back-to-front walk of the snapshot for a matching FsmKey, restricted to either the placed
+    // objects or the prefab templates - see ResolveFsmInfo, which runs it once for each.
+    private FsmInfo? ResolveFsmInfoAmong(string fsmKey, bool prefabs)
+    {
+        for (int i = _snapshot!.Fsms.Count - 1; i >= 0; i--)
+        {
+            FsmIdentityInfo identity = _snapshot.Fsms[i];
+            if (identity.IsPrefab != prefabs || !FsmIdentity.Matches(identity, fsmKey))
             {
                 continue;
             }
 
-            if (FsmIdentity.GetFsmKey(identity.Component) == fsmKey)
+            // Templates are collected under IsPrefab, so they only ever come up on the second walk - the
+            // same "resolve a placed object first" ordering prefabs get, for the same reason.
+            if (identity.Template != null)
+            {
+                FsmInfo template = FsmDataCollector.CollectTemplateFsmInfo(identity.Template);
+                StampActionData(fsmKey, template);
+                _fullInfoCache[fsmKey] = template;
+                return template;
+            }
+
+            if (identity.Component != null)
             {
                 FsmInfo full = FsmDataCollector.CollectFsmInfo(identity.Component);
+                // The collector only knows the component's shared key; a tab resolving through an instance
+                // key needs the info to carry *that*, since every edit the panel and graph make reads the
+                // key back off the info. Each requested key has its own cached FsmInfo, so this is safe.
+                full.FsmKey = fsmKey;
+                StampActionData(fsmKey, full);
                 _fullInfoCache[fsmKey] = full;
                 return full;
             }
         }
 
-        _notFoundThisScene.Add(fsmKey);
         return null;
+    }
+
+    // Re-reads the live action array of every state an edit has changed since this collection was last
+    // reconciled. A cached FsmInfo is deliberately kept for a whole scene visit (see above), which is
+    // correct for states, transitions and names - none of those change on their own - but an edit does
+    // change a state's actions, and with them which events the state sends: adding a SendEvent, pointing an
+    // action's event field at a different event, disabling a state (which injects an exit action), or
+    // installing a sequencer all leave this copy describing events the FSM no longer has and missing ones it
+    // does. That is what the graph's own event search reads (see DrawGraph's _searchMatchStateNames and
+    // FindActionIndexForEvent), so without this a state that only started sending the searched event because
+    // of an edit never lit up, and one that stopped sending it kept its ring until the next scene load.
+    //
+    // Done here rather than at each edit site so every consumer of a resolved FsmInfo - this graph, the
+    // cross-scene event search, the right panel - is served by one reconciliation, and only for FSMs
+    // something actually looks at. The whole-FSM gate keeps the per-state probing off the per-frame path
+    // entirely while no action-changing edit has happened.
+    private void SyncActionData(string fsmKey, FsmInfo info)
+    {
+        if (info.ActionDataGeneration == _editManager.ActionDataGeneration)
+        {
+            return;
+        }
+
+        info.ActionDataGeneration = _editManager.ActionDataGeneration;
+        foreach (FsmStateInfo state in info.States)
+        {
+            int revision = _editManager.GetActionDataRevision(fsmKey, state.Name);
+            if (revision == state.ActionDataRevision)
+            {
+                continue;
+            }
+
+            state.ActionDataRevision = revision;
+            FsmDataCollector.RefreshStateActions(state);
+        }
+    }
+
+    // The freshly-collected counterpart to SyncActionData: a collection made just now already reflects every
+    // edit applied so far, so this only records which revisions it matched. Without it, the first resolve
+    // after any action-changing edit would re-read every edited state's actions it had just collected.
+    private void StampActionData(string fsmKey, FsmInfo info)
+    {
+        info.ActionDataGeneration = _editManager.ActionDataGeneration;
+        foreach (FsmStateInfo state in info.States)
+        {
+            state.ActionDataRevision = _editManager.GetActionDataRevision(fsmKey, state.Name);
+        }
     }
 
     // Hook-based (not polled) tracking of which states each visible FSM has actually entered - see its
@@ -233,6 +454,14 @@ internal sealed class FsmGraphOverlay
         // scene load) that none of the four fields above would otherwise notice, since none of
         // pan/zoom/component/canvasRect necessarily changed.
         public int LayoutCacheEditGeneration = -1;
+
+        // The exact FsmInfo instance the layout was built from. The component reference above stays the
+        // same across a re-collection of the same live FSM, and a row's content now depends on collected
+        // action data (the named-event rows), not just on states and transitions - so a re-collect that
+        // replaces the instance has to rebuild, most concretely the one ResolveFsmInfo does the first time
+        // an FSM's object activates and its actions become readable at all. An in-place refresh of an
+        // existing instance's actions is instead always accompanied by an edit-generation bump above.
+        public FsmInfo? LayoutCacheInfo;
 
         // Reused per-Repaint scratch buffer of (already-tessellated polyline, color, base thickness,
         // arrowhead length, outline margin) entries - filled while walking pseudo-nodes/edges (which
@@ -314,6 +543,28 @@ internal sealed class FsmGraphOverlay
         public Rect ChromeCacheVisibleRect;
         public GraphBoxStyle ChromeCacheBoxStyle;
         public int ChromeCacheConfigGeneration = -1;
+
+        // Retained text geometry, mirroring the chrome mesh above: one textured quad per glyph of every
+        // visible state name and transition row, built from the dynamic font's atlas. This replaces a
+        // per-Repaint GUI.Label per label, which measured at ~11 KB of managed allocation and ~78% of
+        // graph frame time - IMGUI reallocates on every draw call and immediate mode gives no way to
+        // skip redrawing text that has not changed, whereas this mesh is rebuilt only when its inputs
+        // actually differ and is otherwise redrawn as-is.
+        public readonly List<(Vector2 Position, Vector2 Uv, Color Color)> LabelVertexBuffer = new();
+        public Mesh? LabelMesh;
+        public int LabelBufferRevision;
+        public int LabelMeshRevision = -1;
+        public bool LabelMeshDim;
+
+        // Everything the gathered glyph geometry depends on. FontTextureVersion tracks atlas repacks:
+        // when the dynamic font rebuilds its texture every previously-read UV becomes wrong, so the
+        // glyph quads have to be regathered even though nothing about the graph itself changed.
+        public int LabelCacheLayoutVersion = -1;
+        public Rect LabelCacheVisibleRect;
+        public string? LabelCacheActiveStateName;
+        public int LabelCacheConfigGeneration = -1;
+        public int LabelCacheFontSize = -1;
+        public int LabelCacheFontTextureVersion = -1;
     }
 
     // One GraphLayoutCache per FsmKey that's ever been drawn this scene visit (the active tab, plus
@@ -351,10 +602,23 @@ internal sealed class FsmGraphOverlay
     // line click handling.
     private int? _pendingScrollActionIndex;
 
+    // Set alongside _pendingScrollActionIndex when the request came from clicking a search-matched state,
+    // as opposed to an ordinary transition click. Synced and cleared with it. Tells the panel this action
+    // is the answer to a search and should be blinked, not just scrolled into view.
+    private bool _pendingScrollActionIsSearchMatch;
+
     // Endpoint drag-to-rebind state - null OwningStateName means the anchor being dragged is a global
     // transition's pseudo-node (no real originating state to relocate away from a plain retarget, only a
     // rebind onto another event node - see HandleTransitionDrag).
     private DraggingTransition? _draggingTransition;
+
+    // Node drag-to-move state - see HandleNodeDrag. Armed by the same MouseDown that used to select a
+    // node outright, since a press on a node is not yet known to be a click or the start of a move.
+    private DraggingNode? _draggingNode;
+
+    // Marquee selection state - see HandleMarqueeSelect. Like the two above it belongs to whichever tab is
+    // currently interactive, of which there is only ever one (see DrawGraph).
+    private MarqueeSelection? _marquee;
 
     public FsmGraphOverlay(
         IFsmLog logger,
@@ -364,21 +628,55 @@ internal sealed class FsmGraphOverlay
         IFsmHotkey toggleMinimalViewHotkey,
         IFsmGraphColorConfig colors,
         IFsmGraphPerformanceConfig performance,
+        FsmViewOptions viewOptions,
         bool startVisible = false)
     {
         _logger = logger;
         _profiler = new GraphProfiler(logger);
+
+        // One overlay is constructed per plugin load, so this is the reload counter - see
+        // LeakCounters.LoadGeneration for why a leak needs to be attributed to a reload or to a
+        // continuous session before it can be diagnosed.
+        LeakCounters.BeginLoad();
+
+        // Static event, so this subscription outlives this instance unless Shutdown removes it again -
+        // see the teardown there.
+        Font.textureRebuilt += OnFontTextureRebuilt;
+
         _editManager = editManager;
         _tabManager = tabManager;
         _toggleOverlayHotkey = toggleOverlayHotkey;
         _toggleMinimalViewHotkey = toggleMinimalViewHotkey;
         _colors = colors;
         _performance = performance;
+        _viewOptions = viewOptions;
         _isVisible = startVisible;
+    }
+
+    // Bumping the version is all that is needed - the label cache key includes it, so the next Repaint
+    // regathers every glyph against the repacked atlas instead of drawing stale UVs.
+    private void OnFontTextureRebuilt(Font font)
+    {
+        if (font == _dynamicFont)
+        {
+            _fontTextureVersion++;
+        }
     }
 
     public void Shutdown()
     {
+        // Paired with the subscription in the constructor. Font.textureRebuilt is static, so a missed
+        // unsubscribe would keep this dead instance alive across every ScriptEngine reload.
+        Font.textureRebuilt -= OnFontTextureRebuilt;
+
+        // Nothing is left pumping the search once this instance stops receiving Update, and it holds
+        // references to this scene's FsmInfo/tab state, so it goes with the rest of the teardown here.
+        CancelEventSearch();
+
+        // Static, and the dialog that armed it is torn down alongside this overlay without its own Hide
+        // running - left set, it would suppress the next load's hotkeys with no way to clear it.
+        FsmHotkeyCapture.Cancel();
+
         // Must run on every reload (see FsmActiveStateTracker.UnsubscribeAll's own comment) - a
         // ScriptEngine reload otherwise leaves this instance's StateChanged handlers subscribed to
         // still-live Fsm instances forever, stacked underneath whatever the next Awake's own tracker
@@ -398,23 +696,28 @@ internal sealed class FsmGraphOverlay
 
         if (_dynamicFont != null)
         {
-            UnityEngine.Object.Destroy(_dynamicFont);
+            if (_dynamicFontOwned)
+            {
+                UnityEngine.Object.Destroy(_dynamicFont);
+            }
             _dynamicFont = null;
+            _dynamicFontOwned = false;
         }
 
-        // GUIStyle is a plain managed object, not a UnityEngine.Object - nothing to Destroy, just
-        // drop the references so a ScriptEngine reload rebuilds them cleanly on next use.
-        _titleStyle = null;
-        _eventStyle = null;
-        _globalEventStyle = null;
-        _textStyleBuiltForZoom = -1f;
+        // Closes the leak log's file handle. Skipping this on a ScriptEngine reload would leak the
+        // handle and leave the next load unable to write, and the counter reset is what stops that next
+        // load's first frame reporting this one's totals as an instant leak of the whole session.
+        _leakProfiler?.Shutdown();
+        _leakProfiler = null;
+        _leakProfilerAttempted = false;
+        LeakCounters.Reset();
     }
 
     // Read by FsmMasterPlugin.Update each frame to mirror this overlay's own toggle-overlay/toggle-
     // minimal-view hotkey state onto the new uGUI right panel's ActiveSelf, since that panel has no
     // IMGUI presence of its own for these hotkeys to toggle directly.
     internal bool IsVisible => _isVisible;
-    internal bool SelectionUiVisible => _selectionUiVisible;
+    internal bool SelectionUiVisible => _viewOptions.ShowMainPanel;
 
     // Called by FsmMasterPlugin for the first-run hotkey hint, once a save file actually loads rather
     // than at plugin Awake - never called from anywhere else, so it doesn't need to be paired with a
@@ -425,29 +728,57 @@ internal sealed class FsmGraphOverlay
         _isVisible = true;
         if (!wasVisible)
         {
+            RestoreFullView();
             AutoOpenEditedTabs();
         }
     }
 
+    // Minimal view is deliberately not sticky across the overlay being turned off and back on: it's the
+    // one piece of UI state that, left set, hides the controls that could unset it. The toggle-
+    // minimal-view hotkey is unbound by default on every loader, so a player who reaches minimal view
+    // through the View menu's Panels > Main Panel row instead (which is the same flag - see
+    // FsmViewOptions) would otherwise have no way back at all. Turning the whole overlay off and on with
+    // the toggle-overlay hotkey, which IS bound by default everywhere, is that way back.
+    private void RestoreFullView() => _viewOptions.ShowMainPanel = true;
+
     // Called by the right panel's own title-bar close button - a one-way "turn the whole tool off"
     // action, mirroring what the toggle-overlay hotkey does when it flips _isVisible from on to off.
-    internal void Hide() => _isVisible = false;
+    internal void Hide()
+    {
+        _isVisible = false;
+
+        // Pick mode draws and reads input from OnGUI, which stops running the moment the overlay is
+        // hidden - left armed, it would silently resume the next time the overlay came back up.
+        CancelObjectPick();
+    }
+
+    // Two cases where a key press belongs to the UI rather than to a hotkey. Values typed into the
+    // Actions/Events/Variables panel's edit fields routinely contain digits matching these hotkeys'
+    // default bindings, which would otherwise toggle the overlay mid-edit; and while Settings >
+    // Preferences is listening for a new binding, the key most likely to be pressed is the one this
+    // very hotkey is bound to right now (see FsmHotkeyCapture).
+    internal static bool HotkeysEnabled => !CanvasTextField.AnyFieldFocused && !FsmHotkeyCapture.Active;
 
     public void Update()
     {
         // Purely a visibility flip - RefreshSnapshot runs only off scene load (see FsmMasterPlugin),
         // never here, so toggling the overlay off and back on never discards the current FSM
         // selection or graph pan/zoom.
-        // Both hotkeys are gated on !CanvasTextField.AnyFieldFocused - values typed into the Actions/
-        // Events/Variables panel's edit fields (FsmActiveStatePanel) routinely contain digits matching
-        // these hotkeys' default bindings, which would otherwise toggle this overlay mid-edit.
-        if (!CanvasTextField.AnyFieldFocused && _toggleOverlayHotkey.IsDown())
+        // Both hotkeys are gated on HotkeysEnabled below - a keystroke aimed at the mod's own UI is
+        // never one of these.
+        if (HotkeysEnabled && _toggleOverlayHotkey.IsDown())
         {
             bool wasVisible = _isVisible;
             _isVisible = !_isVisible;
             if (_isVisible && !wasVisible)
             {
+                RestoreFullView();
                 AutoOpenEditedTabs();
+            }
+            else if (!_isVisible)
+            {
+                // Same reason Hide() does it: pick mode only lives inside OnGUI, which stops running here.
+                CancelObjectPick();
             }
         }
 
@@ -456,11 +787,69 @@ internal sealed class FsmGraphOverlay
         // toggle-minimal-view is a secondary toggle nested within that. Pressing it again restores it.
         // Only active while the overlay itself is on. Line/box rendering detail is a separate, always-
         // applied setting now (see FsmGraphPerformanceConfig), not tied to this hotkey.
-        if (_isVisible && !CanvasTextField.AnyFieldFocused && _toggleMinimalViewHotkey.IsDown())
+        if (_isVisible && HotkeysEnabled && _toggleMinimalViewHotkey.IsDown())
         {
-            _selectionUiVisible = !_selectionUiVisible;
-            _logger.LogInfo($"[FsmMaster] Graph overlay: minimal view {(!_selectionUiVisible ? "on" : "off")}.");
+            _viewOptions.ShowMainPanel = !_viewOptions.ShowMainPanel;
+            _logger.LogInfo($"[FsmMaster] Graph overlay: minimal view {(!_viewOptions.ShowMainPanel ? "on" : "off")}.");
         }
+
+        StepEventSearch();
+
+        SampleLeakProfiler();
+    }
+
+    // Writes one row per frame while diagnostics are on. Placed at the tail of Update (not OnGUI, which
+    // runs several times per frame for different event types) so "frame" in the log means a frame.
+    private void SampleLeakProfiler()
+    {
+        if (!_performance.DiagnosticsEnabled.Value)
+        {
+            return;
+        }
+
+        string sceneName = _snapshot?.SceneName ?? "";
+
+        if (_leakProfiler == null)
+        {
+            if (_leakProfilerAttempted)
+            {
+                return;
+            }
+
+            _leakProfilerAttempted = true;
+
+            var profiler = new LeakProfiler(_logger, FsmSaveDataStore.DataDirectory);
+            if (!profiler.Start())
+            {
+                return;
+            }
+
+            // Turning the overlay off is the strongest teardown available from in here: it hides the
+            // graph and (via IsVisible, which the loader mirrors onto the panel tree) the whole UI, and
+            // dropping the layout caches releases their retained meshes. Enough to stop the growth and
+            // leave the game alive to inspect, without this diagnostic reaching outside the UI layer.
+            profiler.OnTripwire = () =>
+            {
+                Hide();
+                InvalidateGraphCaches();
+            };
+
+            _leakProfiler = profiler;
+            _leakProfilerLastUiOpen = _isVisible;
+            _leakProfiler.Mark("START", _isVisible, sceneName);
+        }
+
+        // An explicit marker row on every visibility flip, so the UI-open and UI-closed stretches of a
+        // session can be compared directly instead of being inferred from timestamps. The UI-closed
+        // stretches are the control: they carry the host game's own background memory drift, which has
+        // to be subtracted before any growth here can be called this mod's fault.
+        if (_isVisible != _leakProfilerLastUiOpen)
+        {
+            _leakProfiler.Mark(_isVisible ? "UI_OPEN" : "UI_CLOSED", _isVisible, sceneName);
+            _leakProfilerLastUiOpen = _isVisible;
+        }
+
+        _leakProfiler.Sample(_isVisible, sceneName);
     }
 
     // Called by FsmMasterPlugin on initial Awake and on every scene load (which already owns the
@@ -475,6 +864,21 @@ internal sealed class FsmGraphOverlay
     // from the previous scene's snapshot haven't been torn down yet.
     internal void RefreshSnapshot(string sceneName, PlayMakerFSM[] components)
     {
+        // Any search still in flight is scanning the outgoing scene's FSMs against a search origin that
+        // is about to be destroyed with it, so it can only produce misses (and log them) from here on.
+        CancelEventSearch();
+        ClearNoResultMarkers();
+
+        // Every pick candidate holds renderers/colliders belonging to the outgoing scene's objects, so the
+        // list goes with that scene rather than being re-projected against components being destroyed as
+        // this runs.
+        CancelObjectPick();
+
+        // Every hierarchy address cached for the outgoing scene's objects describes objects that are being
+        // destroyed with it - see FsmGameObjectPath, whose entries are only as current as the hierarchy they
+        // were read from.
+        FsmGameObjectPath.InvalidateCache();
+
         _snapshot = FsmDataCollector.CollectSnapshot(sceneName, components);
         _fullInfoCache.Clear();
         _notFoundThisScene.Clear();
@@ -484,7 +888,67 @@ internal sealed class FsmGraphOverlay
             _logger.LogInfo("[FsmMaster] Graph overlay: no live PlayMakerFSM instances found in this scene.");
         }
 
+        // Sizes what this scan did not see - see FsmDiscoveryCensus. Runs from here rather than from each
+        // loader's own scan so every platform reports the same numbers in the same shape, which is the
+        // only way the exclusions are comparable between them. Off unless diagnostics are on: it walks
+        // every loaded GameObject in the process.
+        if (_performance.DiagnosticsEnabled.Value)
+        {
+            FsmDiscoveryCensus.Report(_logger, sceneName, components);
+        }
+
         InvalidateGraphCaches();
+    }
+
+    // Called by each loader's Fsm.Preprocess hook (FsmActivatedPatch/FsmActivationPatches.OnFsmPreprocess)
+    // the moment a brand-new FSM finishes initializing - closes the gap where an object instantiated
+    // mid-scene (e.g. a clone of a preloaded template) would otherwise sit invisible to the graph
+    // overlay/right panel/Open dropdown until the next full RefreshSnapshot (scene load, or a savestate
+    // rescan). Requires the initial scan to already have happened for this scene: _snapshot is null only
+    // between Awake starting and its own first RefreshSnapshot call, a window no gameplay FSM's Preprocess
+    // can fire within. Skips components already present rather than appending a duplicate entry - Preprocess
+    // is documented (FsmActivatedPatch's own comment) to run exactly once per Fsm, but this guards against
+    // ever double-adding if that ever changes.
+    //
+    // Must still invalidate this component's own FsmKey out of _fullInfoCache/_notFoundThisScene:
+    // ResolveFsmInfo (called every frame for whichever tab is active, and by the Open dropdown) caches
+    // both hits and misses per FsmKey for the rest of the scene visit. A clone sharing its source
+    // template's FsmKey (same GameObjectName - common for pooled/renamed-on-spawn objects) can easily
+    // already be cached, positively (as the stale template's own FsmInfo) or negatively (a lookup that
+    // ran before this Fsm went live), before this method ever runs - leaving either cache entry in place
+    // would mean the graph keeps "hooking" the old template or nothing at all, never this newly-live
+    // instance.
+    internal void TryAddFsm(PlayMakerFSM component)
+    {
+        if (_snapshot == null)
+        {
+            return;
+        }
+
+        foreach (FsmIdentityInfo existing in _snapshot.Fsms)
+        {
+            if (existing.Component == component)
+            {
+                return;
+            }
+        }
+
+        _snapshot.Fsms.Add(FsmDataCollector.CollectIdentity(component));
+
+        string fsmKey = FsmIdentity.GetFsmKey(component);
+        _fullInfoCache.Remove(fsmKey);
+        _notFoundThisScene.Remove(fsmKey);
+
+        // A pinned tab caches under its instance key, which this component may be the live copy for.
+        foreach (string key in new List<string>(_fullInfoCache.Keys))
+        {
+            if (FsmIdentity.IsInstanceKey(key) && FsmIdentity.BaseKeyOf(key) == fsmKey)
+            {
+                _fullInfoCache.Remove(key);
+            }
+        }
+
+        _notFoundThisScene.RemoveWhere(key => FsmIdentity.IsInstanceKey(key) && FsmIdentity.BaseKeyOf(key) == fsmKey);
     }
 
     // Called only on the hidden -> visible edge (Show, and the toggle-overlay hotkey in Update) - opens
@@ -520,6 +984,7 @@ internal sealed class FsmGraphOverlay
             editedLiveFsms.Add(new FsmIdentityInfo
             {
                 Component = component,
+                FsmKey = fsmKey,
                 FsmName = component.FsmName,
                 GameObjectName = component.gameObject.name,
             });
@@ -538,7 +1003,11 @@ internal sealed class FsmGraphOverlay
     // computes them from CanvasNode.Position/Size each frame. openDropdownScreenRect is separate from
     // rightPanelScreenRect because the dropdown isn't clipped to the right panel's own rect and can
     // extend past it (see FsmRightPanel.OpenDropdownScreenRect).
-    public void OnGUI(FsmTabState? activeTab, Rect? rightPanelScreenRect, Rect? monitorPanelScreenRect, Rect? openDropdownScreenRect)
+    //
+    // progressBarScreenRect is optional because only a loader with something long-running to report has
+    // one (see FsmProgressBar) - the rest pass nothing and the graph draws over that region as before.
+    public void OnGUI(FsmTabState? activeTab, Rect? rightPanelScreenRect, Rect? monitorPanelScreenRect,
+        Rect? openDropdownScreenRect, Rect? progressBarScreenRect = null)
     {
         // Drawn regardless of _isVisible/_snapshot - active edits stay applied to their live FSMs
         // whether or not the graph overlay itself is currently open (see FsmEditManager._activeEdits),
@@ -556,19 +1025,37 @@ internal sealed class FsmGraphOverlay
 
         var canvasRect = new Rect(0f, 0f, Screen.width, Screen.height);
 
+        // Pick mode takes over the whole event: no vignette, no graphs, no graph input. The point of the
+        // gesture is to aim at something in the game world, and every one of those is either drawn over
+        // what's being aimed at or competing for the same click.
+        if (_viewOptions.ObjectPickActive)
+        {
+            CollectHudOccluders(rightPanelScreenRect, monitorPanelScreenRect, openDropdownScreenRect, progressBarScreenRect);
+            HandleObjectPick();
+            return;
+        }
+
         // Every HUD panel's current screen rect, plus the screen broken into the disjoint rects that no
         // panel covers - the region the graph is free to draw into. Legacy OnGUI always composites on
         // top of the uGUI canvas regardless of draw order, so anything the graph paints inside a panel's
         // rect covers that panel; both are recomputed per event because the panels are freely draggable
         // and resizable (see FsmRightPanel/FsmMonitorPanel's own drag/resize handles).
-        CollectHudOccluders(rightPanelScreenRect, monitorPanelScreenRect, openDropdownScreenRect);
+        CollectHudOccluders(rightPanelScreenRect, monitorPanelScreenRect, openDropdownScreenRect, progressBarScreenRect);
         SubtractRects(canvasRect, _hudOccluders, _graphClipRegions);
+
+        // The menu a completed pick leaves behind gets first refusal on the event, for the same reason
+        // any popup does: it's drawn over the graph, so a click on it must not also reach whatever it's
+        // covering. It draws at the very end instead, once the graph it sits on top of is down.
+        if (_pickMenuOpen && HandlePickMenuInput())
+        {
+            return;
+        }
 
         // Semi-transparent dark fill, shown whenever the uGUI right panel itself is up (mirrors
         // _rightPanel.ActiveSelf in FsmMasterPlugin.Update, which is driven by these same two fields) -
         // not just while the Open dropdown specifically is expanded. Skips each panel's own rect for
         // the same reason the graph does, and off the same region list.
-        if (_selectionUiVisible)
+        if (_viewOptions.ShowMainPanel)
         {
             DrawVignette();
         }
@@ -576,8 +1063,8 @@ internal sealed class FsmGraphOverlay
         // Pinned tabs other than the active one draw first (so the active tab's own graph, drawn
         // last/on top below, is never hidden behind one) - each as a frozen, non-interactive "ghost"
         // using that tab's own last pan/zoom/selection, dimmed while the right panel/tab strip is up
-        // (_selectionUiVisible) so it reads as background reference rather than something you could
-        // currently be editing. In minimal view (_selectionUiVisible false, no tab strip to show which
+        // (SelectionUiVisible) so it reads as background reference rather than something you could
+        // currently be editing. In minimal view (SelectionUiVisible false, no tab strip to show which
         // tab is even "active"), every drawn graph - pinned or active - renders at full color instead.
         // A tab's own IsMinimized flag (set by its minimize button in the tab strip) suppresses just
         // that tab's graph, independent of every other open tab.
@@ -591,7 +1078,7 @@ internal sealed class FsmGraphOverlay
             FsmInfo? pinnedFsm = ResolveFsmInfo(tab.FsmKey);
             if (pinnedFsm != null)
             {
-                DrawGraph(pinnedFsm, tab, canvasRect, interactive:false, dim: _selectionUiVisible);
+                DrawGraph(pinnedFsm, tab, canvasRect, interactive:false, dim: _viewOptions.ShowMainPanel);
             }
         }
 
@@ -604,6 +1091,40 @@ internal sealed class FsmGraphOverlay
         if (activeFsm != null)
         {
             DrawGraph(activeFsm, activeTab!, canvasRect, interactive:true, dim: false);
+        }
+        else if (_draggingTransition != null)
+        {
+            // HandleTransitionDrag (which normally clears _draggingTransition on MouseUp) only ever
+            // runs from inside the DrawGraph(..., interactive:true, ...) call just above, which this
+            // branch means didn't happen this event - the active tab's own FSM briefly failed to
+            // resolve (ResolveFsmInfo returning null for a component mid-destroy, or IsLive/IsMinimized
+            // flipping for a frame during a scene reload or respawn - all routine on a combat FSM).
+            // Without this, a MouseUp landing on exactly that gap event is silently dropped, leaving
+            // _draggingTransition armed forever: the MouseDown arming check requires it to be null (see
+            // the action-zone block in DrawCachedGraph), so every later drag attempt on this tab would
+            // silently fail to arm at all - falling through to a plain node click or a background pan
+            // instead - until something else happened to reset it. Aborting the drag here the moment
+            // its own frame goes missing keeps a single dropped event from wedging every attempt after it.
+            _draggingTransition = null;
+        }
+        else if (_draggingNode != null)
+        {
+            // Same gap, same abort, for the node move gesture - it can't wedge the way the drag above
+            // does (arming it doesn't require it to be null first), but a press left armed across a
+            // missing frame would otherwise commit a move measured from a press position the graph has
+            // since panned or zoomed away from.
+            _draggingNode = null;
+        }
+        else if (_marquee != null)
+        {
+            // Same gap again: the box is anchored in screen space, so one left armed across a frame the
+            // graph didn't draw would commit against nodes the pan/zoom has since moved out from under it.
+            _marquee = null;
+        }
+
+        if (_pickMenuOpen)
+        {
+            DrawPickMenu();
         }
 
         // Reconciles everything EnsureTracked/the StateChanged hook observed this frame - see
@@ -621,10 +1142,11 @@ internal sealed class FsmGraphOverlay
     // Both are reused across calls rather than freshly allocated: OnGUI (and everything it calls) runs
     // once per IMGUI event - Layout, Repaint, every mouse/key event - not once per frame, so a fresh
     // List<> here would allocate several times more often than the actual frame rate.
-    private readonly List<Rect> _hudOccluders = new(3);
+    private readonly List<Rect> _hudOccluders = new(4);
     private readonly List<Rect> _graphClipRegions = new(8);
 
-    private void CollectHudOccluders(Rect? rightPanelScreenRect, Rect? monitorPanelScreenRect, Rect? openDropdownScreenRect)
+    private void CollectHudOccluders(Rect? rightPanelScreenRect, Rect? monitorPanelScreenRect,
+        Rect? openDropdownScreenRect, Rect? progressBarScreenRect)
     {
         _hudOccluders.Clear();
         if (rightPanelScreenRect.HasValue)
@@ -642,12 +1164,28 @@ internal sealed class FsmGraphOverlay
             _hudOccluders.Add(monitorPanelScreenRect.Value);
         }
 
+        // Shown only while a long-running load is in flight, and deliberately not tied to the overlay's
+        // visibility - so unlike the panels above it can appear over a graph that is already drawn.
+        if (progressBarScreenRect.HasValue)
+        {
+            _hudOccluders.Add(progressBarScreenRect.Value);
+        }
+
         // The Open dropdown isn't clipped to the right panel's own rect and routinely extends past it
         // (a resized-down panel, or a scene/object/FSM list tall enough to overflow), so the panel rect
         // alone doesn't cover everywhere it can render.
         if (openDropdownScreenRect.HasValue)
         {
             _hudOccluders.Add(openDropdownScreenRect.Value);
+        }
+
+        // The pick menu is IMGUI rather than uGUI, so it isn't one of the panel rects passed in - but it
+        // occludes the graph exactly like they do, and counting it here is also what stops a click on one
+        // of its rows from reaching the graph underneath (see the _hudOccluders check in the node
+        // hit-test path).
+        if (_pickMenuOpen)
+        {
+            _hudOccluders.Add(_pickMenuRect);
         }
     }
 
@@ -748,17 +1286,462 @@ internal sealed class FsmGraphOverlay
     private static bool IsPointerOverUi() =>
         EventSystem.current != null && EventSystem.current.IsPointerOverGameObject();
 
+    // Pick mode: click an object in the game world to open its FSMs (File > Fsm Picker). The
+    // candidate list is built once on entry - see FsmScenePicker.Collect - and re-projected on every event
+    // after that, since both the objects and the camera move.
+    private const float PickOutlineThickness = 2f;
+    private const float PickLabelFontSize = 13f;
+    private const float PickLabelHeight = 20f;
+    private const float PickLabelPadding = 4f;
+
+    // How much of the label has to fit to the right of the outline's top-left corner for anchoring it
+    // there to be worth doing - below this the corner is close enough to the right edge that the name
+    // would be clipped to nothing, so the cursor placement is used instead.
+    private const float PickMinLabelVisibleWidth = 120f;
+
+    // Keeps the cursor-anchored label clear of the pointer itself rather than drawn under it.
+    private const float PickCursorLabelOffset = 14f;
+    private const float PickHintHeight = 24f;
+    private const float PickHintMargin = 12f;
+    private const float PickHintWidth = 520f;
+
+    private List<FsmScenePicker.Candidate>? _pickCandidates;
+    private readonly List<FsmScenePicker.Candidate> _pickHits = new(4);
+    private int _pickCycleIndex;
+    private GUIStyle? _pickLabelStyle;
+    private GUIStyle? _pickHintStyle;
+
+    // Ends pick mode wherever it's being ended from - the click that completes it, Escape, the overlay
+    // being closed, or a scene change (every candidate holds components from the outgoing scene, so the
+    // list has to go with it rather than be re-projected against destroyed objects).
+    private void CancelObjectPick()
+    {
+        _pickCandidates = null;
+        _pickHits.Clear();
+        _pickCycleIndex = 0;
+        _viewOptions.ObjectPickActive = false;
+        ClosePickMenu();
+    }
+
+    private void HandleObjectPick()
+    {
+        Event current = Event.current;
+
+        if (current.type == EventType.KeyDown && current.keyCode == KeyCode.Escape)
+        {
+            CancelObjectPick();
+            current.Use();
+            return;
+        }
+
+        _pickCandidates ??= FsmScenePicker.Collect(_snapshot!);
+
+        Camera? camera = FsmScenePicker.ResolveCamera();
+        if (camera == null)
+        {
+            // No camera to project through means nothing can be aimed at this event - the hint below is
+            // still worth drawing, so the mode doesn't look like it silently failed.
+            DrawPickHint();
+            return;
+        }
+
+        // A pointer over the mod's own UI is aiming at that UI, not at the world behind it. Both checks
+        // are needed for the same reason HandlePanAndZoom uses both: the reported panel rects don't cover
+        // every piece of uGUI content, and IsPointerOverGameObject alone can't see a popup that hasn't
+        // registered a raycast target.
+        bool overOwnUi = IsInsideAny(current.mousePosition, _hudOccluders) || IsPointerOverUi();
+        if (overOwnUi)
+        {
+            _pickHits.Clear();
+        }
+        else
+        {
+            FsmScenePicker.PickAt(_pickCandidates, camera, current.mousePosition, _pickHits);
+        }
+
+        // Overlapping objects are the normal case in a 2D room, so the pick offers all of them rather than
+        // only the smallest: the wheel steps through whatever is stacked under the cursor. The index is
+        // wrapped per event instead of clamped on change, since the hit count changes as the pointer moves.
+        if (_pickHits.Count > 1 && current.type == EventType.ScrollWheel)
+        {
+            _pickCycleIndex += current.delta.y > 0f ? 1 : -1;
+            current.Use();
+        }
+
+        int hitIndex = _pickHits.Count > 0 ? ((_pickCycleIndex % _pickHits.Count) + _pickHits.Count) % _pickHits.Count : 0;
+
+        if (current.type == EventType.MouseDown && current.button == 0 && !overOwnUi)
+        {
+            FsmScenePicker.Candidate? picked = _pickHits.Count > 0 ? _pickHits[hitIndex] : null;
+
+            // A click on nothing ends the mode too: there's no object under the cursor to wait for, and
+            // leaving it armed would swallow the next click as well. Run before the menu is opened, since
+            // ending the mode is also what closes any menu a previous pick left up.
+            CancelObjectPick();
+
+            if (picked != null)
+            {
+                _logger.LogInfo($"[FsmMaster] Pick: '{picked.Label}' ({picked.FsmCount} fsm(s)), 1 of {_pickHits.Count} object(s) under the cursor.");
+                OpenPickMenu(picked, current.mousePosition);
+            }
+
+            current.Use();
+            return;
+        }
+
+        if (current.type != EventType.Repaint)
+        {
+            return;
+        }
+
+        if (_pickHits.Count > 0)
+        {
+            DrawPickHighlight(_pickHits[hitIndex], hitIndex, _pickHits.Count);
+        }
+
+        DrawPickHint();
+    }
+
+    // The outline of the part the hit test actually matched (FsmScenePicker.Candidate.HitRect - one
+    // renderer or collider, not a box over the whole object), plus a label naming it and how many FSMs it
+    // carries. Deliberately the matched part rather than the object's full extent, so what's drawn is
+    // exactly what the click will act on: an object whose extent is drawn wider than it can be clicked -
+    // or the reverse - is worse than no highlight at all. Drawn with
+    // plain GUI calls rather than the graph's retained meshes for the same reason the edit indicator is:
+    // it's fixed screen-space chrome that exists only for the few seconds this mode is up, so the mesh
+    // path's caching would cost more to invalidate per frame than it saves. Borrows SelectedStateColor
+    // rather than introducing a palette entry of its own - this is the same idea the graph already draws
+    // in that color (the thing you have picked out), and a new entry would have to be bound by every
+    // loader's own color config.
+    private void DrawPickHighlight(FsmScenePicker.Candidate candidate, int hitIndex, int hitCount)
+    {
+        Color outlineColor = _colors.SelectedStateColor.Value;
+        Rect rect = candidate.HitRect;
+
+        Color previousColor = GUI.color;
+        GUI.color = outlineColor;
+        try
+        {
+            GUI.DrawTexture(new Rect(rect.x, rect.y, rect.width, PickOutlineThickness), Texture2D.whiteTexture);
+            GUI.DrawTexture(new Rect(rect.x, rect.yMax - PickOutlineThickness, rect.width, PickOutlineThickness), Texture2D.whiteTexture);
+            GUI.DrawTexture(new Rect(rect.x, rect.y, PickOutlineThickness, rect.height), Texture2D.whiteTexture);
+            GUI.DrawTexture(new Rect(rect.xMax - PickOutlineThickness, rect.y, PickOutlineThickness, rect.height), Texture2D.whiteTexture);
+        }
+        finally
+        {
+            GUI.color = previousColor;
+        }
+
+        if (_pickLabelStyle == null)
+        {
+            EnsurePickFont();
+            _pickLabelStyle = new GUIStyle
+            {
+                font = _dynamicFont,
+                fontSize = (int)PickLabelFontSize,
+                fontStyle = FontStyle.Bold,
+                alignment = TextAnchor.MiddleLeft,
+                clipping = TextClipping.Overflow,
+                wordWrap = false,
+            };
+            _pickLabelStyle.normal.textColor = outlineColor;
+        }
+
+        string fsmCount = candidate.FsmCount == 1 ? "1 fsm" : $"{candidate.FsmCount} fsms";
+        string cycle = hitCount > 1 ? $"  [{hitIndex + 1}/{hitCount}, scroll to cycle]" : "";
+        var label = new GUIContent($"{candidate.Label} ({fsmCount}){cycle}");
+        float labelWidth = Mathf.Min(_pickLabelStyle.CalcSize(label).x + PickLabelPadding * 2f, Screen.width);
+
+        // The label normally sits just above the outline's top-left corner, which is only any use while
+        // that corner is actually on screen. A big object's box routinely runs off two or three edges at
+        // once (and a box larger than the viewport has no visible corner at all), so anchoring it there
+        // unconditionally is how the name of what's being aimed at ends up drawn outside the window. When
+        // the corner isn't usable the label follows the cursor instead - the one point guaranteed to be on
+        // screen, and the only thing tying the label to the object once no outline edge is visible, which
+        // is also why the cursor placement gets a backing plate the anchored one doesn't need.
+        bool anchorUsable =
+            rect.xMin >= 0f
+            && rect.xMin <= Screen.width - PickMinLabelVisibleWidth
+            && rect.yMin >= PickLabelHeight
+            && rect.yMin <= Screen.height;
+
+        Vector2 origin = anchorUsable
+            ? new Vector2(rect.xMin, rect.yMin - PickLabelHeight)
+            : Event.current.mousePosition + new Vector2(PickCursorLabelOffset, PickCursorLabelOffset);
+
+        var labelRect = new Rect(
+            Mathf.Clamp(origin.x, 0f, Mathf.Max(0f, Screen.width - labelWidth)),
+            Mathf.Clamp(origin.y, 0f, Mathf.Max(0f, Screen.height - PickLabelHeight)),
+            labelWidth,
+            PickLabelHeight);
+
+        if (!anchorUsable)
+        {
+            FillRect(labelRect, PickMenuBackgroundColor);
+        }
+
+        GUI.Label(new Rect(labelRect.x + PickLabelPadding, labelRect.y, labelRect.width - PickLabelPadding * 2f, labelRect.height), label, _pickLabelStyle);
+    }
+
+    private void DrawPickHint()
+    {
+        if (_pickHintStyle == null)
+        {
+            EnsurePickFont();
+            _pickHintStyle = new GUIStyle
+            {
+                font = _dynamicFont,
+                fontSize = (int)PickLabelFontSize,
+                fontStyle = FontStyle.Bold,
+                alignment = TextAnchor.MiddleCenter,
+                clipping = TextClipping.Clip,
+                wordWrap = false,
+            };
+            _pickHintStyle.normal.textColor = Color.white;
+        }
+
+        var rect = new Rect((Screen.width - PickHintWidth) / 2f, PickHintMargin, PickHintWidth, PickHintHeight);
+        GUI.Label(rect, "Click an object to list its FSMs  -  Esc to cancel", _pickHintStyle);
+    }
+
+    private void EnsurePickFont() =>
+        EnsureDynamicFont();
+
+    // The menu a completed pick leaves at the cursor, listing the clicked object's FSMs so one of them can
+    // be opened without going back to the panel for it. Drawn here rather than handed to the right panel's
+    // Open dropdown: the dropdown lives at the top of a panel that's usually on the far side of the screen
+    // from whatever was just aimed at, and half the point of picking on screen is not having to look away
+    // from it. Plain GUI calls for the same reason the pick highlight uses them - screen-space chrome with
+    // a lifetime of a few seconds, which the graph's retained meshes would cost more to keep in step with
+    // than they save.
+    private const float PickMenuWidth = 280f;
+    private const float PickMenuRowHeight = 20f;
+    private const float PickMenuHeaderHeight = 22f;
+    private const float PickMenuPadding = 4f;
+    private const float PickMenuBorder = 1f;
+
+    // Leaves the menu short enough to still read the object it belongs to underneath it. Anything past
+    // this scrolls (Hornet alone carries sixteen FSMs, and she is not the extreme case).
+    private const float PickMenuMaxHeight = 320f;
+
+    private static readonly Color PickMenuBackgroundColor = new(0.09f, 0.09f, 0.11f, 0.96f);
+    private static readonly Color PickMenuHeaderColor = new(0.16f, 0.16f, 0.19f, 0.98f);
+    private static readonly Color PickMenuHoverColor = new(0.24f, 0.24f, 0.28f, 1f);
+
+    private bool _pickMenuOpen;
+    private string _pickMenuTitle = "";
+    private readonly List<int> _pickMenuFsmIndices = new();
+    private readonly List<string> _pickMenuFsmNames = new();
+    private Rect _pickMenuRect;
+    private int _pickMenuFirstRow;
+    private int _pickMenuVisibleRows;
+    private GUIStyle? _pickMenuTitleStyle;
+    private GUIStyle? _pickMenuRowStyle;
+
+    private void ClosePickMenu()
+    {
+        _pickMenuOpen = false;
+        _pickMenuFsmIndices.Clear();
+        _pickMenuFsmNames.Clear();
+        _pickMenuFirstRow = 0;
+    }
+
+    private void OpenPickMenu(FsmScenePicker.Candidate candidate, Vector2 guiPoint)
+    {
+        _pickMenuFsmIndices.Clear();
+        _pickMenuFsmNames.Clear();
+        _pickMenuFsmIndices.AddRange(candidate.FsmIndices);
+        _pickMenuFsmNames.AddRange(candidate.FsmNames);
+        _pickMenuTitle = candidate.Label;
+        _pickMenuFirstRow = 0;
+        _pickMenuOpen = true;
+
+        int rowCount = _pickMenuFsmIndices.Count;
+        int maxRows = Mathf.Max(1, Mathf.FloorToInt((PickMenuMaxHeight - PickMenuHeaderHeight - PickMenuPadding * 2f) / PickMenuRowHeight));
+        if (rowCount > maxRows)
+        {
+            // One row of the budget goes to the scroll-position footer under the list.
+            maxRows = Mathf.Max(1, maxRows - 1);
+        }
+
+        _pickMenuVisibleRows = Mathf.Min(rowCount, maxRows);
+
+        float footerHeight = rowCount > _pickMenuVisibleRows ? PickMenuRowHeight : 0f;
+        float height = PickMenuHeaderHeight + PickMenuPadding * 2f + _pickMenuVisibleRows * PickMenuRowHeight + footerHeight;
+
+        // Opens down-right of the cursor where there's room and flips back over it where there isn't, so
+        // the menu never lands half off screen for an object clicked near an edge.
+        float x = Mathf.Clamp(guiPoint.x, 0f, Mathf.Max(0f, Screen.width - PickMenuWidth));
+        float y = Mathf.Clamp(guiPoint.y, 0f, Mathf.Max(0f, Screen.height - height));
+        _pickMenuRect = new Rect(x, y, PickMenuWidth, height);
+    }
+
+    private Rect PickMenuRowRect(int visibleIndex) => new(
+        _pickMenuRect.x + PickMenuPadding,
+        _pickMenuRect.y + PickMenuHeaderHeight + PickMenuPadding + visibleIndex * PickMenuRowHeight,
+        _pickMenuRect.width - PickMenuPadding * 2f,
+        PickMenuRowHeight);
+
+    // Returns true when the event was the menu's to consume, which is what stops the click that picks an
+    // FSM from also panning the graph behind it.
+    private bool HandlePickMenuInput()
+    {
+        Event current = Event.current;
+
+        if (current.type == EventType.KeyDown && current.keyCode == KeyCode.Escape)
+        {
+            ClosePickMenu();
+            current.Use();
+            return true;
+        }
+
+        bool overMenu = _pickMenuRect.Contains(current.mousePosition);
+
+        if (current.type == EventType.ScrollWheel && overMenu && _pickMenuFsmIndices.Count > _pickMenuVisibleRows)
+        {
+            _pickMenuFirstRow = Mathf.Clamp(_pickMenuFirstRow + (current.delta.y > 0f ? 1 : -1), 0, _pickMenuFsmIndices.Count - _pickMenuVisibleRows);
+            current.Use();
+            return true;
+        }
+
+        if (current.type != EventType.MouseDown || current.button != 0)
+        {
+            return false;
+        }
+
+        // A click anywhere else dismisses the menu without acting on it - and is consumed rather than
+        // passed through, so dismissing it can't double as a click on the graph underneath.
+        if (!overMenu)
+        {
+            ClosePickMenu();
+            current.Use();
+            return true;
+        }
+
+        for (int visibleIndex = 0; visibleIndex < _pickMenuVisibleRows; visibleIndex++)
+        {
+            int rowIndex = _pickMenuFirstRow + visibleIndex;
+            if (rowIndex >= _pickMenuFsmIndices.Count || !PickMenuRowRect(visibleIndex).Contains(current.mousePosition))
+            {
+                continue;
+            }
+
+            OpenPickedFsm(_pickMenuFsmIndices[rowIndex]);
+            break;
+        }
+
+        // Consumed whether or not a row was actually hit: the header and the padding around the rows are
+        // still the menu's own surface, not a hole through to the graph.
+        current.Use();
+        return true;
+    }
+
+    // The snapshot indices the menu holds are only meaningful against the snapshot the pick was collected
+    // from; a refresh closes the menu (see CancelObjectPick's callers), so the range check here is for the
+    // frame a refresh lands on rather than an expected outcome.
+    private void OpenPickedFsm(int snapshotIndex)
+    {
+        if (_snapshot == null || snapshotIndex < 0 || snapshotIndex >= _snapshot.Fsms.Count)
+        {
+            ClosePickMenu();
+            return;
+        }
+
+        _tabManager.OpenOrFocus(_snapshot.Fsms[snapshotIndex]);
+        ClosePickMenu();
+    }
+
+    private void DrawPickMenu()
+    {
+        if (Event.current.type != EventType.Repaint)
+        {
+            return;
+        }
+
+        if (_pickMenuTitleStyle == null || _pickMenuRowStyle == null)
+        {
+            EnsurePickFont();
+            _pickMenuTitleStyle = new GUIStyle
+            {
+                font = _dynamicFont,
+                fontSize = (int)PickLabelFontSize,
+                fontStyle = FontStyle.Bold,
+                alignment = TextAnchor.MiddleLeft,
+                clipping = TextClipping.Clip,
+                wordWrap = false,
+            };
+            _pickMenuTitleStyle.normal.textColor = Color.white;
+
+            _pickMenuRowStyle = new GUIStyle(_pickMenuTitleStyle) { fontStyle = FontStyle.Normal };
+            _pickMenuRowStyle.normal.textColor = Color.white;
+        }
+
+        Color accent = _colors.SelectedStateColor.Value;
+        Vector2 mouse = Event.current.mousePosition;
+
+        // A border drawn as a slightly larger filled rect behind the body, which is all IMGUI offers
+        // without a nine-slice texture to stretch.
+        FillRect(new Rect(_pickMenuRect.x - PickMenuBorder, _pickMenuRect.y - PickMenuBorder, _pickMenuRect.width + PickMenuBorder * 2f, _pickMenuRect.height + PickMenuBorder * 2f), accent);
+        FillRect(_pickMenuRect, PickMenuBackgroundColor);
+        FillRect(new Rect(_pickMenuRect.x, _pickMenuRect.y, _pickMenuRect.width, PickMenuHeaderHeight), PickMenuHeaderColor);
+
+        _pickMenuTitleStyle.normal.textColor = accent;
+        GUI.Label(new Rect(_pickMenuRect.x + PickMenuPadding, _pickMenuRect.y, _pickMenuRect.width - PickMenuPadding * 2f, PickMenuHeaderHeight), _pickMenuTitle, _pickMenuTitleStyle);
+
+        for (int visibleIndex = 0; visibleIndex < _pickMenuVisibleRows; visibleIndex++)
+        {
+            int rowIndex = _pickMenuFirstRow + visibleIndex;
+            if (rowIndex >= _pickMenuFsmIndices.Count)
+            {
+                break;
+            }
+
+            Rect rowRect = PickMenuRowRect(visibleIndex);
+            if (rowRect.Contains(mouse))
+            {
+                FillRect(rowRect, PickMenuHoverColor);
+            }
+
+            GUI.Label(new Rect(rowRect.x + PickMenuPadding, rowRect.y, rowRect.width - PickMenuPadding * 2f, rowRect.height), _pickMenuFsmNames[rowIndex], _pickMenuRowStyle);
+        }
+
+        // Only drawn when there's something above/below to reach, so the menu doesn't imply a scroll it
+        // doesn't have.
+        if (_pickMenuFsmIndices.Count > _pickMenuVisibleRows)
+        {
+            string more = $"{_pickMenuFirstRow + 1}-{_pickMenuFirstRow + _pickMenuVisibleRows} / {_pickMenuFsmIndices.Count}  (scroll)";
+            _pickMenuRowStyle.normal.textColor = accent;
+            GUI.Label(new Rect(_pickMenuRect.x + PickMenuPadding, _pickMenuRect.yMax - PickMenuPadding - PickMenuRowHeight, _pickMenuRect.width - PickMenuPadding * 2f, PickMenuRowHeight), more, _pickMenuRowStyle);
+            _pickMenuRowStyle.normal.textColor = Color.white;
+        }
+    }
+
+    private static void FillRect(Rect rect, Color color)
+    {
+        Color previousColor = GUI.color;
+        GUI.color = color;
+        try
+        {
+            GUI.DrawTexture(rect, Texture2D.whiteTexture);
+        }
+        finally
+        {
+            GUI.color = previousColor;
+        }
+    }
+
     private const float EditIndicatorFontSize = 14f;
     private const float EditIndicatorMargin = 12f;
     private const float EditIndicatorWidth = 220f;
     private const float EditIndicatorHeight = 24f;
 
-    // Bottom-right "Fsm Edits Active" HUD text - built lazily/once, not zoom-dependent like
-    // _titleStyle/_eventStyle above, since it's a fixed-size screen-space overlay rather than part of
-    // the graph canvas itself.
+    // Bottom-right "Fsm Edits Active" HUD text. The only real GUI.Label the overlay still draws: it's a
+    // fixed-size screen-space overlay rather than part of the graph canvas, so it neither scales with
+    // zoom nor benefits from the cached glyph mesh the graph labels use, and one label per frame costs
+    // nothing next to the hundreds that pass replaced.
     private void DrawEditIndicator()
     {
-        _dynamicFont ??= Font.CreateDynamicFontFromOSFont(DynamicFontNames, (int)DynamicFontPointSize);
+        EnsureDynamicFont();
 
         if (_editIndicatorStyle == null)
         {
@@ -783,44 +1766,23 @@ internal sealed class FsmGraphOverlay
         GUI.Label(rect, "Fsm Edits Active", _editIndicatorStyle);
     }
 
-    // Builds the title/event GUIStyles from a dynamic OS font. Gated on its own _zoom-only check
-    // rather than the full layout cacheStale flag, since text styling depends only on zoom (font
-    // size must scale with it) and not on pan/selection/canvas-size - rebuilding a GUIStyle is cheap
-    // (a managed object, no texture work) but there's no reason to redo it on every pan-only frame.
-    private void EnsureTextStyles()
-    {
-        // CreateDynamicFontFromOSFont's string[] overload picks the first installed name from
-        // DynamicFontNames it finds; the requested rendered size is controlled entirely by each
-        // GUIStyle's own fontSize below, so this base size is arbitrary and never itself re-created
-        // per zoom level.
-        _dynamicFont ??= Font.CreateDynamicFontFromOSFont(DynamicFontNames, (int)DynamicFontPointSize);
+    // The label pass renders glyphs itself (GatherLabels), so all it needs is the Font - no GUIStyle.
+    // CreateDynamicFontFromOSFont's string[] overload picks the first installed name from
+    // DynamicFontNames it finds; the rendered size is requested per glyph at gather time, so this base
+    // size is arbitrary and the font is never re-created per zoom level.
+    private void EnsureLabelFont() => EnsureDynamicFont();
 
-        if (_titleStyle != null && Mathf.Approximately(_textStyleBuiltForZoom, _zoom))
+    // One font for every label/HUD string this overlay draws. Falls back to Unity's built-in font when
+    // the OS can't supply one (see FsmFonts) - _dynamicFontOwned records which happened, since the
+    // built-in font is the engine's to keep and must not be destroyed in Shutdown.
+    private void EnsureDynamicFont()
+    {
+        if (_dynamicFont != null)
         {
             return;
         }
 
-        _titleStyle = new GUIStyle
-        {
-            font = _dynamicFont,
-            fontSize = Mathf.Max(1, Mathf.RoundToInt(DynamicFontPointSize * _zoom)),
-            fontStyle = FontStyle.Bold,
-            alignment = TextAnchor.MiddleCenter,
-            clipping = TextClipping.Clip,
-            wordWrap = false,
-        };
-        // Actual text color is set per-node right before each label draw (see the label pass in
-        // DrawCachedGraph) - state nodes use their own StateColors[ColorIndex] entry, so this default
-        // is never what actually renders for them; it only matters for _globalEventStyle below,
-        // which never gets overridden per-node.
-        _titleStyle.normal.textColor = Color.white;
-
-        _eventStyle = new GUIStyle(_titleStyle) { fontStyle = FontStyle.Normal };
-
-        _globalEventStyle = new GUIStyle(_eventStyle);
-        _globalEventStyle.normal.textColor = _colors.GlobalPseudoNodeTextColor.Value;
-
-        _textStyleBuiltForZoom = _zoom;
+        _dynamicFont = FsmFonts.CreateOsFont(DynamicFontNames, (int)DynamicFontPointSize, _logger, out _dynamicFontOwned);
     }
 
     // Clears every FsmKey's layout cache, not just whichever one _currentCache happens to point at -
@@ -845,6 +1807,7 @@ internal sealed class FsmGraphOverlay
         if (cache.ChromeMesh != null)
         {
             UnityEngine.Object.Destroy(cache.ChromeMesh);
+            LeakCounters.GraphMeshesDestroyed++;
             cache.ChromeMesh = null;
             cache.ChromeMeshRevision = -1;
         }
@@ -852,8 +1815,17 @@ internal sealed class FsmGraphOverlay
         if (cache.LineMesh != null)
         {
             UnityEngine.Object.Destroy(cache.LineMesh);
+            LeakCounters.GraphMeshesDestroyed++;
             cache.LineMesh = null;
             cache.LineMeshRevision = -1;
+        }
+
+        if (cache.LabelMesh != null)
+        {
+            UnityEngine.Object.Destroy(cache.LabelMesh);
+            LeakCounters.GraphMeshesDestroyed++;
+            cache.LabelMesh = null;
+            cache.LabelMeshRevision = -1;
         }
     }
 
@@ -877,7 +1849,7 @@ internal sealed class FsmGraphOverlay
             minX = Mathf.Min(minX, position.x);
             minY = Mathf.Min(minY, position.y);
             maxX = Mathf.Max(maxX, position.x + Mathf.Max(position.width, MinNodeWidth));
-            maxY = Mathf.Max(maxY, position.y + ComputeNodeWorldHeight(state));
+            maxY = Mathf.Max(maxY, position.y + ComputeNodeWorldHeight(state.Transitions.Count + CountUncoveredNamedEvents(state, null)));
         }
 
         float worldWidth = Mathf.Max(maxX - minX, 1f) + FitMargin * 2f;
@@ -895,18 +1867,181 @@ internal sealed class FsmGraphOverlay
         return (panCenter, zoom);
     }
 
-    // Node height is content-driven (title band + one row per transition) rather than the
-    // FSM-authored Position.height, so a node's box always fits its transition list instead of
-    // clipping or leaving dead space based on whatever height was authored in the FSM editor.
-    private static float ComputeNodeWorldHeight(FsmStateInfo state)
+    // Node height is content-driven (title band + one row per transition, including any added this session,
+    // plus one per event the state's actions name that no transition covers - see BuildRowTransitions and
+    // BuildUncoveredNamedEvents) rather than the FSM-authored Position.height, so a node's box always fits
+    // its row list instead of clipping or leaving dead space based on whatever height was authored in the
+    // FSM editor. rowCount is passed in rather than derived here because the caller has already built the
+    // lists it counts, and building them twice per node per layout rebuild is exactly the kind of per-node
+    // work this file keeps out of the rebuild path.
+    private static float ComputeNodeWorldHeight(int rowCount)
     {
-        return TitleBarHeight + state.Transitions.Count * TransitionRowHeight;
+        return TitleBarHeight + rowCount * TransitionRowHeight;
+    }
+
+    // Reused for every state whose actions name no event a transition doesn't already cover, so the common
+    // case allocates nothing - the layout rebuild runs per state per zoom/edit change.
+    private static readonly List<string> NoUncoveredEvents = new();
+
+    // The events this state's actions name that no transition on this state responds to - one graph row
+    // each, so an action firing an event nothing here catches is visible on the node rather than only in
+    // the Actions tab. An event caught by a transition is already drawn as that transition's own row (with
+    // its arrow to the target), so listing it twice would just be noise.
+    //
+    // editSet is consulted for the same reason RebuildNodeLayoutCache consults it per row: a transition's
+    // event name can have been rebound this session, and the row it draws under that new name is what
+    // covers the event. Both names count as covering - a rebound transition still shows its original name
+    // while disabled - so a rename can never briefly produce a duplicate row for the event it moved off.
+    private static List<string> BuildUncoveredNamedEvents(FsmStateInfo state, FsmEditSet? editSet)
+    {
+        List<string>? uncovered = null;
+        foreach (string eventName in state.NamedEvents)
+        {
+            if (StateHasTransitionFor(state, editSet, eventName))
+            {
+                continue;
+            }
+
+            uncovered ??= new List<string>();
+            uncovered.Add(eventName);
+        }
+
+        return uncovered ?? NoUncoveredEvents;
+    }
+
+    // The state's own transition list plus any transition created on it this session (see
+    // FsmEditManager.AddStateTransition), which has no DTO row of its own: state.Transitions is frozen from
+    // scene-load time and these didn't exist then - the same reason the added global events are folded in
+    // separately further down RebuildNodeLayoutCache. Folded into one list rather than drawn by a second
+    // loop so an added transition goes through the identical row/curve/reconciliation path an original one
+    // does, and so a later retarget or disable of it renders exactly the same way.
+    //
+    // Transitions disabled this session are folded in the same way and for a related reason: disabling one
+    // takes it off the live FSM outright (see FsmEditManager.ApplyTransitionRetarget), so as soon as
+    // anything re-collects this FSM - adding or deleting a state drops the collected DTOs, see
+    // ResolveFsmInfo - the row would otherwise vanish, taking with it the only thing a right-click can be
+    // aimed at to put the transition back. Its original destination comes from the pristine snapshot the
+    // disable captured, so the restored row shows the same arrow it had before.
+    private List<FsmTransitionInfo> BuildRowTransitions(FsmStateInfo state, FsmEditSet? editSet, string fsmKey)
+    {
+        if (editSet == null || (editSet.StateTransitionAdditions.Count == 0 && editSet.TransitionRetargets.Count == 0))
+        {
+            return state.Transitions;
+        }
+
+        List<FsmTransitionInfo>? combined = null;
+        foreach (StateTransitionAddition addition in editSet.StateTransitionAdditions)
+        {
+            if (addition.StateName != state.Name || state.Transitions.Exists(t => t.EventName == addition.EventName))
+            {
+                continue;
+            }
+
+            combined ??= new List<FsmTransitionInfo>(state.Transitions);
+            combined.Add(new FsmTransitionInfo { EventName = addition.EventName, ToState = addition.ToState });
+        }
+
+        foreach (TransitionRetarget retarget in editSet.TransitionRetargets)
+        {
+            if (retarget.StateName != state.Name || retarget.NewToState != TransitionRetarget.DisabledMarker)
+            {
+                continue;
+            }
+
+            // Checked against whichever list is standing in for the state's rows so far, so a disabled
+            // transition FsmMaster itself added (already folded in above) isn't listed a second time.
+            List<FsmTransitionInfo> soFar = combined ?? state.Transitions;
+            if (soFar.Exists(t => t.EventName == retarget.EventName))
+            {
+                continue;
+            }
+
+            string? originalToState = _editManager.GetDisabledTransitionOriginalToState(fsmKey, state.Name, retarget.EventName);
+            if (originalToState == null)
+            {
+                continue;
+            }
+
+            combined ??= new List<FsmTransitionInfo>(state.Transitions);
+            combined.Add(new FsmTransitionInfo { EventName = retarget.EventName, ToState = originalToState });
+        }
+
+        return combined ?? state.Transitions;
+    }
+
+    private static int CountUncoveredNamedEvents(FsmStateInfo state, FsmEditSet? editSet)
+    {
+        int count = 0;
+        foreach (string eventName in state.NamedEvents)
+        {
+            if (!StateHasTransitionFor(state, editSet, eventName))
+            {
+                count++;
+            }
+        }
+
+        return count;
+    }
+
+    // Center of the hollow marker on a row with no target, at its trailing (right) edge - the row's own
+    // exit side for the default PickExitDirection choice, so a targetless row's marker sits where a
+    // targeted row's line leaves from.
+    private Vector2 UncoveredEventMarkerCenter(Rect rowRect) =>
+        new(rowRect.xMax - UncoveredEventMarkerInset * _zoom, rowRect.center.y);
+
+    // How much of a row's width the marker occupies, so a label centered in the rest of the row can't run
+    // underneath it - see the label pass, which centers in a rect narrowed by this.
+    private float UncoveredEventMarkerReserve() => (UncoveredEventMarkerInset * 2f) * _zoom;
+
+    private static bool StateHasTransitionFor(FsmStateInfo state, FsmEditSet? editSet, string eventName)
+    {
+        // A transition created for this event by the drag-from-an-event-row gesture covers it exactly like
+        // an original one, so the row it draws (folded in by BuildAddedTransitions) replaces the marker row
+        // rather than appearing beside it.
+        if (editSet != null && editSet.StateTransitionAdditions.Exists(a => a.StateName == state.Name && a.EventName == eventName))
+        {
+            return true;
+        }
+
+        // A disabled transition still covers its event: it is gone from the live FSM but BuildRowTransitions
+        // keeps drawing its greyed-out row, so a marker row beside that one would be a duplicate.
+        if (editSet != null && editSet.TransitionRetargets.Exists(t =>
+                t.StateName == state.Name && t.EventName == eventName && t.NewToState == TransitionRetarget.DisabledMarker))
+        {
+            return true;
+        }
+
+        foreach (FsmTransitionInfo transition in state.Transitions)
+        {
+            if (transition.EventName == eventName)
+            {
+                return true;
+            }
+
+            TransitionRetarget? liveEdit = editSet?.TransitionRetargets.Find(t =>
+                t.StateName == state.Name && t.EventName == transition.EventName);
+            if (liveEdit != null && liveEdit.NewStateName == state.Name && FsmEditManager.EffectiveNewEventName(liveEdit) == eventName)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private Vector2 WorldToScreen(Vector2 worldPoint, Rect canvasRect)
     {
         Vector2 canvasCenter = canvasRect.position + canvasRect.size / 2f;
         return (worldPoint - _panWorldCenter) * _zoom + canvasCenter;
+    }
+
+    // WorldToScreen's inverse - only needed where a screen point has to become a position stored on the
+    // FSM itself (creating a state at the cursor), not for hit-testing, which compares against the screen
+    // rects the layout cache already holds.
+    private Vector2 ScreenToWorld(Vector2 screenPoint, Rect canvasRect)
+    {
+        Vector2 canvasCenter = canvasRect.position + canvasRect.size / 2f;
+        return (screenPoint - canvasCenter) / _zoom + _panWorldCenter;
     }
 
     private Rect WorldToScreen(Rect worldRect, Rect canvasRect)
@@ -927,6 +2062,33 @@ internal sealed class FsmGraphOverlay
         _panWorldCenter = tab.PanWorldCenter;
         _zoom = tab.Zoom;
         _selectedStateName = tab.SelectedStateName;
+        // Held by reference, not copied, for the same reason _visitedSearchMatches below is: the group is
+        // mutated in place by the click/marquee handlers and there's no scalar write-back for it.
+        _selectedStateNames = tab.SelectedStateNames;
+
+        _highlightedEventName = tab.HighlightedEventName;
+        _noResultEventName = tab.NoResultEventName;
+        _noResultBlinkStartTime = tab.NoResultBlinkStartTime;
+        // Held by reference, not copied: HandleNodeLeftClick adds to it directly, and there's no
+        // write-back step for it the way there is for the scalar tab fields above.
+        _visitedSearchMatches = tab.VisitedSearchMatches;
+
+        _searchMatchStateNames.Clear();
+        if (_highlightedEventName != null)
+        {
+            foreach (FsmStateInfo state in fsm.States)
+            {
+                // A match the player has already opened stays retired for the rest of this search - see
+                // FsmTabState.VisitedSearchMatches. Rebuilt from the FSM's own actions every frame, so
+                // "already looked at" has to be remembered somewhere outside this list or it comes back
+                // the moment the selection moves on.
+                if (!_visitedSearchMatches.Contains(state.Name)
+                    && FindActionIndexForEvent(fsm, state, _highlightedEventName) != null)
+                {
+                    _searchMatchStateNames.Add(state.Name);
+                }
+            }
+        }
 
         _activeStateTracker.EnsureTracked(tab.FsmKey, fsm.Fsm);
 
@@ -947,6 +2109,7 @@ internal sealed class FsmGraphOverlay
         // check rebuilt everything from scratch on every single frame of that drag.
         bool structuralCacheStale = _currentCache.NodeLayoutCache == null
             || !ReferenceEquals(_currentCache.LayoutCacheComponent, fsm.Component)
+            || !ReferenceEquals(_currentCache.LayoutCacheInfo, fsm)
             || !Mathf.Approximately(_currentCache.LayoutCacheZoom, _zoom)
             || _currentCache.LayoutCacheCanvasRect != localCanvasRect
             || _currentCache.LayoutCacheEditGeneration != _editManager.EditGeneration;
@@ -957,14 +2120,16 @@ internal sealed class FsmGraphOverlay
         {
             bool diagLayout = _performance.DiagnosticsEnabled.Value;
             long layoutStart = diagLayout ? _profiler.Now() : 0L;
+            long layoutStartBytes = diagLayout ? GraphProfiler.AllocatedBytes() : 0L;
             RebuildNodeLayoutCache(fsm, localCanvasRect);
             if (diagLayout)
             {
-                _profiler.Record(GraphProfiler.Phase.LayoutRebuild, layoutStart);
+                _profiler.Record(GraphProfiler.Phase.LayoutRebuild, layoutStart, layoutStartBytes);
             }
 
             _currentCache.NodeLayoutVersion++;
             _currentCache.LayoutCacheComponent = fsm.Component;
+            _currentCache.LayoutCacheInfo = fsm;
             _currentCache.LayoutCachePanCenter = _panWorldCenter;
             _currentCache.LayoutCacheZoom = _zoom;
             _currentCache.LayoutCacheCanvasRect = localCanvasRect;
@@ -995,6 +2160,8 @@ internal sealed class FsmGraphOverlay
         {
             HandlePanAndZoom(canvasRect);
             HandleTransitionDrag(fsm);
+            HandleNodeDrag(fsm);
+            HandleMarqueeSelect();
         }
 
         GUI.EndGroup();
@@ -1005,6 +2172,11 @@ internal sealed class FsmGraphOverlay
             tab.Zoom = _zoom;
             tab.SelectedStateName = _selectedStateName;
 
+            // Written back the same way, so HandleNodeLeftClick can retire the empty-search pulse by
+            // clearing the working copy - selecting a state is the player moving on from that result,
+            // and the pulse would otherwise keep competing with the selection outline they just placed.
+            tab.NoResultEventName = _noResultEventName;
+
             // One-shot "scroll the Actions panel to this action" request from a transition click on
             // THIS tab's own fsm (see HandleTransitionLeftClick) - cleared immediately after handoff,
             // unlike SelectedStateName, since FsmMasterPlugin.Update consumes it once per request rather
@@ -1014,7 +2186,9 @@ internal sealed class FsmGraphOverlay
             if (_pendingScrollActionIndex.HasValue)
             {
                 tab.PendingScrollActionIndex = _pendingScrollActionIndex;
+                tab.PendingScrollActionIsSearchMatch = _pendingScrollActionIsSearchMatch;
                 _pendingScrollActionIndex = null;
+                _pendingScrollActionIsSearchMatch = false;
             }
         }
     }
@@ -1027,15 +2201,27 @@ internal sealed class FsmGraphOverlay
         // Active edit set drives disabled-state/transition styling below - null for an FSM with no edits
         // this session, in which case every IsDisabled/disabledByState/disabledDirectly check below is
         // simply false.
-        string fsmKey = FsmIdentity.GetFsmKey(fsm.Component);
+        string fsmKey = fsm.FsmKey;
         FsmEditSet? editSet = _editManager.GetActiveEditSet(fsmKey);
 
         var nodeScreenRects = new Dictionary<string, Rect>();
+
+        // Built here, in the sizing pass, because a node's height depends on how many of these rows it
+        // gets - and reused unchanged by the row-building pass below, so the dedup against the state's
+        // transitions runs once per state per rebuild rather than twice.
+        var uncoveredByState = new Dictionary<string, List<string>>();
+        var rowTransitionsByState = new Dictionary<string, List<FsmTransitionInfo>>();
         foreach (FsmStateInfo state in fsm.States)
         {
+            List<string> uncovered = BuildUncoveredNamedEvents(state, editSet);
+            uncoveredByState[state.Name] = uncovered;
+
+            List<FsmTransitionInfo> rowTransitions = BuildRowTransitions(state, editSet, fsmKey);
+            rowTransitionsByState[state.Name] = rowTransitions;
+
             Rect worldRect = state.State.Position;
             worldRect.width = Mathf.Max(worldRect.width, MinNodeWidth);
-            worldRect.height = ComputeNodeWorldHeight(state);
+            worldRect.height = ComputeNodeWorldHeight(rowTransitions.Count + uncovered.Count);
             nodeScreenRects[state.Name] = WorldToScreen(worldRect, canvasRect);
         }
 
@@ -1073,9 +2259,10 @@ internal sealed class FsmGraphOverlay
             // Node height is now sized to exactly fit the title band plus every transition row
             // (see ComputeNodeWorldHeight), so every row always has room - no overflow/collapse
             // fallback is needed here anymore.
-            for (int i = 0; i < state.Transitions.Count; i++)
+            List<FsmTransitionInfo> rowTransitions = rowTransitionsByState[state.Name];
+            for (int i = 0; i < rowTransitions.Count; i++)
             {
-                FsmTransitionInfo transition = state.Transitions[i];
+                FsmTransitionInfo transition = rowTransitions[i];
                 var rowRect = new Rect(screenRect.x, titleRect.yMax + i * rowHeight, screenRect.width, rowHeight);
 
                 // This row's DTO (EventName/ToState) is frozen from scene-load time - FsmDataCollector
@@ -1105,7 +2292,8 @@ internal sealed class FsmGraphOverlay
                 Vector2 exitDirection = new(1f, 0f);
                 Vector2 entryDirection = new(-1f, 0f);
 
-                if (nodeScreenRects.TryGetValue(effectiveToState, out Rect targetRect))
+                bool hasTarget = nodeScreenRects.TryGetValue(effectiveToState, out Rect targetRect);
+                if (hasTarget)
                 {
                     // Exit side is still whichever of the source row's left/right edges faces the
                     // target - see PickExitDirection.
@@ -1133,7 +2321,24 @@ internal sealed class FsmGraphOverlay
                 // computed above, alongside the effective-destination reconciliation).
                 bool disabledByState = isDisabled && (survivingExitEvent == null || effectiveEventName != survivingExitEvent.Name);
 
-                node.Rows.Add(new TransitionRow(effectiveToState, effectiveEventName, rowRect, curvePoints, ComputeCurveBounds(curvePoints), disabledByState || disabledDirectly));
+                node.Rows.Add(new TransitionRow(effectiveToState, effectiveEventName, rowRect, curvePoints, ComputeCurveBounds(curvePoints), disabledByState || disabledDirectly, hasTarget));
+            }
+
+            // Events the state's actions name with no transition here to catch them (see
+            // BuildUncoveredNamedEvents), appended after the real transition rows in the order the actions
+            // name them. Nothing leaves the box for one of these: there is no destination to draw an arrow
+            // to, so instead of a curve the row carries the degenerate one-point "curve" its own marker sits
+            // at (GatherNodeChrome rings it, the line pass skips it), which is also what the endpoint
+            // hit-testing anchors against. A whole-state disable greys these out with every other row - the
+            // actions naming them are exactly what it disabled.
+            List<string> uncovered = uncoveredByState[state.Name];
+            for (int i = 0; i < uncovered.Count; i++)
+            {
+                int rowIndex = rowTransitions.Count + i;
+                var rowRect = new Rect(screenRect.x, titleRect.yMax + rowIndex * rowHeight, screenRect.width, rowHeight);
+                Vector2 marker = UncoveredEventMarkerCenter(rowRect);
+                var markerPoints = new[] { marker, marker };
+                node.Rows.Add(new TransitionRow("", uncovered[i], rowRect, markerPoints, ComputeCurveBounds(markerPoints), isDisabled, hasTarget: false));
             }
 
             layoutCache[state.Name] = node;
@@ -1151,6 +2356,65 @@ internal sealed class FsmGraphOverlay
             }
 
             list.Add(transition);
+        }
+
+        // Global events added this session have no DTO row of their own - fsm.GlobalTransitions is frozen
+        // from scene-load time (see the per-state reconciliation above) and these transitions didn't exist
+        // then - so they're folded in from the active edit set instead, at whatever destination they
+        // currently point at: their own recorded ToState, or a later drag-retarget of it. A disable
+        // (DisabledMarker) deliberately isn't followed here, matching the state rows above: the pseudo-node
+        // keeps showing its destination and greys out instead of vanishing.
+        if (editSet != null)
+        {
+            foreach (GlobalEventAddition addition in editSet.GlobalEventAdditions)
+            {
+                if (fsm.GlobalTransitions.Exists(t => t.EventName == addition.EventName))
+                {
+                    continue;
+                }
+
+                TransitionRetarget? liveEdit = editSet.TransitionRetargets.Find(t =>
+                    t.StateName == "" && t.EventName == addition.EventName);
+                string toState = liveEdit != null && liveEdit.NewToState != TransitionRetarget.DisabledMarker && liveEdit.NewStateName == ""
+                    ? liveEdit.NewToState
+                    : addition.ToState;
+
+                if (!globalByTarget.TryGetValue(toState, out List<FsmTransitionInfo>? addedList))
+                {
+                    addedList = new List<FsmTransitionInfo>();
+                    globalByTarget[toState] = addedList;
+                }
+
+                addedList.Add(new FsmTransitionInfo { EventName = addition.EventName, ToState = toState });
+            }
+
+            // Same restoration the per-state rows get above (see BuildRowTransitions): a disabled global
+            // transition is gone from the live FSM, so once anything re-collects this FSM its pseudo-node
+            // would disappear instead of greying out, and there would be nothing left to right-click to put
+            // it back. Additions are skipped here because the loop above has already folded them in.
+            foreach (TransitionRetarget retarget in editSet.TransitionRetargets)
+            {
+                if (retarget.StateName != "" || retarget.NewToState != TransitionRetarget.DisabledMarker
+                    || fsm.GlobalTransitions.Exists(t => t.EventName == retarget.EventName)
+                    || editSet.GlobalEventAdditions.Exists(a => a.EventName == retarget.EventName))
+                {
+                    continue;
+                }
+
+                string? originalToState = _editManager.GetDisabledTransitionOriginalToState(fsmKey, "", retarget.EventName);
+                if (originalToState == null)
+                {
+                    continue;
+                }
+
+                if (!globalByTarget.TryGetValue(originalToState, out List<FsmTransitionInfo>? disabledList))
+                {
+                    disabledList = new List<FsmTransitionInfo>();
+                    globalByTarget[originalToState] = disabledList;
+                }
+
+                disabledList.Add(new FsmTransitionInfo { EventName = retarget.EventName, ToState = originalToState });
+            }
         }
 
         // Height/gap/offset are world-space-ish constants that must be scaled by _zoom just like
@@ -1314,9 +2578,14 @@ internal sealed class FsmGraphOverlay
     // DrawCachedGraph exit paths (labels drawn, and labels skipped when zoomed out) so a skipped-label
     // frame still shows up in the summary rather than silently dropping out of the window's averages.
     // Only ever called while diagnostics are enabled (see the diag guards at each call site).
-    private void ReportProfilerFrame(long frameStart, bool chromeCacheValid, bool labelsSkipped)
+    private void ReportProfilerFrame(long frameStart, long frameStartBytes, bool chromeCacheValid, bool labelsSkipped)
     {
         long repaintTicks = _profiler.Now() - frameStart;
+
+        // Whole-Repaint allocation, against which the per-phase figures are compared: if the phases sum
+        // to noticeably less than this, the difference is being allocated in the Repaint path outside
+        // any instrumented phase, which is itself the useful finding.
+        long repaintBytes = GraphProfiler.AllocatedBytes() - frameStartBytes;
 
         int nodes = 0;
         int rows = 0;
@@ -1331,6 +2600,7 @@ internal sealed class FsmGraphOverlay
 
         _profiler.FrameComplete(
             repaintTicks,
+            repaintBytes,
             nodes,
             rows,
             _currentCache.LineDrawBuffer.Count,
@@ -1385,6 +2655,7 @@ internal sealed class FsmGraphOverlay
             // spans the whole Repaint branch; each phase brackets its own section within it.
             bool diag = _performance.DiagnosticsEnabled.Value;
             long frameStart = diag ? _profiler.Now() : 0L;
+            long frameStartBytes = diag ? GraphProfiler.AllocatedBytes() : 0L;
 
             _currentCache.LineDrawBuffer.Clear();
 
@@ -1419,6 +2690,7 @@ internal sealed class FsmGraphOverlay
             _chromeTarget = _currentCache.ChromeVertexBuffer;
 
             long lineGatherStart = diag ? _profiler.Now() : 0L;
+            long lineGatherStartBytes = diag ? GraphProfiler.AllocatedBytes() : 0L;
 
             if (_currentCache.GlobalPseudoNodeCache != null)
             {
@@ -1472,13 +2744,21 @@ internal sealed class FsmGraphOverlay
                 // control - see DrawLineBufferGL), so that outline has nothing to grow into and the
                 // underlying re-emitted curve just gets fully overdrawn by the real line on top,
                 // invisible. Those styles recolor the line and arrowhead directly instead.
+                // Deliberately the primary alone, not every member of a multi-state selection: this
+                // outline says "these are the transitions of the state the panel is describing", which is
+                // one state by definition, and the cached line mesh is keyed on that one name (see
+                // DrawLineBufferGL). Group membership is shown by the node rings instead, which are
+                // gathered per frame and so cost nothing to key.
                 bool nodeIsSelectedForLines = _selectedStateName != null && node.Name == _selectedStateName;
                 bool selectionUsesOutline = nodeIsSelectedForLines && _performance.LineStyle.Value == GraphLineStyle.Thick;
                 bool selectionUsesColor = nodeIsSelectedForLines && !selectionUsesOutline;
 
                 foreach (TransitionRow row in node.Rows)
                 {
-                    if (!row.CurveBounds.Overlaps(visibleRect))
+                    // Nothing to draw for a row with no target - its marker is chrome, not a line, and its
+                    // CurvePoints are the single degenerate point that marker sits at, which would tessellate
+                    // to nothing useful (and has no direction to aim an arrowhead along).
+                    if (!row.HasTarget || !row.CurveBounds.Overlaps(visibleRect))
                     {
                         continue;
                     }
@@ -1533,10 +2813,11 @@ internal sealed class FsmGraphOverlay
 
             if (diag)
             {
-                _profiler.Record(GraphProfiler.Phase.LineGather, lineGatherStart);
+                _profiler.Record(GraphProfiler.Phase.LineGather, lineGatherStart, lineGatherStartBytes);
             }
 
             long chromeGatherStart = diag ? _profiler.Now() : 0L;
+            long chromeGatherStartBytes = diag ? GraphProfiler.AllocatedBytes() : 0L;
 
             // Nodes (title band + transition rows) - chrome geometry collected here, actually drawn
             // in the chrome GL batch below (once every node's geometry has been gathered), so it
@@ -1559,10 +2840,10 @@ internal sealed class FsmGraphOverlay
                         continue;
                     }
 
-                    // Base appearance only - active/selected/fade highlights are the dynamic overlay's
+                    // Base appearance only - active/selected/fade/search-match are the dynamic overlay's
                     // job below, deliberately kept out of this cached base geometry so a state change
                     // never invalidates and rebuilds it.
-                    GatherNodeChrome(node, isActive: false, isSelected: false, fadeT: null);
+                    GatherNodeChrome(node, isActive: false, isSelected: false, fadeT: null, isSearchMatch: false);
                 }
             }
 
@@ -1586,18 +2867,115 @@ internal sealed class FsmGraphOverlay
                 // a disabled state never shows the active halo even if it's still ActiveStateName for one
                 // frame, hence the !node.IsDisabled guard.
                 bool isActive = !node.IsDisabled && activeStateName != null && node.Name == activeStateName;
-                bool isSelected = _selectedStateName != null && node.Name == _selectedStateName;
+                // Every member of the selection wears the ring, not just the primary - a group has to be
+                // visible as a group for a move or a right-click on it to be predictable.
+                bool isSelected = IsStateSelected(node.Name);
+
+                // Selecting a match retires its ring: the ring exists to point at states the user hasn't
+                // looked at yet, and once they've clicked one, keeping it would only compete with the
+                // selection outline for the same edge of the same box.
+                bool isSearchMatch = !isSelected && _searchMatchStateNames.Contains(node.Name);
                 float? fadeT = node.IsDisabled ? null : _activeStateTracker.GetFadeProgress(fsmKey, node.Name);
 
-                if (isActive || isSelected || fadeT.HasValue)
+                if (isActive || isSelected || isSearchMatch || fadeT.HasValue)
                 {
-                    GatherNodeChrome(node, isActive, isSelected, fadeT);
+                    GatherNodeChrome(node, isActive, isSelected, fadeT, isSearchMatch);
                 }
+            }
+
+            // The pseudo-node whose event is being searched for is drawn as *the* selection: white body,
+            // and the same SelectedStateColor ring a selected state gets. A search that found something
+            // deselects whatever state was selected (see TryHighlightSender), so exactly one thing in the
+            // graph wears that outline at a time and this is it.
+            //
+            // An empty search is drawn identically apart from its fill: same selection ring, since it is
+            // still the selected thing and the state that was selected before it gave that up. Only the
+            // body flashes toward SearchNoResultColor, a fixed few pulses (see NoResultBlinkCount) that
+            // then settle back to the same white a successful search leaves - long enough to report "ran,
+            // found nothing", short enough not to sit on the graph as a permanent error.
+            //
+            // Re-emits the whole pseudo-node, body included, not just a ring: this pass draws on top of
+            // the cached base mesh, so anything added here that's larger than the node covers the base
+            // version underneath rather than sitting behind it. Same reason GatherNodeChrome re-emits an
+            // entire node instead of only its rings.
+            if (_highlightedEventName != null && _currentCache.GlobalPseudoNodeCache != null)
+            {
+                foreach (GlobalPseudoNodeLayout pseudo in _currentCache.GlobalPseudoNodeCache)
+                {
+                    if (pseudo.EventName != _highlightedEventName || !pseudo.Rect.Overlaps(visibleRect))
+                    {
+                        continue;
+                    }
+
+                    Color pseudoFill = pseudo.EventName == _noResultEventName
+                        ? Color.Lerp(Color.white, _colors.SearchNoResultColor.Value, GetNoResultBlink())
+                        : Color.white;
+
+                    float pseudoBorder = NodeBorderThickness * _zoom;
+                    float pseudoSelectedOffset = pseudoBorder + NodeSearchOutlineThickness * _zoom;
+                    var pseudoSelectedRect = new Rect(
+                        pseudo.Rect.x - pseudoSelectedOffset,
+                        pseudo.Rect.y - pseudoSelectedOffset,
+                        pseudo.Rect.width + pseudoSelectedOffset * 2f,
+                        pseudo.Rect.height + pseudoSelectedOffset * 2f);
+                    AddRoundedRectToChromeBuffer(pseudoSelectedRect, GetScreenCornerRadius(pseudo.Rect) + pseudoSelectedOffset, _colors.SelectedStateColor.Value);
+                    AddRoundedRectOutlineToChromeBuffer(pseudo.Rect, pseudoFill, _colors.GlobalPseudoNodeOutlineColor.Value, pseudoBorder);
+                }
+            }
+
+            // Live ghost for an in-progress node move (see HandleNodeDrag): the dragged node's own box,
+            // outlined at where releasing now would put it. Outline only - a transparent fill - so the
+            // node's title/rows and everything the ghost passes over stay readable underneath, which is
+            // the whole point of arranging a layout by eye. Drawn in DragTransitionColor for the same
+            // reason the transition rubber-band is: it marks a gesture that hasn't been committed yet,
+            // and borrowing it costs no new palette entry for all five loaders to bind. Goes into the
+            // per-frame dynamic buffer rather than the cached base chrome, since it moves every event
+            // and must leave no trace once the drag ends.
+            //
+            // The node itself deliberately stays drawn where it is until the move commits - a preview
+            // that also hid the original would leave nothing to judge the new position against.
+            //
+            // Dragging a member of a multi-state selection moves the whole group (see DraggedGroupMoves),
+            // so every member gets a ghost - the preview has to show what the release will actually do.
+            if (interactive && _draggingNode is { HasCrossedThreshold: true })
+            {
+                Vector2 dragOffset = Event.current.mousePosition - _draggingNode.MouseDownScreenPos;
+                bool groupDrag = _selectedStateNames.Count > 1 && IsStateSelected(_draggingNode.StateName);
+
+                foreach (NodeLayout ghosted in _currentCache.NodeLayoutCache.Values)
+                {
+                    if (groupDrag ? !IsStateSelected(ghosted.Name) : ghosted.Name != _draggingNode.StateName)
+                    {
+                        continue;
+                    }
+
+                    var ghostRect = new Rect(
+                        ghosted.ScreenRect.x + dragOffset.x,
+                        ghosted.ScreenRect.y + dragOffset.y,
+                        ghosted.ScreenRect.width,
+                        ghosted.ScreenRect.height);
+                    AddRoundedRectOutlineToChromeBuffer(ghostRect, Color.clear, _colors.DragTransitionColor.Value, NodeBorderThickness * _zoom);
+                }
+            }
+
+            // The marquee box itself, for as long as one is being dragged out (see HandleMarqueeSelect) -
+            // a semi-transparent blue fill plus a more opaque border of the same hue, read from the live
+            // mouse position. Distinct from DragTransitionColor's solid green, which stays reserved for
+            // gestures that preview a move (node drag ghosts, transition endpoint drags) rather than a
+            // selection.
+            if (interactive && _marquee != null)
+            {
+                Rect marqueeBox = _marquee.BoxTo(Event.current.mousePosition);
+                AddRoundedRectOutlineToChromeBuffer(
+                    marqueeBox,
+                    new Color(0.55f, 0.75f, 1f, 0.08f),
+                    new Color(0.55f, 0.75f, 1f, 0.6f),
+                    NodeBorderThickness * _zoom);
             }
 
             if (diag)
             {
-                _profiler.Record(GraphProfiler.Phase.ChromeGather, chromeGatherStart);
+                _profiler.Record(GraphProfiler.Phase.ChromeGather, chromeGatherStart, chromeGatherStartBytes);
             }
 
             if (!chromeCacheValid)
@@ -1612,6 +2990,7 @@ internal sealed class FsmGraphOverlay
             // node/pseudo chrome sits on top of the lines, matching the layering the old per-shape
             // GUI.DrawTexture calls also preserved.
             long lineEmitStart = diag ? _profiler.Now() : 0L;
+            long lineEmitStartBytes = diag ? GraphProfiler.AllocatedBytes() : 0L;
             DrawLineBufferGL(
                 canvasScreenOffset,
                 dim,
@@ -1620,13 +2999,14 @@ internal sealed class FsmGraphOverlay
                 dragPreviewActive: interactive && _draggingTransition is { HasCrossedThreshold: true });
             if (diag)
             {
-                _profiler.Record(GraphProfiler.Phase.LineEmit, lineEmitStart);
+                _profiler.Record(GraphProfiler.Phase.LineEmit, lineEmitStart, lineEmitStartBytes);
             }
 
             // One GL batch for every rounded-rect/fill gathered above - drawn after the line batch so
             // node/pseudo chrome sits on top of the lines, matching the layering the old per-shape
             // GUI.DrawTexture calls also preserved.
             long chromeEmitStart = diag ? _profiler.Now() : 0L;
+            long chromeEmitStartBytes = diag ? GraphProfiler.AllocatedBytes() : 0L;
             FlushChromeBufferGL(canvasScreenOffset, dim);
 
             // The active/selected/fade highlight overlay, drawn on top of the cached base chrome mesh.
@@ -1637,16 +3017,15 @@ internal sealed class FsmGraphOverlay
 
             if (diag)
             {
-                _profiler.Record(GraphProfiler.Phase.ChromeEmit, chromeEmitStart);
+                _profiler.Record(GraphProfiler.Phase.ChromeEmit, chromeEmitStart, chromeEmitStartBytes);
             }
 
             // Below this rendered point size the state-name/transition labels are too small to read - a
             // whole large FSM zoomed out to fit on screen renders them at ~1-4px - so the entire label
-            // pass (the graph's most expensive per-item draw: one GUI.Label per visible state name and
-            // transition row, each doing its own text layout) is skipped once the text is illegible
-            // anyway. The colored node/line chrome drawn above still conveys the graph's structure, so
-            // only the unreadable text is dropped. DynamicFontPointSize * _zoom is exactly the title
-            // font's own rendered size (see EnsureTextStyles), matching MinLegibleLabelPointSize's units.
+            // pass (glyph gathering plus its own mesh) is skipped once the text is illegible anyway.
+            // The colored node/line chrome drawn above still conveys the graph's structure, so only the
+            // unreadable text is dropped. DynamicFontPointSize * _zoom is exactly the rendered point
+            // size the labels are gathered at below, matching MinLegibleLabelPointSize's units.
             // Returning is safe here specifically: nothing else runs in this Repaint branch after the
             // label pass, and the MouseDown hit-testing below is guarded on EventType.MouseDown, which
             // never coincides with the Repaint event type this branch already requires.
@@ -1654,95 +3033,34 @@ internal sealed class FsmGraphOverlay
             {
                 if (diag)
                 {
-                    ReportProfilerFrame(frameStart, chromeCacheValid, labelsSkipped: true);
+                    ReportProfilerFrame(frameStart, frameStartBytes, chromeCacheValid, labelsSkipped: true);
                 }
 
                 return;
             }
 
-            // Deferred until here (rather than the top of the Repaint branch) so a zoomed-out graph
-            // whose labels are skipped above never pays to rebuild the GUIStyles on a zoom-only change.
             long labelsStart = diag ? _profiler.Now() : 0L;
-            EnsureTextStyles();
+            long labelsStartBytes = diag ? GraphProfiler.AllocatedBytes() : 0L;
+            EnsureLabelFont();
 
             // Labels are drawn last, only once every line/chrome GL batch above has actually been
-            // rendered. Drawing them earlier (interleaved with chrome collection, as a first attempt
-            // at this batching did) meant the deferred chrome GL flush - which draws opaque
-            // backgrounds - painted over labels that had already rendered several calls earlier in
-            // the same Repaint pass, since GUI.Label and GL both draw immediately at the point they're
-            // called, in call order. Re-walks the same cull checks rather than caching a visible-list,
-            // since Rect.Overlaps is cheap and this keeps the two passes independent.
+            // rendered - the deferred chrome flush draws opaque backgrounds, so text emitted before it
+            // would simply be painted over.
             //
-            // GUI.color multiplies whatever color a GUIStyle/GUI.Label call already specifies - cheaper
-            // than threading dim through _titleStyle/_eventStyle/_globalEventStyle themselves, and reset
-            // to white right after the label pass so it never leaks into some other IMGUI content drawn
-            // later this same event.
-            Color previousGuiColor = GUI.color;
-            GUI.color = dim ? new Color(1f, 1f, 1f, DimAlphaMultiplier) : Color.white;
-
-            // One clip group per HUD-free region: unlike the GL-drawn lines/chrome above (which needed a
-            // real Viewport, since raw GL bypasses GUIClip entirely), GUI.Label calls are ordinary IMGUI
-            // content and respect GUIClip like any other nested group, so a plain group per region keeps
-            // a node's title/event text off the panels the same way the viewport keeps its chrome off.
-            // Iterating regions rather than drawing once and culling per label is what makes a label
-            // straddling a panel edge still draw its visible half. It doesn't multiply the label cost:
-            // each region only issues GUI.Labels for the nodes actually overlapping it, so a node is
-            // drawn once, twice only where it genuinely spans two regions - the per-region work for
-            // everything else is a Rect.Overlaps test.
-            foreach (Rect region in _graphClipRegions)
-            {
-                Vector2 regionOffset = region.position;
-                GUI.BeginGroup(region);
-
-                if (_currentCache.GlobalPseudoNodeCache != null)
-                {
-                    foreach (GlobalPseudoNodeLayout pseudo in _currentCache.GlobalPseudoNodeCache)
-                    {
-                        if (!pseudo.Rect.Overlaps(region))
-                        {
-                            continue;
-                        }
-
-                        GUI.Label(Offset(pseudo.Rect, regionOffset), pseudo.EventName, _globalEventStyle);
-                    }
-                }
-
-                foreach (NodeLayout node in _currentCache.NodeLayoutCache.Values)
-                {
-                    if (!node.ScreenRect.Overlaps(region))
-                    {
-                        continue;
-                    }
-
-                    // Default title text is white, switching to the fixed ActiveTitleTextColor (black,
-                    // matching ActiveTitleBackgroundColor's light blue - see the chrome pass above) only
-                    // for the active state's own name. Event/transition text stays this state's own
-                    // (desaturated) TransitionColors entry regardless of activity; only the state name
-                    // itself, its title/chrome background, its outline ring, and its outgoing lines (see
-                    // the chrome and line-color passes above) pick up the active styling. Both styles are
-                    // shared/mutable, so this only needs setting once per node right before its labels
-                    // draw, not rebuilt from scratch.
-                    bool nodeIsActive = !node.IsDisabled && activeStateName != null && node.Name == activeStateName;
-                    _titleStyle!.normal.textColor = node.IsDisabled ? _colors.DisabledTitleTextColor.Value : nodeIsActive ? _colors.ActiveTitleTextColor.Value : Color.white;
-                    _eventStyle!.normal.textColor = node.IsDisabled ? _colors.DisabledEventTextColor.Value : _colors.TransitionColors[node.ColorIndex].Value;
-
-                    GUI.Label(Offset(node.TitleRect, regionOffset), node.Name, _titleStyle);
-
-                    foreach (TransitionRow row in node.Rows)
-                    {
-                        GUI.Label(Offset(row.Rect, regionOffset), row.EventName, _eventStyle);
-                    }
-                }
-
-                GUI.EndGroup();
-            }
-
-            GUI.color = previousGuiColor;
+            // Text colors (including the active state's own title color) are baked into the mesh's vertex
+            // colors at gather time, and the dim multiplier is applied when the mesh is built, so nothing
+            // here needs a per-label style mutation or a GUI.color save/restore the way the IMGUI path
+            // did. Culling is against the whole visible rect once at gather time rather than per region:
+            // the mesh is drawn once per region under that region's own viewport, which is what clips a
+            // label straddling a panel edge to its visible half.
+            int labelFontSize = Mathf.Max(1, Mathf.RoundToInt(DynamicFontPointSize * _zoom));
+            GatherLabels(_currentCache, activeStateName, visibleRect, labelFontSize);
+            FlushLabelBufferGL(canvasScreenOffset, dim);
 
             if (diag)
             {
-                _profiler.Record(GraphProfiler.Phase.Labels, labelsStart);
-                ReportProfilerFrame(frameStart, chromeCacheValid, labelsSkipped: false);
+                _profiler.Record(GraphProfiler.Phase.Labels, labelsStart, labelsStartBytes);
+                ReportProfilerFrame(frameStart, frameStartBytes, chromeCacheValid, labelsSkipped: false);
             }
         }
 
@@ -1789,6 +3107,7 @@ internal sealed class FsmGraphOverlay
                 return;
             }
 
+            bool hitNode = false;
             foreach (NodeLayout node in _currentCache.NodeLayoutCache.Values)
             {
                 if (!node.ScreenRect.Contains(mousePos))
@@ -1796,9 +3115,29 @@ internal sealed class FsmGraphOverlay
                     continue;
                 }
 
+                hitNode = true;
                 if (Event.current.button == 0)
                 {
-                    HandleNodeLeftClick(fsm, node.Name);
+                    // Not yet known to be a click or a move - HandleNodeDrag resolves that once the
+                    // mouse either crosses DragStartThreshold (move) or comes back up first (click,
+                    // fired there via HandleNodeLeftClick), the same tentative-gesture shape the
+                    // transition endpoint drag above uses. Selection therefore lands on MouseUp now
+                    // rather than MouseDown; the double-click-to-force-state window is measured
+                    // between consecutive resolved clicks either way.
+                    FsmStateInfo? pressed = FindStateInfo(fsm, node.Name);
+                    _draggingNode = new DraggingNode
+                    {
+                        StateName = node.Name,
+                        MouseDownScreenPos = mousePos,
+                        OriginalWorldPosition = pressed != null ? pressed.State.Position.position : Vector2.zero,
+                        // A state the snapshot no longer describes can still be clicked (the node came
+                        // from that same snapshot) - it just has no authored position to move relative
+                        // to, so the press stays click-only rather than being dropped outright.
+                        CanMove = pressed != null,
+                        // Read at press time rather than at release: the gesture's meaning is decided by
+                        // what was held when it started, and a modifier let go mid-drag shouldn't change it.
+                        Additive = Event.current.shift || Event.current.control,
+                    };
                 }
                 else if (Event.current.button == 1)
                 {
@@ -1807,6 +3146,27 @@ internal sealed class FsmGraphOverlay
 
                 Event.current.Use();
                 break;
+            }
+
+            // Nothing under the cursor to act on, so the click is about the canvas itself - which on the
+            // right button means "put a new state here", the last of the three right-click meanings the
+            // graph carries (transition row > node > empty canvas, in the same decreasing-specificity
+            // order the hit tests above run in).
+            if (!hitNode && Event.current.button == 1)
+            {
+                AddStateAt(fsm, ScreenToWorld(mousePos, canvasRect));
+                Event.current.Use();
+            }
+
+            // ...and on the left button with a modifier held, "select everything I drag a box around".
+            // Left-drag on the canvas is panning, which is far too common a gesture to give up, so the
+            // marquee takes the modifier - the same one that turns a node click into a group click.
+            // Consuming the MouseDown here is what keeps HandlePanAndZoom (which runs after this) from
+            // also starting a pan underneath it.
+            if (!hitNode && Event.current.button == 0 && (Event.current.shift || Event.current.control))
+            {
+                _marquee = new MarqueeSelection { StartScreenPos = mousePos };
+                Event.current.Use();
             }
         }
     }
@@ -1833,12 +3193,165 @@ internal sealed class FsmGraphOverlay
             _lastNodeClickName = stateName;
         }
 
+        // A plain click replaces the whole group, not just the primary - the group is only ever built up
+        // deliberately (modifier-click, marquee), so an ordinary click on a node is the way out of one.
+        SelectStateExclusively(stateName);
+        _noResultEventName = null;
+
+        // While a search is active, clicking one of the highlighted states retires it for good (see
+        // FsmTabState.VisitedSearchMatches) and scrolls the Actions tab to the action that sends the
+        // event - same FindActionIndexForEvent lookup and _pendingScrollActionIndex handoff
+        // HandleTransitionLeftClick's per-state branch already uses - flagged as the search's answer, so
+        // the panel pulses that one action rather than just quietly selecting it. Retiring the state has
+        // taken its pulse away, so without this the click would remove the only marker on screen and put
+        // nothing in its place.
+        if (_highlightedEventName != null)
+        {
+            _visitedSearchMatches.Add(stateName);
+
+            FsmStateInfo? state = FindStateInfo(fsm, stateName);
+            int? actionIndex = state != null ? FindActionIndexForEvent(fsm, state, _highlightedEventName) : null;
+            if (actionIndex.HasValue)
+            {
+                _pendingScrollActionIndex = actionIndex;
+                _pendingScrollActionIsSearchMatch = true;
+            }
+        }
+    }
+
+    // ---- Multi-state selection ----
+
+    // Whether a node is part of the current selection at all. The primary is checked separately rather
+    // than relied on to be in the group: it's synced in from FsmTabState.SelectedStateName, which other
+    // code (the event search, the panel) also writes, so the two can legitimately disagree for a frame.
+    private bool IsStateSelected(string stateName) =>
+        stateName == _selectedStateName || _selectedStateNames.Contains(stateName);
+
+    private void SelectStateExclusively(string stateName)
+    {
+        _selectedStateNames.Clear();
+        _selectedStateNames.Add(stateName);
         _selectedStateName = stateName;
     }
 
+    // Modifier-click on a node: adds it to the group, or takes it back out if it was already in. Removing
+    // the primary hands that role to whatever is left rather than emptying the panel while states are
+    // still selected; removing the last one leaves nothing selected, which is the only way back to an
+    // empty selection short of clicking another node.
+    private void ToggleStateSelection(string stateName)
+    {
+        EnsurePrimaryInSelection();
+
+        if (_selectedStateNames.Remove(stateName))
+        {
+            if (_selectedStateName == stateName)
+            {
+                _selectedStateName = FirstSelected();
+            }
+        }
+        else
+        {
+            _selectedStateNames.Add(stateName);
+            _selectedStateName = stateName;
+        }
+
+        // A modifier-click is a selection gesture, never half of a double-click into SetState: forcing an
+        // FSM into a state is destructive enough that it should only ever come from the plain gesture.
+        _lastNodeClickTime = double.NegativeInfinity;
+        _lastNodeClickName = null;
+    }
+
+    // The group is the thing every multi-state operation reads, so a primary that isn't in it yet (the
+    // ordinary case: one state selected by a plain click, before any group gesture has happened) has to
+    // join it before that operation can see it.
+    private void EnsurePrimaryInSelection()
+    {
+        if (_selectedStateName != null)
+        {
+            _selectedStateNames.Add(_selectedStateName);
+        }
+    }
+
+    // Any remaining member, in whatever order the set happens to enumerate - there's no meaningful
+    // "next" among states picked in an arbitrary order, and this only decides which one the panel shows.
+    private string? FirstSelected()
+    {
+        foreach (string name in _selectedStateNames)
+        {
+            return name;
+        }
+
+        return null;
+    }
+
+    // Creates an empty state with its top-left corner at the clicked point, under a generated name, and
+    // selects it - so the panel is already showing it and the Actions tab's add box is the next thing to
+    // hand. Deliberately doesn't ask for a name first: naming a state before there is anything in it is
+    // the wrong order round, and the node is right there to be judged once it exists.
+    private void AddStateAt(FsmInfo fsm, Vector2 worldPoint)
+    {
+        string fsmKey = fsm.FsmKey;
+        string stateName = _editManager.GenerateStateName(fsmKey);
+
+        if (!_editManager.AddState(fsmKey, stateName, worldPoint.x, worldPoint.y, out string failureReason))
+        {
+            _logger.LogWarning($"[FsmMaster] Couldn't add a state to fsm '{fsm.FsmName}' on '{fsm.GameObjectName}': {failureReason}.");
+            return;
+        }
+
+        SelectStateExclusively(stateName);
+    }
+
+    // A state FsmMaster created is deleted, an authored one is disabled/re-enabled - the same "added
+    // things are deleted, authored things are disabled" split the Events and Variables tabs draw with
+    // their own red "x", and for the same reason: disabling keeps an original revertible, while a state
+    // that was never there has nothing to revert to.
+    //
+    // Right-clicking any member of a multi-state selection applies the same thing to every member, which
+    // is most of the point of selecting a group: each state still makes its own added-vs-authored decision
+    // (a group can hold both), so this is the per-node meaning repeated, not a separate group meaning. The
+    // members are copied out first because deleting a state takes it back out of the selection.
+    //
+    // The whole group goes through FsmEditManager.RunAsOneHistoryStep, so one right-click is one Undo -
+    // otherwise undoing a group disable would re-enable the states one at a time, and each of those
+    // replays pushing its own counterpart would leave the redo stack describing a half-disabled group that
+    // never existed on screen. Same reasoning as MoveStates for the drag gesture.
     private void HandleNodeRightClick(FsmInfo fsm, string stateName)
     {
-        string fsmKey = FsmIdentity.GetFsmKey(fsm.Component);
+        if (_selectedStateNames.Count > 1 && IsStateSelected(stateName))
+        {
+            var group = new List<string>(_selectedStateNames);
+            _editManager.RunAsOneHistoryStep(fsm.FsmKey, () =>
+            {
+                foreach (string selected in group)
+                {
+                    ToggleStateDisabledOrDelete(fsm, selected);
+                }
+            });
+
+            return;
+        }
+
+        ToggleStateDisabledOrDelete(fsm, stateName);
+    }
+
+    private void ToggleStateDisabledOrDelete(FsmInfo fsm, string stateName)
+    {
+        string fsmKey = fsm.FsmKey;
+
+        if (_editManager.IsAddedState(fsmKey, stateName))
+        {
+            _editManager.RemoveState(fsmKey, stateName);
+
+            _selectedStateNames.Remove(stateName);
+            if (_selectedStateName == stateName)
+            {
+                _selectedStateName = FirstSelected();
+            }
+
+            return;
+        }
+
         FsmEditSet? editSet = _editManager.GetActiveEditSet(fsmKey);
         bool isDisabled = editSet != null && editSet.DisabledStates.Contains(stateName);
 
@@ -1857,16 +3370,23 @@ internal sealed class FsmGraphOverlay
     // owningStateName == "" means a global transition's pseudo-node line. For a per-state transition,
     // selects that state and requests a scroll to whichever action sends this event (correlated against
     // the already-collected FsmActionInfo.Fields - no new reflection walk). For a global transition,
-    // scans every currently open tab (not the whole scene) for the first state with a matching action
-    // and focuses that tab.
+    // toggles the same cross-scene highlight/search an Events-tab row click does (see
+    // HighlightEventAcrossScene/ClearEventHighlightAcrossScene) - clicking the pseudo-node in the graph
+    // is just another entry point into that same feature, not a separate one, so it shares its "ring
+    // every sending state green, open/blink a tab per FSM, never steal focus" behavior rather than the
+    // old jump-straight-to-the-first-match-and-focus-it shortcut.
     private void HandleTransitionLeftClick(FsmInfo fsm, string owningStateName, string eventName)
     {
         if (owningStateName != "")
         {
             _selectedStateName = owningStateName;
 
+            // Deliberately the loose "names this event anywhere" lookup, not the search's sender/target
+            // filtering: the action that fires a state's own outgoing transition is normally an ordinary
+            // self-targeting one (a Wait's finishEvent, a test's isTrue), which is exactly what the search
+            // exists to exclude.
             FsmStateInfo? state = FindStateInfo(fsm, owningStateName);
-            int? actionIndex = state != null ? FindActionIndexForEvent(state, eventName) : null;
+            int? actionIndex = state != null ? FsmEventSenders.FindActionIndexNamingEvent(state, eventName) : null;
             if (actionIndex.HasValue)
             {
                 _pendingScrollActionIndex = actionIndex;
@@ -1875,47 +3395,64 @@ internal sealed class FsmGraphOverlay
             return;
         }
 
-        foreach (FsmTabState tab in _tabManager.Tabs)
+        if (_highlightedEventName == eventName)
         {
-            FsmInfo? candidateFsm = ResolveFsmInfo(tab.FsmKey);
-            if (candidateFsm == null)
-            {
-                continue;
-            }
-
-            foreach (FsmStateInfo state in candidateFsm.States)
-            {
-                int? actionIndex = FindActionIndexForEvent(state, eventName);
-                if (!actionIndex.HasValue)
-                {
-                    continue;
-                }
-
-                tab.SelectedStateName = state.Name;
-                tab.PendingScrollActionIndex = actionIndex;
-                _tabManager.Focus(tab);
-                return;
-            }
+            ClearEventHighlightAcrossScene(eventName);
+        }
+        else
+        {
+            HighlightEventAcrossScene(eventName);
         }
     }
 
     private void HandleTransitionRightClick(FsmInfo fsm, string owningStateName, string eventName)
     {
-        string fsmKey = FsmIdentity.GetFsmKey(fsm.Component);
+        string fsmKey = fsm.FsmKey;
         FsmEditSet? editSet = _editManager.GetActiveEditSet(fsmKey);
         bool isDisabled = editSet != null && editSet.TransitionRetargets.Exists(t =>
             t.StateName == owningStateName && t.EventName == eventName && t.NewToState == TransitionRetarget.DisabledMarker);
 
         if (isDisabled)
         {
+            // Tested before the "is there a transition here" check below, never after: disabling took the
+            // transition off the live FSM (see FsmEditManager.ApplyTransitionRetarget), so looking for it
+            // there would fail on every already-disabled row and swallow the click that re-enables it.
             _editManager.EnableTransition(fsmKey, owningStateName, eventName);
         }
         else
         {
+            // Nothing to disable on a row that stands in for an event only an action names - there is no
+            // transition here to remove and put back, and asking for one would just log a warning.
+            if (owningStateName != "" && ReadCurrentToState(fsm, owningStateName, eventName) == null)
+            {
+                return;
+            }
+
             _editManager.DisableTransition(fsmKey, owningStateName, eventName);
         }
 
         InvalidateGraphCaches();
+    }
+
+    // 0..1 blend toward SearchBackgroundColor for a search-matched state's body. Shares the empty-search
+    // flash's cosine shape and period so the two read as the same animation saying two different things,
+    // and runs continuously rather than for a fixed count - see GatherNodeChrome's search block.
+    internal static float GetSearchPulse() =>
+        (1f - Mathf.Cos(Time.unscaledTime / SearchPulsePeriodSeconds * 2f * Mathf.PI)) * 0.5f;
+
+    // 0..1 blend toward SearchNoResultColor for the empty-search flash, 0 once the pulses are spent.
+    // Cosine rather than sine so each pulse both starts and ends on the resting fill: the node fades up
+    // to red and back down NoResultBlinkCount times and finishes exactly where a successful search's
+    // pseudo-node sits, with no step at either end of the animation.
+    private float GetNoResultBlink()
+    {
+        float elapsed = Time.unscaledTime - _noResultBlinkStartTime;
+        if (elapsed < 0f || elapsed >= SearchPulsePeriodSeconds * NoResultBlinkCount)
+        {
+            return 0f;
+        }
+
+        return (1f - Mathf.Cos(elapsed / SearchPulsePeriodSeconds * 2f * Mathf.PI)) * 0.5f;
     }
 
     private static FsmStateInfo? FindStateInfo(FsmInfo fsm, string stateName)
@@ -1931,37 +3468,244 @@ internal sealed class FsmGraphOverlay
         return null;
     }
 
-    // Scans a state's already-collected FsmActionInfo.Fields (from FsmDataCollector - the same generic
-    // reflection walk it already does for read-only display, not a new one) for a field whose value is
-    // an FsmEvent with a matching .Name, or an FsmEvent[] containing one - compared by name, not
-    // reference, since FsmEvent.GetFsmEvent only interns while PlayMakerGlobals.IsPlaying and
-    // PlayMakerFsmOps.AddGlobalTransition builds events via `new FsmEvent(...)` instead of that interning path.
-    // First match wins, consistent with FsmEditManager.FindExitEvent's own first/last-match precedent.
-    private static int? FindActionIndexForEvent(FsmStateInfo state, string eventName)
+    // Index of the first action in state that could fire eventName at the FSM the current search started
+    // from, or null. Deliberately not "any action mentioning this event": see FsmEventSenders for what
+    // does and doesn't count, and why. Runs off the already-collected FsmActionInfo.Fields
+    // (FsmDataCollector's generic walk, which it does for read-only display anyway), so this adds no
+    // reflection of its own beyond a once-per-action-type sender test.
+    private int? FindActionIndexForEvent(FsmInfo owningFsm, FsmStateInfo state, string eventName)
     {
-        for (int actionIndex = 0; actionIndex < state.Actions.Count; actionIndex++)
-        {
-            foreach (FsmActionFieldInfo field in state.Actions[actionIndex].Fields)
-            {
-                if (field.FieldValue is FsmEvent fsmEvent && fsmEvent.Name == eventName)
-                {
-                    return actionIndex;
-                }
+        return FsmEventSenders.FindSendingActionIndex(state, owningFsm.Fsm, ResolveSearchOrigin(), eventName);
+    }
 
-                if (field.FieldValue is FsmEvent[] fsmEvents)
-                {
-                    foreach (FsmEvent? candidate in fsmEvents)
-                    {
-                        if (candidate != null && candidate.Name == eventName)
-                        {
-                            return actionIndex;
-                        }
-                    }
-                }
+    // The FSM the current search is being run on behalf of, or null if there isn't one (nothing searched
+    // for yet, or its object has since been destroyed - ResolveFsmInfo already returns null for a
+    // destroyed component, and FsmEventSenders treats a null origin as "don't filter by target").
+    private PlayMakerFSM? ResolveSearchOrigin()
+    {
+        return _searchOriginFsmKey == null ? null : ResolveFsmInfo(_searchOriginFsmKey)?.Component;
+    }
+
+    // ---- Cross-scene event search (Events tab row click) ----
+
+    // Called from the loader's own Update loop when an Events-tab row toggles a global event's search ON
+    // (see FsmActiveStatePanel.PendingEventHighlightToggle) - finds every live FSM in the current scene,
+    // not just already-open tabs (walks _snapshot.Fsms, resolving each one's full FsmInfo via
+    // ResolveFsmInfo, which memoizes so a tab that's already open pays no extra reflection cost here).
+    // For every FSM with at least one action that could send eventName *to the FSM the search started
+    // from* (the active tab's - see FsmEventSenders for how "could send to" is decided), opens a tab for
+    // it if one isn't already open (FsmTabManager.EnsureOpenReturning - never steals focus from whichever
+    // tab the player already had active) and sets that tab's own HighlightedEventName, so its graph pulses
+    // the matching states in SearchBackgroundColor whenever it's drawn. A tab this call had to newly open (or that
+    // was already open but not the active one) is additionally flagged EventHighlightBlink, so
+    // FsmTabStripPanel can pulse its select button until the player actually focuses it - the active tab
+    // itself never blinks, since the player is already looking at it.
+    //
+    // Every participating tab is also *deselected*. The searched event's own pseudo-node is what's
+    // selected now (it draws with the selection outline - see the pseudo-node pass in DrawCachedGraph),
+    // and the point of the rings is to send the player looking; pre-selecting a state for them would
+    // both fight that outline for "what's selected" and quietly pick one match out of however many. A
+    // search that ends up matching nothing is no exception - it still owns the selection, and reports
+    // the empty result by flashing its own pseudo-node instead (see MarkSearchEmpty).
+    //
+    // Only the searching FSM's own tab is updated synchronously here, so the click it came from lands on
+    // the same frame it was made; the scan over the rest of the scene is handed to RunEventSearch, which
+    // spreads itself across however many frames it needs. Matches therefore appear progressively - tabs
+    // open and rings light up over the next handful of frames rather than all at once behind a stall.
+    internal void HighlightEventAcrossScene(string eventName)
+    {
+        if (_snapshot == null)
+        {
+            _logger.LogInfo($"[FsmMaster] Event search: '{eventName}' - no scene snapshot yet, nothing to search.");
+            return;
+        }
+
+        // Whatever a previous search reported is superseded the moment a new one starts, empty result
+        // marker included - otherwise a stale red pulse would sit on the old event's pseudo-node
+        // alongside the new search's own outline.
+        ClearNoResultMarkers();
+
+        // Set before RunEventSearch's first FindActionIndexForEvent call, which reads it back through
+        // ResolveSearchOrigin to decide whether a candidate sender can actually reach the searcher.
+        FsmTabState? activeTab = _tabManager.GetActive();
+        string? activeFsmKey = activeTab?.FsmKey;
+        _searchOriginFsmKey = activeFsmKey;
+
+        // The searching FSM's own tab joins the search even when nothing on it sends the event, so its
+        // pseudo-node draws selected and its own selection clears - otherwise clicking an event that only
+        // other objects send would leave the tab the player is looking at unchanged.
+        if (activeTab != null && activeTab.HighlightedEventName != eventName)
+        {
+            activeTab.HighlightedEventName = eventName;
+            activeTab.SelectedStateName = null;
+            activeTab.SelectedStateNames.Clear();
+            activeTab.VisitedSearchMatches.Clear();
+        }
+
+        // Copied rather than iterated in place: _snapshot.Fsms grows mid-scene whenever a newly-
+        // instantiated FSM reaches TryAddFsm, and this scan is now suspended across frames, so the live
+        // list can very much change underneath it. An FSM that appears after the search starts simply
+        // isn't part of it, which is what the previous single-frame scan also did.
+        //
+        // Prefab templates are left out: the question this answers is which FSM currently in play can
+        // send the clicked event here, and a template isn't running - including them would also mean
+        // paying for a full reflected collection of every FSM loaded in the game rather than of the ones
+        // in the room.
+        var candidates = new List<FsmIdentityInfo>(_snapshot.Fsms.Count);
+        foreach (FsmIdentityInfo identity in _snapshot.Fsms)
+        {
+            if (!identity.IsPrefab)
+            {
+                candidates.Add(identity);
             }
         }
 
-        return null;
+        _logger.LogInfo($"[FsmMaster] Event search: searching {candidates.Count} live FSM(s) in scene '{_snapshot.SceneName}' for one that can send '{eventName}' here...");
+
+        _eventSearch = RunEventSearch(eventName, activeFsmKey, candidates);
+    }
+
+    // The cross-scene scan itself, suspended and resumed by StepEventSearch once per frame. Yields
+    // whenever it has used up EventSearchFrameBudgetSeconds, always after finishing the FSM it's on, so
+    // one FSM's worth of progress is guaranteed per frame no matter how expensive that FSM turns out to
+    // be. The yielded value is never read - this is pumped by hand, not by Unity's coroutine scheduler.
+    private IEnumerator RunEventSearch(string eventName, string? activeFsmKey, List<FsmIdentityInfo> candidates)
+    {
+        int matchCount = 0;
+        int unreadableCount = 0;
+        float sliceEnd = Time.realtimeSinceStartup + EventSearchFrameBudgetSeconds;
+
+        foreach (FsmIdentityInfo identity in candidates)
+        {
+            if (identity.Component != null)
+            {
+                string fsmKey = identity.FsmKey;
+                FsmInfo? info = ResolveFsmInfo(fsmKey);
+                if (info != null && info.ActionsUnavailable)
+                {
+                    // Its actions can't be read until its object goes active (see
+                    // FsmDataCollector.CollectStateActions), so it can't be scanned - counted and
+                    // reported below rather than passed off as a searched-and-clean FSM.
+                    unreadableCount++;
+                }
+                else if (info != null && TryHighlightSender(info, identity, fsmKey, activeFsmKey, eventName))
+                {
+                    matchCount++;
+                }
+            }
+
+            if (Time.realtimeSinceStartup >= sliceEnd)
+            {
+                yield return null;
+                sliceEnd = Time.realtimeSinceStartup + EventSearchFrameBudgetSeconds;
+            }
+        }
+
+        string skipped = unreadableCount > 0 ? $" ({unreadableCount} not yet activated, actions unreadable - skipped)" : "";
+        _logger.LogInfo($"[FsmMaster] Event search: '{eventName}' - {matchCount} matching FSM(s) found.{skipped}");
+
+        if (matchCount == 0)
+        {
+            MarkSearchEmpty(eventName, activeFsmKey);
+        }
+    }
+
+    // One candidate FSM's worth of the scan above: opens/flags its tab and returns true if any of its
+    // states holds an action that could send eventName to the searching FSM.
+    private bool TryHighlightSender(FsmInfo info, FsmIdentityInfo identity, string fsmKey, string? activeFsmKey, string eventName)
+    {
+        FsmStateInfo? firstMatch = null;
+        foreach (FsmStateInfo state in info.States)
+        {
+            if (FindActionIndexForEvent(info, state, eventName).HasValue)
+            {
+                firstMatch = state;
+                break;
+            }
+        }
+
+        if (firstMatch == null)
+        {
+            return false;
+        }
+
+        _logger.LogInfo($"[FsmMaster] Event search: '{eventName}' sent by '{info.FsmName}' on '{info.GameObjectName}' (state '{firstMatch.Name}').");
+
+        FsmTabState tab = _tabManager.EnsureOpenReturning(identity);
+        tab.HighlightedEventName = eventName;
+        tab.SelectedStateName = null;
+        tab.SelectedStateNames.Clear();
+        tab.VisitedSearchMatches.Clear();
+
+        if (fsmKey != activeFsmKey)
+        {
+            tab.EventHighlightBlink = true;
+        }
+
+        return true;
+    }
+
+    // A scan that matched nothing leaves the search exactly as a successful one would - still armed, its
+    // pseudo-node still selected, the previously selected state still cleared - and only adds the flash
+    // that reports the empty result (see the pseudo-node pass in DrawCachedGraph). Without it, an empty
+    // search is indistinguishable from a click that did nothing at all: no tabs open, no rings appear,
+    // and the only difference on screen is which pseudo-node wears the selection.
+    private void MarkSearchEmpty(string eventName, string? activeFsmKey)
+    {
+        FsmTabState? searchingTab = activeFsmKey != null ? _tabManager.Find(activeFsmKey) : null;
+        if (searchingTab != null)
+        {
+            searchingTab.NoResultEventName = eventName;
+            searchingTab.NoResultBlinkStartTime = Time.unscaledTime;
+        }
+    }
+
+    private void ClearNoResultMarkers()
+    {
+        foreach (FsmTabState tab in _tabManager.Tabs)
+        {
+            tab.NoResultEventName = null;
+        }
+    }
+
+    // Advances the in-flight search by one frame's slice - called unconditionally from Update, including
+    // while the overlay is hidden, so a search started just before the player toggled the tool off still
+    // finishes rather than sitting half-applied until they toggle it back on.
+    private void StepEventSearch()
+    {
+        if (_eventSearch != null && !_eventSearch.MoveNext())
+        {
+            _eventSearch = null;
+        }
+    }
+
+    // Drops the in-flight search, if any. Cancelling is exactly this - the enumerator holds no resource
+    // beyond its own captured state - so whatever tabs it had already highlighted stay as they are,
+    // matching how a completed search is left alone until it's explicitly toggled off.
+    private void CancelEventSearch() => _eventSearch = null;
+
+    // Toggle-off counterpart to HighlightEventAcrossScene above - cancels the scan if it's still running,
+    // then clears HighlightedEventName/EventHighlightBlink from every open tab currently showing
+    // eventName's highlight. Never closes a tab HighlightEventAcrossScene opened - only the highlight/
+    // blink turn off, since auto-closing could discard a tab the player has since started using for
+    // something else.
+    internal void ClearEventHighlightAcrossScene(string eventName)
+    {
+        _logger.LogInfo($"[FsmMaster] Event search: '{eventName}' cleared.");
+
+        CancelEventSearch();
+        ClearNoResultMarkers();
+        _searchOriginFsmKey = null;
+
+        foreach (FsmTabState tab in _tabManager.Tabs)
+        {
+            if (tab.HighlightedEventName == eventName)
+            {
+                tab.HighlightedEventName = null;
+                tab.EventHighlightBlink = false;
+                tab.VisitedSearchMatches.Clear();
+            }
+        }
     }
 
     // ---- Transition hit-testing ----
@@ -2046,6 +3790,31 @@ internal sealed class FsmGraphOverlay
         owningStateName = "";
         eventName = "";
         return false;
+    }
+
+    // The state whose node contains a point on screen, for a drag that started outside the graph
+    // entirely - the Events tab's rows, which are uGUI and hit-test in their own coordinate space, so
+    // the caller converts to this one (top-left origin, the space every layout Rect below is in) before
+    // asking. Answered against the named FSM's own layout cache rather than whichever graph was drawn
+    // last, so a drop can never land on a pinned tab's ghost graph that happens to overlap the active
+    // one. Null when the point isn't over any of that FSM's nodes, including when it has never been
+    // drawn (no cache entry yet) - a drop with nowhere to land is simply cancelled.
+    internal string? TryResolveStateAtScreenPoint(string fsmKey, Vector2 screenPoint)
+    {
+        if (!_isVisible || !_layoutCachesByFsmKey.TryGetValue(fsmKey, out GraphLayoutCache? cache) || cache.NodeLayoutCache == null)
+        {
+            return null;
+        }
+
+        foreach (NodeLayout node in cache.NodeLayoutCache.Values)
+        {
+            if (node.ScreenRect.Contains(screenPoint))
+            {
+                return node.Name;
+            }
+        }
+
+        return null;
     }
 
     // Wider tolerance along the whole sampled polyline, not just its endpoints - used both for the
@@ -2174,6 +3943,178 @@ internal sealed class FsmGraphOverlay
         CommitTransitionDrag(fsm, dragging, current.mousePosition);
     }
 
+    // ---- Node drag-to-move ----
+
+    // Called every OnGUI pass alongside HandleTransitionDrag - a no-op unless a press on a node armed the
+    // gesture there. A press that comes back up without crossing DragStartThreshold resolves as the plain
+    // node click it always was (selection, and the double-click force-state check); one that crosses it
+    // moves the state's node instead, committed once on release rather than written through on every
+    // MouseDrag: a move bumps the edit generation, which is a full RebuildNodeLayoutCache, and paying for
+    // one of those per drag event on a large FSM is exactly the per-frame relayout DrawGraph's pan-only
+    // fast path exists to avoid. The in-progress position is shown as an outline ghost instead (see
+    // DrawCachedGraph's dynamic chrome pass).
+    private void HandleNodeDrag(FsmInfo fsm)
+    {
+        if (_draggingNode == null)
+        {
+            return;
+        }
+
+        Event current = Event.current;
+
+        if (current.type == EventType.MouseDrag)
+        {
+            if (_draggingNode.CanMove && !_draggingNode.HasCrossedThreshold
+                && Vector2.Distance(current.mousePosition, _draggingNode.MouseDownScreenPos) >= DragStartThreshold)
+            {
+                _draggingNode.HasCrossedThreshold = true;
+            }
+
+            current.Use();
+            return;
+        }
+
+        if (current.type != EventType.MouseUp)
+        {
+            return;
+        }
+
+        DraggingNode dragging = _draggingNode;
+        _draggingNode = null;
+        current.Use();
+
+        if (!dragging.HasCrossedThreshold)
+        {
+            if (dragging.Additive)
+            {
+                ToggleStateSelection(dragging.StateName);
+            }
+            else
+            {
+                HandleNodeLeftClick(fsm, dragging.StateName);
+            }
+
+            return;
+        }
+
+        // World delta rather than screen: FsmState.Position is in PlayMaker's own unbounded editor-canvas
+        // space, which the graph draws through WorldToScreen's pan/zoom, so the cursor's travel has to be
+        // divided back out by the zoom to land the node under where it was released. Panning mid-drag
+        // isn't possible (the same left button is held), so _panWorldCenter can't have moved underneath
+        // this.
+        Vector2 worldDelta = (current.mousePosition - dragging.MouseDownScreenPos) / _zoom;
+        string fsmKey = fsm.FsmKey;
+
+        // No InvalidateGraphCaches on either branch, unlike the transition edits: those change data the
+        // FsmInfo DTO froze at collect time, while a node's position is read live off FsmState.Position on
+        // every layout rebuild - and the edit's own edit-generation bump already forces that rebuild.
+        if (DraggedGroupMoves(fsm, dragging, worldDelta) is { } groupMoves)
+        {
+            _editManager.MoveStates(fsmKey, groupMoves);
+            return;
+        }
+
+        Vector2 moved = dragging.OriginalWorldPosition + worldDelta;
+        _editManager.MoveState(fsmKey, dragging.StateName, moved.x, moved.y);
+    }
+
+    // Dragging any member of a multi-state selection moves the whole group by the same delta - null when
+    // the pressed node isn't part of one, which is the ordinary single-node move. Each member's starting
+    // point is read here rather than at press time: nothing has moved yet (the drag only commits on
+    // release), so the live FsmState.Position is still where each node was when the press landed, and
+    // there's no reason to snapshot the whole group on a press that usually turns out to be a click.
+    private List<StatePositionOverride>? DraggedGroupMoves(FsmInfo fsm, DraggingNode dragging, Vector2 worldDelta)
+    {
+        if (_selectedStateNames.Count <= 1 || !IsStateSelected(dragging.StateName))
+        {
+            return null;
+        }
+
+        var moves = new List<StatePositionOverride>(_selectedStateNames.Count);
+        foreach (string stateName in _selectedStateNames)
+        {
+            // Same reason DraggingNode.CanMove exists: a selected state the snapshot no longer describes
+            // has no authored position to move relative to, so it simply sits this move out.
+            FsmStateInfo? state = FindStateInfo(fsm, stateName);
+            if (state == null)
+            {
+                continue;
+            }
+
+            Vector2 origin = state.State.Position.position;
+            moves.Add(new StatePositionOverride
+            {
+                StateName = stateName,
+                X = origin.x + worldDelta.x,
+                Y = origin.y + worldDelta.y,
+            });
+        }
+
+        return moves.Count > 0 ? moves : null;
+    }
+
+    // ---- Marquee selection ----
+
+    // Called every OnGUI pass alongside HandleNodeDrag - a no-op unless a modifier-held press on empty
+    // canvas armed the gesture in DrawCachedGraph. Every node the released box touches joins the
+    // selection; nothing is taken out of it, so several boxes can be dragged in a row to build a group up
+    // (and a plain click on any node is the way back to one state). Touching, not containing: a node
+    // partly off the edge of the box is one the box was clearly drawn around, and requiring full
+    // containment on a graph zoomed in far enough that a single node fills the screen would make the
+    // gesture unusable exactly where it's most wanted.
+    private void HandleMarqueeSelect()
+    {
+        if (_marquee == null)
+        {
+            return;
+        }
+
+        Event current = Event.current;
+
+        if (current.type == EventType.MouseDrag)
+        {
+            current.Use();
+            return;
+        }
+
+        if (current.type != EventType.MouseUp)
+        {
+            return;
+        }
+
+        Rect box = _marquee.BoxTo(current.mousePosition);
+        _marquee = null;
+        current.Use();
+
+        // A modifier-click on empty canvas that never became a box - deliberately not a "clear the
+        // selection", since the same press with a node under it toggles one member rather than replacing
+        // the group, and a stray modifier-click shouldn't discard a group that took several to build.
+        if (box.width < DragStartThreshold && box.height < DragStartThreshold)
+        {
+            return;
+        }
+
+        // Nothing laid out to select against - the box was dragged over a graph that hasn't been through
+        // RebuildNodeLayoutCache yet (or whose cache was dropped mid-gesture by a structural edit).
+        if (_currentCache.NodeLayoutCache == null)
+        {
+            return;
+        }
+
+        EnsurePrimaryInSelection();
+
+        foreach (NodeLayout node in _currentCache.NodeLayoutCache.Values)
+        {
+            if (!node.ScreenRect.Overlaps(box))
+            {
+                continue;
+            }
+
+            _selectedStateNames.Add(node.Name);
+            _selectedStateName ??= node.Name;
+        }
+    }
+
     // Resolves the drag preview's anchor point AND its exit direction together, re-picked against the
     // live mouse position every call (not cached from layout time) - see the Repaint call site above.
     // For a per-state row this re-runs the same left/right-edge choice PickExitDirection makes for a
@@ -2234,8 +4175,10 @@ internal sealed class FsmGraphOverlay
     // graph - relocates this transition to originate there and adopt that event's name, deleting
     // whatever transition previously occupied that slot (RetargetTransitionEvent); (2) a state's
     // title/body - retargets just the ToState, keeping the same origin/event (the existing, already-
-    // tested ApplyTransitionRetarget path). Dropping back onto the same slot/state it started from is a
-    // no-op either way.
+    // tested ApplyTransitionRetarget path), or creates the transition outright when the row being dragged
+    // stands for an event this state's actions fire that nothing here catches (AddStateTransition, which
+    // is how such an event gets wired up in the first place). Dropping back onto the same slot/state it
+    // started from is a no-op either way.
     //
     // Priority (1) deliberately tests the row/pseudo-node's own small labeled Rect (TryHitTestEventNodeBox),
     // NOT the connecting curve (TryHitTestTransitionLine, used for plain clicks elsewhere): an incoming
@@ -2247,7 +4190,7 @@ internal sealed class FsmGraphOverlay
     // entirely within its own owning state (or its own free-standing pseudo-node), never inside a neighbor.
     private void CommitTransitionDrag(FsmInfo fsm, DraggingTransition dragging, Vector2 dropScreenPos)
     {
-        string fsmKey = FsmIdentity.GetFsmKey(fsm.Component);
+        string fsmKey = fsm.FsmKey;
 
         if (TryHitTestEventNodeBox(dropScreenPos, out string targetOwnerStateName, out string targetEventName))
         {
@@ -2257,6 +4200,10 @@ internal sealed class FsmGraphOverlay
                 return;
             }
 
+            // No transition behind the dragged row (an event only this state's actions name) - there is
+            // nothing to relocate onto another event's slot, and adopting that event's name would just
+            // describe a different event from the one the actions here fire. Dropping such a row on a
+            // STATE does create a transition for it, below.
             string? currentToState = ReadCurrentToState(fsm, dragging.OwningStateName, dragging.EventName);
             if (currentToState == null)
             {
@@ -2280,12 +4227,29 @@ internal sealed class FsmGraphOverlay
                 continue;
             }
 
+            // Dropping back on the row's own state is a no-op rather than a self-transition: the gesture
+            // starts inside that node, so a short drag that never leaves it would otherwise wire a state's
+            // own event straight back into itself by accident.
             if (node.Name == dragging.OwningStateName)
             {
                 return;
             }
 
-            _editManager.RetargetTransitionToState(fsmKey, dragging.OwningStateName, dragging.EventName, node.Name);
+            // A row with no transition behind it stands for an event this state's actions fire that nothing
+            // here catches, so there is nothing to retarget - dropping it on a state is what wires it up.
+            if (dragging.OwningStateName != "" && ReadCurrentToState(fsm, dragging.OwningStateName, dragging.EventName) == null)
+            {
+                if (!_editManager.AddStateTransition(fsmKey, dragging.OwningStateName, dragging.EventName, node.Name, out string failureReason))
+                {
+                    _logger.LogWarning($"[FsmMaster] Couldn't add transition '{dragging.EventName}' -> '{node.Name}' on state '{dragging.OwningStateName}': {failureReason}");
+                    return;
+                }
+            }
+            else
+            {
+                _editManager.RetargetTransitionToState(fsmKey, dragging.OwningStateName, dragging.EventName, node.Name);
+            }
+
             InvalidateGraphCaches();
             return;
         }
@@ -2322,7 +4286,11 @@ internal sealed class FsmGraphOverlay
             _panWorldCenter -= current.delta / _zoom;
             current.Use();
         }
-        else if (current.type == EventType.ScrollWheel && canvasRect.Contains(current.mousePosition) && !IsPointerOverUi())
+        // Zooming is suppressed for as long as a press on a node is unresolved (see HandleNodeDrag): that
+        // gesture measures its move as a screen delta divided by the zoom it committed at, so a zoom
+        // landing part-way through it would move the node by a different distance than the ghost showed.
+        else if (current.type == EventType.ScrollWheel && _draggingNode == null
+            && canvasRect.Contains(current.mousePosition) && !IsPointerOverUi())
         {
             _zoom = Mathf.Clamp(_zoom - current.delta.y * ZoomSpeed, MinZoom, MaxZoom);
             current.Use();
@@ -2373,7 +4341,7 @@ internal sealed class FsmGraphOverlay
     // state for the per-frame highlight overlay (only the few affected nodes, into _dynamicChromeBuffer,
     // drawn on top). Splitting it this way is what keeps the base geometry cached across a boss's rapid
     // state changes - only the highlight redraws each frame. See DrawCachedGraph's two chrome passes.
-    private void GatherNodeChrome(NodeLayout node, bool isActive, bool isSelected, float? fadeT)
+    private void GatherNodeChrome(NodeLayout node, bool isActive, bool isSelected, float? fadeT, bool isSearchMatch)
     {
         // One shared radius for every rounded rect belonging to this node (rings, outline, title, last
         // row) - see GetNodeCornerRadius for why they must share one value rather than each clamping its
@@ -2454,6 +4422,19 @@ internal sealed class FsmGraphOverlay
             : fadeT.HasValue
                 ? Color.Lerp(_colors.ActiveTitleBackgroundColor.Value, node.FillColor, fadeT.Value)
                 : node.FillColor;
+
+        // A match's whole body pulses toward SearchBackgroundColor on top of whatever it would otherwise
+        // be, title band and transition rows alike. This is the *only* thing marking a match - there is
+        // deliberately no ring around it, since a few pixels of outline is effectively invisible at the
+        // zoom a large FSM is actually read at, which is where a search needs to be findable. Unlike the
+        // empty-search flash it doesn't stop after a few pulses: it lasts until that state is selected
+        // (see FsmTabState.VisitedSearchMatches) or the search is cleared.
+        float searchPulse = isSearchMatch ? GetSearchPulse() : 0f;
+        if (isSearchMatch)
+        {
+            titleFillColor = Color.Lerp(titleFillColor, _colors.SearchBackgroundColor.Value, searchPulse);
+        }
+
         AddRoundedRectToChromeBuffer(node.TitleRect, cornerRadius, titleFillColor, roundTop: true, roundBottom: titleIsOnlyBand);
 
         // Title/row divider - same color as the inner ring, so every separator reads as one consistent
@@ -2464,6 +4445,10 @@ internal sealed class FsmGraphOverlay
             AddFilledRectToChromeBuffer(new Rect(node.ScreenRect.x, node.TitleRect.yMax - dividerThickness / 2f, node.ScreenRect.width, dividerThickness), innerOutlineColor);
         }
 
+        Color rowFillColor = isSearchMatch
+            ? Color.Lerp(_colors.TransitionRowBackgroundColor.Value, _colors.SearchBackgroundColor.Value, searchPulse)
+            : _colors.TransitionRowBackgroundColor.Value;
+
         for (int i = 0; i < node.Rows.Count; i++)
         {
             TransitionRow row = node.Rows[i];
@@ -2471,11 +4456,25 @@ internal sealed class FsmGraphOverlay
 
             if (isLastRow)
             {
-                AddRoundedRectToChromeBuffer(row.Rect, cornerRadius, _colors.TransitionRowBackgroundColor.Value, roundTop: false, roundBottom: true);
+                AddRoundedRectToChromeBuffer(row.Rect, cornerRadius, rowFillColor, roundTop: false, roundBottom: true);
             }
             else
             {
-                AddFilledRectToChromeBuffer(row.Rect, _colors.TransitionRowBackgroundColor.Value);
+                AddFilledRectToChromeBuffer(row.Rect, rowFillColor);
+            }
+
+            // A row with no target draws its hollow marker where a targeted row's line leaves the box -
+            // filled in the row's own background so it reads as a ring, i.e. as an endpoint that connects to
+            // nothing, against the arrowheads every other row ends in.
+            if (!row.HasTarget)
+            {
+                float markerSize = UncoveredEventMarkerSize * _zoom;
+                Vector2 markerCenter = row.CurvePoints[0];
+                var markerRect = new Rect(markerCenter.x - markerSize / 2f, markerCenter.y - markerSize / 2f, markerSize, markerSize);
+                Color markerColor = node.IsDisabled || row.IsDisabled
+                    ? _colors.DisabledEventTextColor.Value
+                    : _colors.TransitionColors[node.ColorIndex].Value;
+                AddRoundedRectOutlineToChromeBuffer(markerRect, rowFillColor, markerColor, NodeBorderThickness * _zoom);
             }
 
             if (!standardBoxStyle && !isLastRow)
@@ -2652,6 +4651,10 @@ internal sealed class FsmGraphOverlay
     // points at whichever FsmKey is drawing) so a rebuild copies the buffer into these instead of
     // allocating fresh arrays. List.Clear keeps the backing array, so after warmup a rebuild allocates
     // nothing; SetVertices/SetColors/SetTriangles then bulk-copy them into the mesh natively.
+    // Only the label mesh carries UVs (chrome and lines are untextured vertex-color geometry), so this
+    // stays empty for those and is set on the mesh only when non-empty.
+    private readonly List<Vector2> _meshUvScratch = new();
+
     private readonly List<Vector3> _meshVertsScratch = new();
     private readonly List<Color> _meshColorsScratch = new();
     private readonly List<int> _meshIndicesScratch = new();
@@ -2710,6 +4713,268 @@ internal sealed class FsmGraphOverlay
         ResetGlViewport();
     }
 
+    // Walks every visible label into LabelVertexBuffer as textured glyph quads, or leaves the previous
+    // frame's buffer untouched when nothing it depends on has changed. Two passes over the same text:
+    // every string is requested into the font atlas first, then the glyphs are read back. They cannot be
+    // interleaved - a request that forces the atlas to repack invalidates the UVs of every glyph read
+    // before it, which would leave part of the graph rendering slices of the wrong characters.
+    private void GatherLabels(GraphLayoutCache cache, string? activeStateName, Rect visibleRect, int fontSize)
+    {
+        if (_dynamicFont == null || cache.NodeLayoutCache == null)
+        {
+            return;
+        }
+
+        bool valid = cache.LabelCacheLayoutVersion == cache.NodeLayoutVersion
+            && cache.LabelCacheVisibleRect == visibleRect
+            && cache.LabelCacheActiveStateName == activeStateName
+            && cache.LabelCacheConfigGeneration == _performance.Generation
+            && cache.LabelCacheFontSize == fontSize
+            && cache.LabelCacheFontTextureVersion == _fontTextureVersion;
+
+        if (valid)
+        {
+            return;
+        }
+
+        Font font = _dynamicFont;
+
+        // Pass one: every glyph this frame needs, into the atlas.
+        if (cache.GlobalPseudoNodeCache != null)
+        {
+            foreach (GlobalPseudoNodeLayout pseudo in cache.GlobalPseudoNodeCache)
+            {
+                if (pseudo.Rect.Overlaps(visibleRect))
+                {
+                    font.RequestCharactersInTexture(pseudo.EventName, fontSize, FontStyle.Normal);
+                }
+            }
+        }
+
+        foreach (NodeLayout node in cache.NodeLayoutCache.Values)
+        {
+            if (!node.ScreenRect.Overlaps(visibleRect))
+            {
+                continue;
+            }
+
+            font.RequestCharactersInTexture(node.Name, fontSize, FontStyle.Bold);
+
+            foreach (TransitionRow row in node.Rows)
+            {
+                font.RequestCharactersInTexture(row.EventName, fontSize, FontStyle.Normal);
+            }
+        }
+
+        // Pass two: read the (now stable) glyph metrics and UVs into quads.
+        cache.LabelVertexBuffer.Clear();
+
+        if (cache.GlobalPseudoNodeCache != null)
+        {
+            foreach (GlobalPseudoNodeLayout pseudo in cache.GlobalPseudoNodeCache)
+            {
+                if (pseudo.Rect.Overlaps(visibleRect))
+                {
+                    AppendLabelGlyphs(cache, pseudo.EventName, pseudo.Rect, _colors.GlobalPseudoNodeTextColor.Value, fontSize, FontStyle.Normal);
+                }
+            }
+        }
+
+        foreach (NodeLayout node in cache.NodeLayoutCache.Values)
+        {
+            if (!node.ScreenRect.Overlaps(visibleRect))
+            {
+                continue;
+            }
+
+            bool nodeIsActive = !node.IsDisabled && activeStateName != null && node.Name == activeStateName;
+            Color titleColor = node.IsDisabled
+                ? _colors.DisabledTitleTextColor.Value
+                : nodeIsActive ? _colors.ActiveTitleTextColor.Value : Color.white;
+            Color eventColor = node.IsDisabled
+                ? _colors.DisabledEventTextColor.Value
+                : _colors.TransitionColors[node.ColorIndex].Value;
+
+            AppendLabelGlyphs(cache, node.Name, node.TitleRect, titleColor, fontSize, FontStyle.Bold);
+
+            foreach (TransitionRow row in node.Rows)
+            {
+                // A row with no target keeps its marker at its trailing edge (see GatherNodeChrome), so its
+                // name centers in what's left of the row instead of running under the marker.
+                Rect labelRect = row.Rect;
+                if (!row.HasTarget)
+                {
+                    labelRect.width = Mathf.Max(0f, labelRect.width - UncoveredEventMarkerReserve());
+                }
+
+                AppendLabelGlyphs(cache, row.EventName, labelRect, eventColor, fontSize, FontStyle.Normal);
+            }
+        }
+
+        cache.LabelBufferRevision++;
+        cache.LabelCacheLayoutVersion = cache.NodeLayoutVersion;
+        cache.LabelCacheVisibleRect = visibleRect;
+        cache.LabelCacheActiveStateName = activeStateName;
+        cache.LabelCacheConfigGeneration = _performance.Generation;
+        cache.LabelCacheFontSize = fontSize;
+        cache.LabelCacheFontTextureVersion = _fontTextureVersion;
+    }
+
+    // One string, centered in its rect, as six vertices per glyph. Matches what the GUIStyles it replaces
+    // asked for: MiddleCenter alignment, no word wrap, and clipping to the rect - here by dropping any
+    // glyph that would fall outside it rather than splitting one, which is invisible at these sizes since
+    // a clipped label is already unreadable at the point it starts losing characters.
+    private void AppendLabelGlyphs(GraphLayoutCache cache, string text, Rect rect, Color color, int fontSize, FontStyle style)
+    {
+        if (_dynamicFont == null || string.IsNullOrEmpty(text))
+        {
+            return;
+        }
+
+        Font font = _dynamicFont;
+
+        float width = 0f;
+        for (int i = 0; i < text.Length; i++)
+        {
+            if (font.GetCharacterInfo(text[i], out CharacterInfo measured, fontSize, style))
+            {
+                width += measured.advance;
+            }
+        }
+
+        // Baseline from the font's own ascent scaled to the requested size, rather than a fraction of the
+        // rect: it keeps text sitting on a consistent line whatever the row height, which is what makes a
+        // node's title and its transition rows read as the same typographic grid.
+        float ascent = font.ascent * fontSize / (float)Mathf.Max(1, font.fontSize);
+        float penX = rect.x + ((rect.width - width) * 0.5f);
+        float baselineY = rect.y + ((rect.height + ascent) * 0.5f);
+
+        for (int i = 0; i < text.Length; i++)
+        {
+            if (!font.GetCharacterInfo(text[i], out CharacterInfo glyph, fontSize, style))
+            {
+                continue;
+            }
+
+            float left = penX + glyph.minX;
+            float right = penX + glyph.maxX;
+
+            // Screen space here is y-down (the same convention the chrome geometry uses), while the
+            // glyph's own minY/maxY are measured upward from the baseline - hence the subtraction.
+            float top = baselineY - glyph.maxY;
+            float bottom = baselineY - glyph.minY;
+
+            if (left >= rect.xMin && right <= rect.xMax)
+            {
+                var topLeft = new Vector2(left, top);
+                var topRight = new Vector2(right, top);
+                var bottomRight = new Vector2(right, bottom);
+                var bottomLeft = new Vector2(left, bottom);
+
+                cache.LabelVertexBuffer.Add((topLeft, glyph.uvTopLeft, color));
+                cache.LabelVertexBuffer.Add((topRight, glyph.uvTopRight, color));
+                cache.LabelVertexBuffer.Add((bottomRight, glyph.uvBottomRight, color));
+
+                cache.LabelVertexBuffer.Add((topLeft, glyph.uvTopLeft, color));
+                cache.LabelVertexBuffer.Add((bottomRight, glyph.uvBottomRight, color));
+                cache.LabelVertexBuffer.Add((bottomLeft, glyph.uvBottomLeft, color));
+            }
+
+            penX += glyph.advance;
+        }
+    }
+
+    // Draws the cached glyph mesh with the font's own material, once per HUD-free region, exactly as the
+    // chrome mesh is drawn. The font material samples the atlas alpha and multiplies it by the vertex
+    // color, so per-label colors ride in the mesh rather than needing a material or draw call each.
+    private void FlushLabelBufferGL(Vector2 canvasScreenOffset, bool dim)
+    {
+        if (_dynamicFont == null || _currentCache.LabelVertexBuffer.Count == 0)
+        {
+            return;
+        }
+
+        Material? fontMaterial = _dynamicFont.material;
+        if (fontMaterial == null)
+        {
+            return;
+        }
+
+        if (_currentCache.LabelMesh == null
+            || _currentCache.LabelMeshRevision != _currentCache.LabelBufferRevision
+            || _currentCache.LabelMeshDim != dim)
+        {
+            RebuildLabelMesh(_currentCache, dim);
+        }
+
+        if (_currentCache.LabelMesh == null)
+        {
+            return;
+        }
+
+        Matrix4x4 meshMatrix = MeshDrawMatrix();
+        GL.PushMatrix();
+
+        foreach (Rect region in _graphClipRegions)
+        {
+            ApplyRegionPixelMatrix(canvasScreenOffset, region);
+            fontMaterial.SetPass(0);
+            Graphics.DrawMeshNow(_currentCache.LabelMesh, meshMatrix);
+        }
+
+        GL.PopMatrix();
+        ResetGlViewport();
+    }
+
+    // Same shape as RebuildChromeMesh, with UVs added - see that method for why the index buffer is just
+    // the identity sequence and why the dim multiplier is baked into the vertex colors here.
+    private void RebuildLabelMesh(GraphLayoutCache cache, bool dim)
+    {
+        List<(Vector2 Position, Vector2 Uv, Color Color)> buffer = cache.LabelVertexBuffer;
+        int count = buffer.Count;
+
+        _meshVertsScratch.Clear();
+        _meshColorsScratch.Clear();
+        _meshUvScratch.Clear();
+        for (int i = 0; i < count; i++)
+        {
+            (Vector2 position, Vector2 uv, Color color) = buffer[i];
+            _meshVertsScratch.Add(new Vector3(position.x, position.y, 0f));
+            _meshUvScratch.Add(uv);
+            _meshColorsScratch.Add(ApplyDim(color, dim));
+        }
+
+        while (_meshIndicesScratch.Count < count)
+        {
+            _meshIndicesScratch.Add(_meshIndicesScratch.Count);
+        }
+
+        if (_meshIndicesScratch.Count > count)
+        {
+            _meshIndicesScratch.RemoveRange(count, _meshIndicesScratch.Count - count);
+        }
+
+        if (cache.LabelMesh == null)
+        {
+            cache.LabelMesh = new Mesh { hideFlags = HideFlags.HideAndDontSave };
+            cache.LabelMesh.MarkDynamic();
+            LeakCounters.GraphMeshesCreated++;
+        }
+
+        Mesh mesh = cache.LabelMesh;
+        mesh.Clear();
+#if !NET35
+        mesh.indexFormat = UnityEngine.Rendering.IndexFormat.UInt32;
+#endif
+        mesh.SetVertices(_meshVertsScratch);
+        mesh.SetUVs(0, _meshUvScratch);
+        mesh.SetColors(_meshColorsScratch);
+        mesh.SetTriangles(_meshIndicesScratch, 0);
+
+        cache.LabelMeshRevision = cache.LabelBufferRevision;
+        cache.LabelMeshDim = dim;
+    }
+
     // Copies the gathered ChromeVertexBuffer (a flat triangle list, 3 vertices per triangle in draw
     // order, so its index buffer is just the identity sequence) into the cache's retained Mesh, baking
     // the dim multiplier into the vertex colors. UInt32 indices so a very large FSM can exceed the
@@ -2742,6 +5007,7 @@ internal sealed class FsmGraphOverlay
         {
             cache.ChromeMesh = new Mesh { hideFlags = HideFlags.HideAndDontSave };
             cache.ChromeMesh.MarkDynamic();
+            LeakCounters.GraphMeshesCreated++;
         }
 
         Mesh mesh = cache.ChromeMesh;
@@ -2846,9 +5112,6 @@ internal sealed class FsmGraphOverlay
             region.yMax - canvasScreenOffset.y,
             region.yMin - canvasScreenOffset.y);
     }
-
-    private static Rect Offset(Rect rect, Vector2 offset) =>
-        new(rect.x - offset.x, rect.y - offset.y, rect.width, rect.height);
 
     private static void ResetGlViewport()
     {
@@ -3047,6 +5310,7 @@ internal sealed class FsmGraphOverlay
         {
             cache.LineMesh = new Mesh { hideFlags = HideFlags.HideAndDontSave };
             cache.LineMesh.MarkDynamic();
+            LeakCounters.GraphMeshesCreated++;
         }
 
         Mesh mesh = cache.LineMesh;
@@ -3330,7 +5594,13 @@ internal sealed class FsmGraphOverlay
         public readonly Rect CurveBounds;
         public readonly bool IsDisabled;
 
-        public TransitionRow(string toState, string eventName, Rect rect, Vector2[] curvePoints, Rect curveBounds, bool isDisabled)
+        // False for a row with nothing to draw a line to: an event this state's actions name that no
+        // transition here catches (see BuildUncoveredNamedEvents), or - already possible before those
+        // existed - a real transition whose ToState names no state in this FSM. Both get the hollow marker
+        // instead of a curve and arrowhead, and neither has a transition for a right-click/drag to act on.
+        public readonly bool HasTarget;
+
+        public TransitionRow(string toState, string eventName, Rect rect, Vector2[] curvePoints, Rect curveBounds, bool isDisabled, bool hasTarget)
         {
             ToState = toState;
             EventName = eventName;
@@ -3338,6 +5608,7 @@ internal sealed class FsmGraphOverlay
             CurvePoints = curvePoints;
             CurveBounds = curveBounds;
             IsDisabled = isDisabled;
+            HasTarget = hasTarget;
         }
 
         // Shifts CurvePoints in place (mutating the existing array's elements, not allocating a new
@@ -3350,7 +5621,7 @@ internal sealed class FsmGraphOverlay
                 CurvePoints[i] += delta;
             }
 
-            return new TransitionRow(ToState, EventName, Translate(Rect, delta), CurvePoints, Translate(CurveBounds, delta), IsDisabled);
+            return new TransitionRow(ToState, EventName, Translate(Rect, delta), CurvePoints, Translate(CurveBounds, delta), IsDisabled, HasTarget);
         }
     }
 
@@ -3409,5 +5680,37 @@ internal sealed class FsmGraphOverlay
         public bool DraggingSourceEnd;
         public Vector2 MouseDownScreenPos;
         public bool HasCrossedThreshold;
+    }
+
+    // Node drag-to-move state, held only while a press on a node is unresolved or a move is in progress
+    // (null otherwise) - see HandleNodeDrag. OriginalWorldPosition is read once, at press time, rather
+    // than re-read per drag event: the commit applies one absolute move relative to where the node
+    // started, so nothing accumulates rounding across the frames the drag spans.
+    private sealed class DraggingNode
+    {
+        public string StateName = "";
+        public Vector2 MouseDownScreenPos;
+        public Vector2 OriginalWorldPosition;
+        public bool CanMove;
+        public bool HasCrossedThreshold;
+
+        // A modifier was held when the press landed, making this a group gesture: released as a click it
+        // toggles the node's membership of the selection instead of replacing it (see ToggleStateSelection).
+        public bool Additive;
+    }
+
+    // Marquee (rubber-band) selection state, held only while the box is being dragged out - see
+    // HandleMarqueeSelect. Only the anchor is stored: the other corner is wherever the mouse is on the
+    // event being handled, so the drawn box and the committed one are read from the same place and can't
+    // disagree by a frame.
+    private sealed class MarqueeSelection
+    {
+        public Vector2 StartScreenPos;
+
+        public Rect BoxTo(Vector2 corner) => Rect.MinMaxRect(
+            Mathf.Min(StartScreenPos.x, corner.x),
+            Mathf.Min(StartScreenPos.y, corner.y),
+            Mathf.Max(StartScreenPos.x, corner.x),
+            Mathf.Max(StartScreenPos.y, corner.y));
     }
 }

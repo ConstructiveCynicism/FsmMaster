@@ -36,6 +36,7 @@ internal sealed class CanvasTextField : CanvasNode
     private InputField? _inputField;
     private Color _baseColor;
     private bool _submittedThisEdit;
+    private bool _multiLine;
 
     public event Action<string>? OnSubmit;
 
@@ -44,7 +45,21 @@ internal sealed class CanvasTextField : CanvasNode
     public string Text
     {
         get => _label.Text;
-        set => _label.Text = value;
+        set
+        {
+            _label.Text = value;
+
+            // Keeps the live InputField buffer in sync with a programmatic assignment (e.g. a picker
+            // selection callback writing the chosen display name into this field) - without this, if the
+            // field is still focused when the assignment happens, the InputField's own internal buffer
+            // still holds whatever was typed and can stomp this value back onto the shared Text component
+            // (see the class header comment on why Text and _inputField share one Text component) the
+            // next time it redraws.
+            if (_inputField != null)
+            {
+                _inputField.text = value;
+            }
+        }
     }
 
     // Backed by _baseColor rather than reading _label.Color directly - the label's actual displayed
@@ -65,6 +80,27 @@ internal sealed class CanvasTextField : CanvasNode
     {
         get => _label.Overflow;
         set => _label.Overflow = value;
+    }
+
+    // Lets a field's text occupy more than one line - for a value too long to read on one (see
+    // FsmActiveStatePanel.AddTextFieldRow, which drops such a value onto its own lines below its field
+    // name). MultiLineSubmit, never MultiLineNewline: Return has to keep committing the edit exactly as it
+    // does for a single-line field, since every consumer here parses the committed text as one value and
+    // has no use for an embedded newline. Set the wrap mode via Overflow above alongside this rather than
+    // relying on the InputField: newer UnityEngine.UI versions do force the text component to Wrap for a
+    // multi-line field (EnforceTextHOverflow, called from the lineType setter), but the oldest game build
+    // supported here ships a UnityEngine.UI that has no such method, and would leave the text unwrapped.
+    public bool MultiLine
+    {
+        get => _multiLine;
+        set
+        {
+            _multiLine = value;
+            if (_inputField != null)
+            {
+                _inputField.lineType = value ? InputField.LineType.MultiLineSubmit : InputField.LineType.SingleLine;
+            }
+        }
     }
 
     // Exposes the underlying label's Text component read-only, so a caller can measure preferredWidth
@@ -123,6 +159,9 @@ internal sealed class CanvasTextField : CanvasNode
         _inputField.textComponent = _label.TextComponent;
         _inputField.transition = Selectable.Transition.None;
         _inputField.enabled = false;
+
+        // Honors a MultiLine assignment made before this field was built as well as after it.
+        _inputField.lineType = _multiLine ? InputField.LineType.MultiLineSubmit : InputField.LineType.SingleLine;
 
         // Engine defaults (a low-alpha light-blue selection, caret tinted to match the text color) are
         // tuned for light-themed UI and are hard to see against UICommon's dark palette.
@@ -228,6 +267,13 @@ internal sealed class CanvasTextField : CanvasNode
     }
 
     public bool IsFocused() => _inputField != null && _inputField.enabled;
+
+    // Unity's InputField writes keystrokes straight into its own live text buffer, bypassing this
+    // wrapper's cached Text field entirely until a commit (onSubmit/onEndEdit) reassigns it - see the
+    // onEndEdit listener's own comment in Build(). A caller that needs to react to text AS the user types
+    // (e.g. a live-filtered results dropdown) has to read that live buffer directly instead of the Text
+    // property, which is a frame or more stale while the field is focused.
+    public string LiveText => IsFocused() && _inputField != null ? _inputField.text : Text;
 
     public override void Destroy()
     {

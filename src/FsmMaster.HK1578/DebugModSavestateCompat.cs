@@ -42,7 +42,11 @@ namespace FsmMaster;
 // comment (FsmMasterDriver.cs) for the mechanics.
 internal static class DebugModSavestateCompat
 {
-    private const string SidecarSuffix = ".fsmmaster.json";
+    // Spliced into the same savestateN.json file DebugMod itself writes (see JsonFieldSplicer's own
+    // comment) rather than a separate sidecar file next to it - JsonUtility silently ignores this extra
+    // top-level field when DebugMod reads the file back into its own SaveStateData, so a savestate loaded
+    // without FsmMaster installed at all behaves exactly as it did before this field existed.
+    private const string EmbeddedFieldName = "fsmMasterEditSets";
 
     // Mirrors hk1221's own SecondRescanDelaySeconds - LoadStateCoro's own tail (the blue-health restore
     // animation, RoomSpecific.DoRoomSpecific) keeps running for a bit after loadingSavestate flips back
@@ -64,6 +68,11 @@ internal static class DebugModSavestateCompat
 
     private static List<FsmEditSet>? _quickslotStash;
 
+    // The int value of DebugMod.SaveStateType.File, resolved reflectively in TryHook - never hardcoded
+    // as an ordinal since this enum lives in DebugMod's own assembly and its member order isn't this
+    // class's to assume. See PostfixLoadCoroHelper's own comment for what it's compared against.
+    private static int? _fileStateTypeValue;
+
     // Delegate shapes matching DebugMod.SaveState's own public instance methods - `object` stands in
     // for the inaccessible SaveState type itself (a reference type, so this widening is safe for
     // MonoMod.RuntimeDetour's IL-level trampoline). Each Orig* delegate is the original method's own
@@ -82,10 +91,18 @@ internal static class DebugModSavestateCompat
     private delegate void OrigLoadTempState(object self, bool loadDuped);
     private delegate void HookLoadTempState(OrigLoadTempState orig, object self, bool loadDuped);
 
+    // stateType uses `int`, not the real (inaccessible) SaveStateType enum - an enum's own runtime
+    // representation is identical to its underlying integral type (int, here, since SaveStateType
+    // declares no explicit one), so this substitutes cleanly for MonoMod.RuntimeDetour's IL-level
+    // trampoline the same way `object` substitutes for the inaccessible SaveState reference type above.
+    private delegate void OrigLoadCoroHelper(object self, int stateType, bool loadDuped);
+    private delegate void HookLoadCoroHelper(OrigLoadCoroHelper orig, object self, int stateType, bool loadDuped);
+
     private static Hook? _saveStateToFileHook;
     private static Hook? _loadStateFromFileHook;
     private static Hook? _saveTempStateHook;
     private static Hook? _loadTempStateHook;
+    private static Hook? _loadCoroHelperHook;
 
     internal static void TryHook()
     {
@@ -124,6 +141,25 @@ internal static class DebugModSavestateCompat
             return;
         }
 
+        // SaveStateManager.LoadCoroHelper's own File case ("Load file to quickslot") never calls
+        // LoadTempState - it deep-copies the just-loaded file's data directly onto quickState.data via a
+        // plain field assignment, which none of the four hooks above can observe. Hooking this private
+        // method too closes that gap; if it (or the File enum member) can't be resolved, everything above
+        // still works, just not that one File->quickslot flow (see PostfixLoadCoroHelper's own comment).
+        MethodInfo? loadCoroHelper = saveStateManagerType.GetMethod("LoadCoroHelper", BindingFlags.NonPublic | BindingFlags.Instance);
+        Type? saveStateTypeEnum = debugModAssembly.GetType("DebugMod.SaveStateType");
+        if (saveStateTypeEnum != null)
+        {
+            try
+            {
+                _fileStateTypeValue = (int)Enum.Parse(saveStateTypeEnum, "File");
+            }
+            catch (ArgumentException)
+            {
+                _fileStateTypeValue = null;
+            }
+        }
+
         try
         {
             _saveStateToFileHook = new Hook(saveToFile, new HookSaveStateToFile((orig, self, paramSlot) =>
@@ -160,6 +196,19 @@ internal static class DebugModSavestateCompat
                 orig(self, loadDuped);
                 PostfixLoadTempState(self);
             }));
+
+            if (loadCoroHelper != null && _fileStateTypeValue != null)
+            {
+                _loadCoroHelperHook = new Hook(loadCoroHelper, new HookLoadCoroHelper((orig, self, stateType, loadDuped) =>
+                {
+                    orig(self, stateType, loadDuped);
+                    PostfixLoadCoroHelper(stateType);
+                }));
+            }
+            else
+            {
+                FsmMasterMod.Instance?.LogWarn("DebugMod detected but LoadCoroHelper could not be resolved; loading a file into the quickslot won't carry FsmMaster edits over until the quickslot is saved again.");
+            }
         }
         catch (Exception ex)
         {
@@ -209,17 +258,30 @@ internal static class DebugModSavestateCompat
                 return;
             }
 
-            List<FsmEditSet> activeEdits = CollectActiveEdits(editManager);
             string? directory = _pathField?.GetValue(null) as string;
             if (string.IsNullOrEmpty(directory))
             {
                 return;
             }
 
-            // Written even when empty (rather than skipped) - a slot re-saved after every FsmMaster edit
-            // was reverted needs its own sidecar overwritten to reflect that, or a later load of this same
-            // slot would apply a stale, non-empty edit set left over from whatever was saved into it before.
-            File.WriteAllText(directory + "savestate" + paramSlot + SidecarSuffix, FsmSaveDataStore.SerializeEditSets(activeEdits));
+            // orig already wrote this file (the real SaveState.SaveStateToFile body ran before this
+            // postfix) - read its own JSON back and splice FsmMaster's data in as one more top-level
+            // field rather than a separate sidecar file next to it.
+            string path = directory + "savestate" + paramSlot + ".json";
+            if (!File.Exists(path))
+            {
+                return;
+            }
+
+            List<FsmEditSet> activeEdits = CollectActiveEdits(editManager);
+
+            // Spliced in even when empty (rather than skipped) - a slot re-saved after every FsmMaster
+            // edit was reverted needs its own embedded field overwritten to reflect that, or a later load
+            // of this same slot would apply a stale, non-empty edit set left over from whatever was saved
+            // into it before.
+            string savestateJson = File.ReadAllText(path);
+            string editSetsJson = FsmSaveDataStore.SerializeEditSets(activeEdits);
+            File.WriteAllText(path, JsonFieldSplicer.Inject(savestateJson, EmbeddedFieldName, editSetsJson));
             if (activeEdits.Count > 0)
             {
                 FsmMasterMod.Instance?.Log($"FsmMaster saved {activeEdits.Count} active FSM edit set(s) into savestate slot {paramSlot}.");
@@ -241,11 +303,17 @@ internal static class DebugModSavestateCompat
         try
         {
             string? directory = _pathField?.GetValue(null) as string;
-            string? path = string.IsNullOrEmpty(directory) ? null : directory + "savestate" + paramSlot + SidecarSuffix;
+            string? path = string.IsNullOrEmpty(directory) ? null : directory + "savestate" + paramSlot + ".json";
+
+            // Extract returns null both for a savestate saved before this field existed and one saved
+            // while FsmMaster wasn't installed at all - either way that's an empty edit set, not an error.
+            string? editSetsJson = path != null && File.Exists(path)
+                ? JsonFieldSplicer.Extract(File.ReadAllText(path), EmbeddedFieldName)
+                : null;
 
             _pendingFileLoadInstance = instance;
-            _pendingFileLoadEditSets = path != null && File.Exists(path)
-                ? FsmSaveDataStore.DeserializeEditSets(File.ReadAllText(path))
+            _pendingFileLoadEditSets = editSetsJson != null
+                ? FsmSaveDataStore.DeserializeEditSets(editSetsJson)
                 : new List<FsmEditSet>();
         }
         catch (Exception ex)
@@ -282,6 +350,24 @@ internal static class DebugModSavestateCompat
             _quickslotStash = _pendingFileLoadEditSets;
         }
 
+        _pendingFileLoadInstance = null;
+        _pendingFileLoadEditSets = null;
+    }
+
+    // SaveStateManager.LoadCoroHelper's File case ("Load file to quickslot") calls LoadStateFromFile on a
+    // throwaway SaveState instance (setting _pendingFileLoadInstance/_pendingFileLoadEditSets via
+    // PostfixLoadStateFromFile above), then does `quickState.data = <that instance>.DeepCopy()` as a plain
+    // field assignment - never calling LoadTempState, so PostfixLoadTempState's instance-identity bridge
+    // never fires for this path and the loaded file's FSM edits would otherwise be silently dropped the
+    // next time the quickslot itself is loaded.
+    private static void PostfixLoadCoroHelper(int stateType)
+    {
+        if (_fileStateTypeValue is not { } fileValue || stateType != fileValue)
+        {
+            return;
+        }
+
+        _quickslotStash = _pendingFileLoadEditSets;
         _pendingFileLoadInstance = null;
         _pendingFileLoadEditSets = null;
     }

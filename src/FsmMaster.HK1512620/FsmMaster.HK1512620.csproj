@@ -1,0 +1,204 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Hollow Knight 1.5.12620 - the Unity 6 rebuild of the game, on the same modern Modding API
+       generation as 1.5.78 (Mod/IGlobalSettings/ICustomMenuMod, MonoMod HookGen, no HarmonyX). Its
+       PlayMaker.dll is byte-identical to 1.5.78's and its Modding API surface matches it too
+       (HorizontalOptionConfig.CancelAction is a plain System.Action<MenuSelectable>, ModHooks.CursorHook
+       exists, UIManager.inputModule is InControl.HollowKnightInputModule with the HookGen'd ProcessMove),
+       so the loader source is FsmMaster.HK1578's, compiled a fourth time the way FsmMaster.HK1432 and
+       FsmMaster.HK1315 already compile it.
+
+       What differs is the engine: Unity 6000 instead of 2020.2, with UnityEngine types spread across a
+       different set of modules. FsmMaster.Core's net472 build is compiled against 1.5.78's engine
+       assemblies, so rather than ILRepack-merging that Core.dll and trusting the two engines to agree
+       member-for-member, this project compiles Core's own source directly against this game's real
+       assemblies alongside the loader source. The result is still one FsmMaster.dll in Mods/FsmMaster/,
+       just produced by one compiler pass instead of a compile plus a merge, and a Core API this engine
+       lacks fails the build here instead of throwing MissingMethodException in-game.
+
+       Machine-local install paths (HK1512620ManagedFolder/HK1512620ModsFolder) come from LocalBuild.props
+       via Directory.Build.props; absent on CI until the private FsmMaster-hk-refs stub repo grows an
+       hk1512620/ folder (see fetch-hk-refs.sh's HK1512620_REFS_AVAILABLE check and build.yml's handling
+       of it), so the game references and deploy target below are guarded the same way the other
+       loaders' are. -->
+  <PropertyGroup>
+    <PackageLicenseExpression>EUPL-1.2</PackageLicenseExpression>
+    <!-- net472, like hk1578: this game's mscorlib is metadata version v4.0.30319 and the Modding API
+         itself targets net472. -->
+    <TargetFramework>net472</TargetFramework>
+    <AssemblyName>FsmMaster</AssemblyName>
+    <RootNamespace>FsmMaster</RootNamespace>
+    <!-- Release identity for this target: "hk1512620_<version>" names the release zip and is what
+         GetVersion() reports. Optional per-target command-line overrides beat the shared
+         -p:Version= - see Directory.Build.targets. -->
+    <ModTargetPrefix>hk1512620</ModTargetPrefix>
+    <ModTargetPrefix Condition="'$(HK1512620Prefix)' != ''">$(HK1512620Prefix)</ModTargetPrefix>
+    <ModVersion Condition="'$(HK1512620Version)' != ''">$(HK1512620Version)</ModVersion>
+    <!-- HK1512620 marks the handful of places where this game build's surface differs from 1.5.78's.
+         Not HK1432/HK1315: this build has no Net472Interop or Shims.NET delegate wrappers, so the shared
+         loader source takes its plain System.Action<T> branch, same as hk1578. -->
+    <DefineConstants>$(DefineConstants);HK1512620</DefineConstants>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <EnableNETAnalyzers>True</EnableNETAnalyzers>
+    <AnalysisMode>recommended</AnalysisMode>
+    <!-- MSB3245: IDE design-time builds sometimes evaluate this project before LocalBuild.props'
+         machine-local HK1512620Folder is available, producing a spurious "could not resolve reference"
+         for every UnityEngine.*Module - a real `dotnet build` from the command line resolves them fine
+         once the local install path is set. -->
+    <NoWarn>$(NoWarn);MSB3270;MSB3245</NoWarn>
+
+    <RestorePackagesWithLockFile>True</RestorePackagesWithLockFile>
+    <RestoreLockedMode Condition="'$(CI)' == 'true'">True</RestoreLockedMode>
+
+    <!-- Same debug-symbol path trimming FsmMaster.Core applies to its own Release build, since Core's
+         source is compiled here too. -->
+    <PathMap Condition="'$(Configuration)' == 'Release'">$([MSBuild]::NormalizeDirectory('$(MSBuildProjectDirectory)', '..', 'FsmMaster.Core'))=/,$(MSBuildProjectDirectory)=/</PathMap>
+
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <RepositoryUrl>https://github.com/ConstructiveCynicism/FsmMaster</RepositoryUrl>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Unity.Analyzers" Version="1.25.0" PrivateAssets="all" />
+  </ItemGroup>
+
+  <!-- No source of its own: Core's loader-agnostic implementation plus the hk1578 loader, both compiled
+       here against this game's assemblies. Core's AssemblyInfo.cs only carries an InternalsVisibleTo
+       for an assembly named FsmMaster, which is this one - harmless. -->
+  <ItemGroup>
+    <Compile Remove="**/*.cs" />
+    <Compile Include="..\FsmMaster.Core\**\*.cs" Exclude="..\FsmMaster.Core\bin\**\*.cs;..\FsmMaster.Core\obj\**\*.cs" />
+    <Compile Include="..\FsmMaster.HK1578\**\*.cs" Exclude="..\FsmMaster.HK1578\bin\**\*.cs;..\FsmMaster.HK1578\obj\**\*.cs" />
+  </ItemGroup>
+
+  <!-- Local game/engine/loader assembly references. Everything here is Private="False": loader- or
+       game-provided, not shipped in FsmMaster's own output - see FsmMaster.HK1578.csproj for the
+       reasoning, which is unchanged for this loader generation. The module list is this engine's: Unity
+       6000 splits UnityEngine across more modules than 2020.2 did, and the facade UnityEngine.dll only
+       type-forwards, so every module a referenced type actually lives in has to be named. -->
+  <ItemGroup>
+    <Reference Include="Assembly-CSharp">
+      <HintPath>$(HK1512620ManagedFolder)/Assembly-CSharp.dll</HintPath>
+      <Private>False</Private>
+    </Reference>
+    <Reference Include="UnityEngine">
+      <HintPath>$(HK1512620ManagedFolder)/UnityEngine.dll</HintPath>
+      <Private>False</Private>
+    </Reference>
+    <Reference Include="UnityEngine.CoreModule">
+      <HintPath>$(HK1512620ManagedFolder)/UnityEngine.CoreModule.dll</HintPath>
+      <Private>False</Private>
+    </Reference>
+    <Reference Include="UnityEngine.IMGUIModule">
+      <HintPath>$(HK1512620ManagedFolder)/UnityEngine.IMGUIModule.dll</HintPath>
+      <Private>False</Private>
+    </Reference>
+    <Reference Include="UnityEngine.UI">
+      <HintPath>$(HK1512620ManagedFolder)/UnityEngine.UI.dll</HintPath>
+      <Private>False</Private>
+    </Reference>
+    <Reference Include="UnityEngine.UIModule">
+      <HintPath>$(HK1512620ManagedFolder)/UnityEngine.UIModule.dll</HintPath>
+      <Private>False</Private>
+    </Reference>
+    <Reference Include="UnityEngine.TextRenderingModule">
+      <HintPath>$(HK1512620ManagedFolder)/UnityEngine.TextRenderingModule.dll</HintPath>
+      <Private>False</Private>
+    </Reference>
+    <Reference Include="UnityEngine.InputLegacyModule">
+      <HintPath>$(HK1512620ManagedFolder)/UnityEngine.InputLegacyModule.dll</HintPath>
+      <Private>False</Private>
+    </Reference>
+    <Reference Include="UnityEngine.Physics2DModule">
+      <HintPath>$(HK1512620ManagedFolder)/UnityEngine.Physics2DModule.dll</HintPath>
+      <Private>False</Private>
+    </Reference>
+    <Reference Include="UnityEngine.PhysicsModule">
+      <HintPath>$(HK1512620ManagedFolder)/UnityEngine.PhysicsModule.dll</HintPath>
+      <Private>False</Private>
+    </Reference>
+    <Reference Include="UnityEngine.ImageConversionModule">
+      <HintPath>$(HK1512620ManagedFolder)/UnityEngine.ImageConversionModule.dll</HintPath>
+      <Private>False</Private>
+    </Reference>
+    <Reference Include="UnityEngine.AudioModule">
+      <HintPath>$(HK1512620ManagedFolder)/UnityEngine.AudioModule.dll</HintPath>
+      <Private>False</Private>
+    </Reference>
+    <Reference Include="UnityEngine.JSONSerializeModule">
+      <HintPath>$(HK1512620ManagedFolder)/UnityEngine.JSONSerializeModule.dll</HintPath>
+      <Private>False</Private>
+    </Reference>
+    <Reference Include="UnityEngine.ScreenCaptureModule">
+      <HintPath>$(HK1512620ManagedFolder)/UnityEngine.ScreenCaptureModule.dll</HintPath>
+      <Private>False</Private>
+    </Reference>
+    <Reference Include="UnityEngine.AssetBundleModule">
+      <HintPath>$(HK1512620ManagedFolder)/UnityEngine.AssetBundleModule.dll</HintPath>
+      <Private>False</Private>
+    </Reference>
+    <Reference Include="PlayMaker">
+      <HintPath>$(HK1512620ManagedFolder)/PlayMaker.dll</HintPath>
+      <Private>False</Private>
+    </Reference>
+    <Reference Include="MMHOOK_Assembly-CSharp">
+      <HintPath>$(HK1512620ManagedFolder)/MMHOOK_Assembly-CSharp.dll</HintPath>
+      <Private>False</Private>
+    </Reference>
+    <Reference Include="MMHOOK_PlayMaker">
+      <HintPath>$(HK1512620ManagedFolder)/MMHOOK_PlayMaker.dll</HintPath>
+      <Private>False</Private>
+    </Reference>
+    <Reference Include="MonoMod.RuntimeDetour">
+      <HintPath>$(HK1512620ManagedFolder)/MonoMod.RuntimeDetour.dll</HintPath>
+      <Private>False</Private>
+    </Reference>
+    <Reference Include="MonoMod.Utils">
+      <HintPath>$(HK1512620ManagedFolder)/MonoMod.Utils.dll</HintPath>
+      <Private>False</Private>
+    </Reference>
+    <Reference Include="Mono.Cecil">
+      <HintPath>$(HK1512620ManagedFolder)/Mono.Cecil.dll</HintPath>
+      <Private>False</Private>
+    </Reference>
+    <Reference Include="Newtonsoft.Json">
+      <HintPath>$(HK1512620ManagedFolder)/Newtonsoft.Json.dll</HintPath>
+      <Private>False</Private>
+    </Reference>
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="$(RepoRoot)README.md" Pack="True" PackagePath="README.md" />
+  </ItemGroup>
+
+  <!-- Own-folder install (Mods/FsmMaster), same as every other modern-loader target. No ILRepack step
+       to wait for here, so these hang off Build directly. -->
+  <Target Name="CopyToModsFolder" AfterTargets="Build">
+    <ItemGroup>
+      <Binaries Include="$(TargetPath)" />
+      <Binaries Include="$(TargetDir)/$(TargetName).pdb" />
+    </ItemGroup>
+    <Copy SourceFiles="@(Binaries)" DestinationFolder="$(HK1512620ModsFolder)/FsmMaster/" Condition="'$(HK1512620ModsFolder)' != '' And Exists('$(HK1512620ModsFolder)')" />
+  </Target>
+
+  <Target Name="CreateReleaseZip" AfterTargets="Build" Condition="'$(Configuration)' == 'Release'">
+    <ItemGroup>
+      <ReleaseBinaries Include="$(TargetPath)" />
+      <ReleaseBinaries Include="$(TargetDir)/$(TargetName).pdb" />
+    </ItemGroup>
+    <!-- Property-scoped to this target (not a top-level PropertyGroup) because it has to read
+         $(IntermediateOutputPath) after the SDK appends the per-TFM suffix - a top-level
+         PropertyGroup evaluates before that suffix exists and silently resolves to a drive-rooted
+         path instead. -->
+    <PropertyGroup>
+      <ReleaseZipBinariesDir Condition="'$(GITHUB_ACTIONS)' == 'true'">$(IntermediateOutputPath)/archive/</ReleaseZipBinariesDir>
+      <ReleaseZipBinariesDir Condition="'$(ReleaseZipBinariesDir)' == ''">$(IntermediateOutputPath)/archive/FsmMaster/</ReleaseZipBinariesDir>
+    </PropertyGroup>
+    <RemoveDir Directories="$(IntermediateOutputPath)/archive" />
+    <Copy SourceFiles="@(ReleaseBinaries)" DestinationFolder="$(ReleaseZipBinariesDir)" />
+    <Copy SourceFiles="$(RepoRoot)README.md" DestinationFolder="$(IntermediateOutputPath)/archive/" />
+    <Copy SourceFiles="$(RepoRoot)LICENSE" DestinationFolder="$(IntermediateOutputPath)/archive/" />
+    <MakeDir Directories="$(ReleaseOutputFolder)" />
+    <Delete Files="$(ReleaseOutputFolder)/$(ModReleaseName).zip" />
+    <ZipDirectory SourceDirectory="$(IntermediateOutputPath)/archive" DestinationFile="$(ReleaseOutputFolder)/$(ModReleaseName).zip" Overwrite="True" />
+  </Target>
+</Project>

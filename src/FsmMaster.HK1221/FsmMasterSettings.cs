@@ -16,6 +16,22 @@ public class FsmMasterGlobalSettings : IModSettings
         set => SetBool(value);
     }
 
+    // The graph's own visual state - where each state's node sits and what color it is drawn in - saved and
+    // reloaded per FSM, separately from the edit presets above because none of it changes what an FSM does.
+    // Both default on, unlike AutoLoadLastConfiguration: reapplying an edit silently changes how the game
+    // behaves, while restoring a graph arrangement cannot.
+    public bool AutoSaveGraphLayout
+    {
+        get => GetBool(true);
+        set => SetBool(value);
+    }
+
+    public bool AutoLoadGraphLayout
+    {
+        get => GetBool(true);
+        set => SetBool(value);
+    }
+
     public bool FirstRunComplete
     {
         get => GetBool(false);
@@ -55,6 +71,58 @@ public class FsmMasterGlobalSettings : IModSettings
     public bool GraphDiagnostics
     {
         get => GetBool(false);
+        set => SetBool(value);
+    }
+
+    // View menu state - which panels and which of the active-state panel's sub-tabs are shown, plus the
+    // three display toggles alongside them. All default to on, matching what the View menu showed before
+    // any of it was remembered across sessions. See IFsmViewOptionsConfig for the two View flags that
+    // deliberately aren't stored here.
+    public bool ShowMonitorPanel
+    {
+        get => GetBool(true);
+        set => SetBool(value);
+    }
+
+    public bool ShowInternalFields
+    {
+        get => GetBool(true);
+        set => SetBool(value);
+    }
+
+    public bool ShowTooltips
+    {
+        get => GetBool(true);
+        set => SetBool(value);
+    }
+
+    public bool ShowFullObjectPath
+    {
+        get => GetBool(true);
+        set => SetBool(value);
+    }
+
+    public bool ShowActionsDock
+    {
+        get => GetBool(true);
+        set => SetBool(value);
+    }
+
+    public bool ShowEventsDock
+    {
+        get => GetBool(true);
+        set => SetBool(value);
+    }
+
+    public bool ShowVariablesDock
+    {
+        get => GetBool(true);
+        set => SetBool(value);
+    }
+
+    public bool ShowSequencerDock
+    {
+        get => GetBool(true);
         set => SetBool(value);
     }
 
@@ -102,6 +170,8 @@ public class FsmMasterGlobalSettings : IModSettings
     public Color ActiveTitleBackgroundColor = Color.Lerp(new Color(0f, 1f, 1f), Color.white, 0.5f);
     public Color ActiveTitleTextColor = Color.black;
     public Color SelectedStateColor = Color.yellow;
+    public Color SearchBackgroundColor = new(44f / 255f, 92f / 255f, 52f / 255f);
+    public Color SearchNoResultColor = Color.red;
     public Color DisabledOutlineColor = new(0.5f, 0.5f, 0.5f);
     public Color DisabledTitleTextColor = new(0.75f, 0.75f, 0.75f);
     public Color DisabledEventTextColor = Color.black;

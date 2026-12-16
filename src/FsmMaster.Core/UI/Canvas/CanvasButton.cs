@@ -13,6 +13,7 @@ internal class CanvasButton : CanvasImage
     private readonly CanvasText _text;
     private readonly CanvasBorder _hoverBorder;
     private bool _toggled;
+    private float? _labelWidth;
 
     // Rebuilt only when the own border is added/removed (RebuildOwnChildList) rather than on every
     // ChildList() call - see CanvasNode.ChildList's own comment on why a yield-return version of this
@@ -29,6 +30,21 @@ internal class CanvasButton : CanvasImage
     // sibling close button) sets both to the same color instead.
     public Color NormalTint { get; set; }
     public Color ToggledTint { get; set; }
+
+    // Narrows the label alone, leaving the button (its background, border and click area) full size, so a
+    // centered label centers in that narrower width instead of in the whole button. For a button whose
+    // right end is overlaid with something else - a bool row's variable-reference tag - the label would
+    // otherwise centre itself under that overlay. Null, the default, keeps the label the button's own
+    // width; can be set before or after Size, whichever the caller finds convenient.
+    public float? LabelWidth
+    {
+        get => _labelWidth;
+        set
+        {
+            _labelWidth = value;
+            ApplyLabelSize();
+        }
+    }
 
     public bool Toggled
     {
@@ -94,9 +110,17 @@ internal class CanvasButton : CanvasImage
     protected override void OnUpdateSize()
     {
         base.OnUpdateSize();
-        _text.Size = Size;
+        ApplyLabelSize();
         _hoverBorder.Size = Size;
     }
+
+    // Drops the hover highlight without waiting for the PointerExit that normally clears it. A recycled
+    // widget (see CanvasVirtualRowList) can be hidden - or have the popup it lives in closed - while the
+    // pointer is still over it, in which case that exit event never arrives at all and the highlight would
+    // simply reappear the next time the widget is shown, on whatever row it has been rebound to since.
+    public void ClearHover() => _hoverBorder.ActiveSelf = false;
+
+    private void ApplyLabelSize() => _text.Size = new Vector2(_labelWidth ?? Size.x, Size.y);
 
     public override void Build(Transform? rootParent = null)
     {

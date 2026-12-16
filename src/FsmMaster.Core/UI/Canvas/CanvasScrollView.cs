@@ -30,6 +30,13 @@ internal sealed class CanvasScrollView : CanvasNode, IHorizontalScrollSource
 
     public CanvasNode? Content => _content;
 
+    // Optional veto on this view's own wheel handling, for the case two scroll views genuinely overlap
+    // on screen. Each one polls Input.mouseScrollDelta and its own IsMouseOver independently (see Poll),
+    // which is right for the normal side-by-side case but wrong when one floats on top of another - the
+    // pointer is over both, so both scroll at once. The view underneath is the one that gives way, by
+    // being handed a predicate that reports when something above it currently owns the pointer.
+    public Func<bool>? ScrollSuppressed { get; set; }
+
     // NOT overridden to false: this container has no Graphic of its own to raycast against, so it
     // needs no CanvasGroup either way - but CanvasNode.Build() adds a blocksRaycasts=false CanvasGroup
     // whenever Interactable is false, and Unity's CanvasGroup.blocksRaycasts cascades to the entire
@@ -103,7 +110,7 @@ internal sealed class CanvasScrollView : CanvasNode, IHorizontalScrollSource
             _contentWidthAtLastCheck = _content.Size.x;
         }
 
-        if (!Mathf.Approximately(Input.mouseScrollDelta.y, 0f) && IsMouseOver())
+        if (!Mathf.Approximately(Input.mouseScrollDelta.y, 0f) && IsMouseOver() && ScrollSuppressed?.Invoke() != true)
         {
             float y = _content.LocalPosition.y + Input.mouseScrollDelta.y * ScrollSpeed;
             y = Mathf.Clamp(y, Mathf.Min(-GetScrollableHeight(), 0f), 0f);

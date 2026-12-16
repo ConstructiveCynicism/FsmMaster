@@ -87,6 +87,15 @@ internal class CanvasImage : CanvasNode
         image.sprite = _ui.SolidSprite;
         image.color = _tint;
 
+        // Purely decorative fills (border strips, hover outlines, row/section backgrounds behind a
+        // button's own graphic) already never receive a click - the CanvasGroup added above for any
+        // non-Interactable node has blocksRaycasts = false. Taking them out of the raycast set outright is
+        // what makes that free: GraphicRaycaster iterates every Graphic registered on the canvas on every
+        // pointer event, and only raycastTarget = false lets it skip one before the screen-rect test and
+        // the CanvasGroup ancestor walk that follow. A border is four Graphics and a button carries two
+        // borders, so the great majority of this UI's Graphics are exactly this case.
+        image.raycastTarget = Interactable || IsBackground;
+
         if (IsBackground)
         {
             // A background is otherwise non-Interactable (see above), which by default also lets

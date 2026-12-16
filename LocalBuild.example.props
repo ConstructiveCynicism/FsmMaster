@@ -16,6 +16,8 @@
     <HK1221Folder></HK1221Folder>
     <HK1315Folder></HK1315Folder>
     <HK1432Folder></HK1432Folder>
-    <HK1578Folder>C:\Program Files (x86)\Steam\steamapps\common\Hollow Knight</HK1578Folder>
+    <HK1578Folder></HK1578Folder>
+    <!-- Hollow Knight 1.5.12620 (the current Steam build). Defaults to the standard Steam install. -->
+    <HK1512620Folder>C:\Program Files (x86)\Steam\steamapps\common\Hollow Knight</HK1512620Folder>
   </PropertyGroup>
 </Project>

@@ -40,21 +40,56 @@ internal static class FsmActivationPatches
 
             string fsmKey = FsmIdentity.GetFsmKey(component);
 
-            // Must run before GetActiveEditSet/ApplyEditSet below - closes the lifecycle gap where an
-            // edit made against an FSM whose owning GameObject was inactive at edit time (so PlayMaker
-            // never ran Preprocess on it, leaving every FsmStateAction.State backref null) gets
-            // recorded but not physically installed on that instance - see FsmEditManager's own
-            // InstallSequencer comment on this same gap.
-            editManager.ReconcileLiveInstance(fsmKey, self);
-
-            if (editManager.GetActiveEditSet(fsmKey) is { } editSet)
-            {
-                editManager.ApplyEditSet(editSet);
-            }
+            // Closes the lifecycle gap where an edit made against an FSM whose owning GameObject was
+            // inactive at edit time (so PlayMaker never ran Preprocess on it, leaving every
+            // FsmStateAction.State backref null) gets recorded but not physically installed on that
+            // instance - see FsmEditManager's own InstallSequencer comment on this same gap.
+            editManager.ReconcileAndApplyLiveInstance(fsmKey, self);
         }
         catch (Exception ex)
         {
             FsmMasterMod.Instance?.LogError($"OnFsmPreprocess threw: {ex}");
+        }
+    }
+
+    // PlayMakerFSM.OnEnable (not just Fsm.Preprocess above) is what actually catches every FSM that
+    // becomes live. Two separate reasons Preprocess alone isn't enough:
+    //  - Pooled objects (common for enemies/projectiles in this game) get SetActive(false)'d and later
+    //    reactivated without ever re-running Awake()/Preprocess(), since Unity only calls Awake() once
+    //    per object's lifetime.
+    //  - Fsm.preprocessed is [SerializeField] (confirmed via decompiled PlayMaker source), so Unity's
+    //    Instantiate clones it verbatim from the source object - cloning an already-preprocessed
+    //    template (e.g. any "Preprocessed"-bucket object) produces a clone that starts with preprocessed
+    //    already true and therefore never runs Preprocess() at all, not even once.
+    // OnEnable has no such gate and fires reliably regardless - the initial activation (right after
+    // Preprocess, since Unity always runs Awake before OnEnable, when Preprocess does run) and every
+    // subsequent pooled reuse or preprocessed-clone case alike - matching what PlayMakerFSM's own static
+    // FsmList registry relies on for the same reason (see fsmList.Add(this) in its own OnEnable, per the
+    // decompiled reference source). Redoes the same reconcile-and-apply pairing OnFsmPreprocess does
+    // above, not just the snapshot add - a clone that never runs Preprocess also never registers itself
+    // into FsmEditManager's live-instance tracking any other way, which otherwise means every edit
+    // against it silently no-ops (GetLiveInstances returns empty). Installed for the process's whole
+    // lifetime alongside OnFsmPreprocess - no unhook needed, same as every other hook on this loader
+    // generation.
+    internal static void OnFsmEnable(On.PlayMakerFSM.orig_OnEnable orig, PlayMakerFSM self)
+    {
+        orig(self);
+
+        try
+        {
+            FsmMasterDriver? driver = FsmMasterDriver.Instance;
+            driver?.GraphOverlay?.TryAddFsm(self);
+
+            if (driver?.EditManager is { } editManager && self.Fsm is { } fsm)
+            {
+                string fsmKey = FsmIdentity.GetFsmKey(self);
+                editManager.ReconcileAndApplyLiveInstance(fsmKey, fsm);
+                driver.TryAutoLoadForFsmKey(fsmKey);
+            }
+        }
+        catch (Exception ex)
+        {
+            FsmMasterMod.Instance?.LogError($"OnFsmEnable threw: {ex}");
         }
     }
 
@@ -76,6 +111,35 @@ internal static class FsmActivationPatches
         }
 
         Cursor.visible = GameManager.instance != null && GameManager.instance.isPaused;
+    }
+
+    // Fsm.ProcessEvent is where an event either finds a transition or is dropped, and PlayMaker reports
+    // the difference nowhere else - no callback, no return value. Forwarded through Core's
+    // FsmEventDispatchBridge so FsmEditManager can notice a state firing an event whose transition
+    // FsmMaster has disabled and let the state fall through to its next action rather than stall on it.
+    //
+    // Installed for the process's whole lifetime alongside the hooks above rather than on demand like
+    // OnFsmEnterState, even though this is the hotter of the two: everything that made that one worth
+    // toggling is behind the Listening check here instead. That flag stays false until some FSM actually
+    // has a disabled transition, so with nothing disabled this hook is one static bool read on top of the
+    // original call.
+    internal static void OnFsmProcessEvent(On.HutongGames.PlayMaker.Fsm.orig_ProcessEvent orig, Fsm self, FsmEvent fsmEvent, FsmEventData eventData)
+    {
+        orig(self, fsmEvent, eventData);
+
+        if (!FsmEventDispatchBridge.Listening)
+        {
+            return;
+        }
+
+        try
+        {
+            FsmEventDispatchBridge.RaiseEventProcessed(self, fsmEvent);
+        }
+        catch (Exception ex)
+        {
+            FsmMasterMod.Instance?.LogError($"OnFsmProcessEvent threw: Fsm={self?.Name}, Event={fsmEvent?.Name}, Exception={ex}");
+        }
     }
 
     // EnterState(FsmState) is the one place every state entry funnels through - this loader generation

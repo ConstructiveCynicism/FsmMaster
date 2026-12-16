@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: EUPL-1.2
+﻿// SPDX-License-Identifier: EUPL-1.2
 using System;
 using System.Collections.Generic;
 using HutongGames.PlayMaker;
@@ -26,11 +26,21 @@ internal class FsmMasterDriver : MonoBehaviour
 
     internal FsmEditManager? EditManager { get; private set; }
 
+    // Read by FsmActivationPatches.OnFsmPreprocess (a static hook, which can't reach an instance's own
+    // fields) to add a newly-activated FSM to the live snapshot the moment it Preprocesses - see
+    // FsmGraphOverlay.TryAddFsm's own comment.
+    internal FsmGraphOverlay? GraphOverlay => _graphOverlay;
+
     private IFsmLog? _log;
     private FsmVariableTracker? _variableTracker;
     private FsmTabManager? _tabManager;
     private FsmGraphOverlay? _graphOverlay;
     private FsmMasterGlobalSettings? _settings;
+    private FsmMasterGraphPerformanceConfig? _graphPerformance;
+    private FsmMasterGraphColorConfig? _graphColors;
+    private FsmViewOptions? _viewOptions;
+    private FsmLayoutSaveConfig? _layoutSaveConfig;
+    private List<IFsmHotkey>? _hotkeys;
 
     private UICommon? _uiCommon;
     private GameObject? _canvasGameObject;
@@ -67,29 +77,57 @@ internal class FsmMasterDriver : MonoBehaviour
         _settings = FsmMasterMod.Settings;
         _log = new ModLog(FsmMasterMod.Instance!.Log, FsmMasterMod.Instance!.LogWarn, FsmMasterMod.Instance!.LogError);
 
-        EditManager = new FsmEditManager(_log);
+        // The graph's own visual state - where each node sits and what color it is - kept apart from the
+        // edit presets because it changes nothing about what an FSM does (see FsmLayoutSet). Both halves
+        // default on, matching the settings defaults.
+        _layoutSaveConfig = new FsmLayoutSaveConfig(
+            new FieldConfigValue<bool>(() => _settings!.AutoSaveGraphLayout, v => _settings!.AutoSaveGraphLayout = v),
+            new FieldConfigValue<bool>(() => _settings!.AutoLoadGraphLayout, v => _settings!.AutoLoadGraphLayout = v));
+
+        EditManager = new FsmEditManager(_log, _layoutSaveConfig);
         _variableTracker = new FsmVariableTracker(fsmKey => EditManager.GetLiveInstances(fsmKey));
-        _tabManager = new FsmTabManager();
+
+        // Opening a tab is the first moment an FSM's saved graph layout is worth reading off disk - see
+        // FsmEditManager.EnsureLayoutLoaded for why it hangs off this rather than off the scene scan.
+        _tabManager = new FsmTabManager(EditManager.EnsureLayoutLoaded);
+
+        // Shared by the overlay (which owns the minimal-view half of it) and the right panel's View
+        // menu (which writes all of it), and read in Update for the monitor panel's own visibility -
+        // so it has to be built before any of the three. Most of it persists into the global settings -
+        // see IFsmViewOptionsConfig for the two flags that stay per-session and why.
+        _viewOptions = new FsmViewOptions(new FsmMasterViewOptionsConfig(_settings));
+        _graphPerformance = new FsmMasterGraphPerformanceConfig(_settings);
+        _graphColors = new FsmMasterGraphColorConfig(_settings);
+
+        // Built once and shared with the right panel's Preferences dialog, which lists them as
+        // rebindable rows alongside the mod-settings menu's own keybind entries.
+        _hotkeys = new List<IFsmHotkey>
+        {
+            new KeyCodeHotkey("Toggle Overlay", () => _settings!.ToggleOverlayHotkey, key => _settings!.ToggleOverlayHotkey = key),
+            new KeyCodeHotkey("Toggle Minimal View", () => _settings!.ToggleMinimalViewHotkey, key => _settings!.ToggleMinimalViewHotkey = key),
+        };
+
         _graphOverlay = new FsmGraphOverlay(
             _log,
             EditManager,
             _tabManager,
-            new KeyCodeHotkey(() => _settings.ToggleOverlayHotkey),
-            new KeyCodeHotkey(() => _settings.ToggleMinimalViewHotkey),
-            new FsmMasterGraphColorConfig(_settings),
-            new FsmMasterGraphPerformanceConfig(_settings));
+            _hotkeys[0],
+            _hotkeys[1],
+            _graphColors,
+            _graphPerformance,
+            _viewOptions);
 
         // Fully qualified rather than relying on `using UnityEngine.SceneManagement;` - Assembly-CSharp.dll
         // declares its own global-namespace SceneManager class (a Team Cherry gameplay type unrelated to
         // Unity's), which silently wins over the using-imported one for an unqualified reference (a
         // type in the global namespace always beats one brought in by `using`, with no ambiguity error).
         // Routed through FsmSceneNaming so a custom/mod-added scene that errors on .name (not just
-        // returns null) still resolves to something FsmSaveDataStore's path building can use.
+        // returns null) still resolves to something the snapshot can be labelled with.
         string sceneName = FsmSceneNaming.GetSafeSceneName(() => UnityEngine.SceneManagement.SceneManager.GetActiveScene().name, _log);
 
         PlayMakerFSM[] fsms = FindAllPlayMakerFsms();
 
-        Dictionary<string, List<PlayMakerFSM>> groups = ApplyPersistedEditsForScene(sceneName, fsms);
+        Dictionary<string, List<PlayMakerFSM>> groups = ApplyPersistedEdits(fsms, sceneName);
         _graphOverlay.RefreshSnapshot(sceneName, fsms);
         _tabManager.RebindAfterRefresh(groups);
 
@@ -103,6 +141,13 @@ internal class FsmMasterDriver : MonoBehaviour
         InputManager.Enabled = true;
 
         UnityEngine.SceneManagement.SceneManager.sceneLoaded += OnSceneLoaded;
+
+        // Unattended end-to-end check, armed only by an environment variable the smoke-test script sets -
+        // see FsmSmokeTest. Hosted on this component since Core has no MonoBehaviour of its own.
+        if (FsmSmokeTest.IsEnabled)
+        {
+            StartCoroutine(new FsmSmokeRunner(new SmokeGame(), _graphOverlay, _tabManager, _log, BuildInfo.ReleaseName).Run());
+        }
     }
 
     private void Update()
@@ -172,15 +217,36 @@ internal class FsmMasterDriver : MonoBehaviour
             {
                 FsmTabState? activeTab = _tabManager?.GetActive();
                 FsmInfo? activeFsm = activeTab is { IsLive: true } ? _graphOverlay?.ResolveFsmInfo(activeTab.FsmKey) : null;
-                _rightPanel.ActiveStatePanel.Refresh(activeFsm, activeTab?.SelectedStateName, activeTab?.FsmKey);
+
+                // One-shot report of an Events-tab row click (see FsmActiveStatePanel.AddEventRow) -
+                // resolved and cleared before Refresh below so the toggled highlight is reflected in this
+                // same frame's row rebuild and the graph overlay's next DrawGraph. Toggling on searches
+                // every live FSM in the scene, not just the active tab's own (see
+                // FsmGraphOverlay.HighlightEventAcrossScene); toggling off only clears the highlight, it
+                // never closes whatever tabs that search opened.
+                if (activeTab != null && _rightPanel.ActiveStatePanel.PendingEventHighlightToggle is { } clickedEventName)
+                {
+                    _rightPanel.ActiveStatePanel.PendingEventHighlightToggle = null;
+                    if (activeTab.HighlightedEventName == clickedEventName)
+                    {
+                        _graphOverlay?.ClearEventHighlightAcrossScene(clickedEventName);
+                    }
+                    else
+                    {
+                        _graphOverlay?.HighlightEventAcrossScene(clickedEventName);
+                    }
+                }
+
+                _rightPanel.ActiveStatePanel.Refresh(activeFsm, activeTab?.SelectedStateName, activeTab?.FsmKey, activeTab?.HighlightedEventName, activeTab?.SelectedStateNames);
 
                 // One-shot request from a transition click in the graph overlay - consumed and cleared here
                 // rather than left on the tab, so it doesn't re-fire on every subsequent frame this tab
                 // stays active.
                 if (activeTab?.PendingScrollActionIndex is { } pendingScrollActionIndex)
                 {
-                    _rightPanel.ActiveStatePanel.ScrollToAction(pendingScrollActionIndex);
+                    _rightPanel.ActiveStatePanel.ScrollToAction(pendingScrollActionIndex, activeTab.PendingScrollActionIsSearchMatch);
                     activeTab.PendingScrollActionIndex = null;
+                    activeTab.PendingScrollActionIsSearchMatch = false;
                 }
 
                 // Refresh's own fsm/state/subtab cache only gates rebuilding row *structure* - it must not
@@ -210,14 +276,16 @@ internal class FsmMasterDriver : MonoBehaviour
         {
             // Deliberately NOT gated on SelectionUiVisible the way _rightPanel.ActiveSelf is above -
             // the monitor panel must survive the toggle-minimal-view hotkey (only locking/fading, see
-            // Locked below) rather than disappearing with the rest of the selection UI.
-            _monitorPanel.ActiveSelf = overlayVisible;
+            // Locked below) rather than disappearing with the rest of the selection UI. The View menu's
+            // own Panels > Monitor Panel row is the separate, explicit switch for hiding it.
+            bool monitorPanelActive = overlayVisible && _viewOptions!.ShowMonitorPanel;
+            _monitorPanel.ActiveSelf = monitorPanelActive;
 
             // Same visibility gate as the right panel: RefreshRows polls every tracked variable by
             // reflection (see FsmVariableTracker.GetTracked) every frame, pure waste while the monitor
             // isn't drawn. RefreshRows self-heals on the first visible frame - it diffs each row's value
             // against the last displayed one and updates whatever changed while hidden.
-            if (overlayVisible)
+            if (monitorPanelActive)
             {
                 _monitorPanel.Locked = !_graphOverlay!.SelectionUiVisible;
                 _monitorPanel.RefreshRows(_variableTracker!);
@@ -273,7 +341,12 @@ internal class FsmMasterDriver : MonoBehaviour
     // expected to never actually trigger in practice.
     private void BuildRightPanel()
     {
+#if HK1512620
+        // Unity 6 retired FindObjectOfType; any live EventSystem will do, which is the cheaper lookup.
+        if (FindAnyObjectByType<EventSystem>() == null)
+#else
         if (FindObjectOfType<EventSystem>() == null)
+#endif
         {
             var eventSystemObject = new GameObject("FsmMasterEventSystem");
             eventSystemObject.AddComponent<EventSystem>();
@@ -297,8 +370,19 @@ internal class FsmMasterDriver : MonoBehaviour
             new FsmMasterPanelLayoutConfig(
                 () => _settings!.RightPanelPosition, v => _settings!.RightPanelPosition = v,
                 () => _settings!.RightPanelSize, v => _settings!.RightPanelSize = v),
+            _graphPerformance!,
+            _graphColors!,
+            _viewOptions!,
             new FieldConfigValue<bool>(() => _settings!.AutoLoadLastConfiguration, v => _settings!.AutoLoadLastConfiguration = v),
+            _layoutSaveConfig!,
+            _hotkeys!,
             () => _graphOverlay?.Hide());
+
+        // Lets an Events-tab row be dragged onto a state in the graph (see
+        // FsmActiveStatePanel.EndEventRowDrag). The panel is uGUI and the graph is legacy IMGUI, so only
+        // something holding both can connect the two.
+        _rightPanel.ActiveStatePanel.ResolveGraphStateAtScreenPoint =
+            (fsmKey, screenPoint) => _graphOverlay?.TryResolveStateAtScreenPoint(fsmKey, screenPoint);
 
         // CanvasNode defaults ActiveSelf to true, so without this, Build() below instantiates both
         // panels' GameObjects already active - visible for one frame even while the overlay is toggled
@@ -320,9 +404,12 @@ internal class FsmMasterDriver : MonoBehaviour
 
     private void OnSceneLoaded(Scene scene, LoadSceneMode mode)
     {
+        // The scene that just loaded, not the globally-active one: a scene-pinned preset names the room
+        // its FSM is standing in, and the FSMs this pass has just discovered are the ones that arrived
+        // with this scene.
         string loadedSceneName = FsmSceneNaming.GetSafeSceneName(() => scene.name, _log);
         PlayMakerFSM[] fsms = FindAllPlayMakerFsms();
-        Dictionary<string, List<PlayMakerFSM>> groups = ApplyPersistedEditsForScene(loadedSceneName, fsms);
+        Dictionary<string, List<PlayMakerFSM>> groups = ApplyPersistedEdits(fsms, loadedSceneName);
 
         // The overlay's own snapshot goes stale on every scene load - PlayMakerFSM instances from the
         // previous scene are destroyed and need re-collecting. Uses UnityEngine.SceneManagement.SceneManager.GetActiveScene().name
@@ -339,35 +426,21 @@ internal class FsmMasterDriver : MonoBehaviour
     // FindObjectsOfType<T>() has no includeInactive overload on this Unity version, same as hk1221 -
     // an FSM whose owning GameObject starts out inactive (common for enemies/objects that only enable
     // themselves once a trigger/cutscene/state check fires) would otherwise never appear in the graph
-    // overlay at all. Resources.FindObjectsOfTypeAll<T>() includes inactive objects, but also matches
-    // objects that were never instantiated into any loaded scene at all - a prefab template sitting in
-    // memory, for instance.
+    // overlay at all. Resources.FindObjectsOfTypeAll<T>() includes inactive objects, and also matches the
+    // prefab templates sitting in memory that no scene ever claimed.
     //
-    // gameObject.scene.IsValid() alone false-negatives on a large class of genuinely live, persistent
-    // objects on this engine generation (confirmed on hk1221's identical Unity version via
-    // FsmActivatedPatch diagnostic logging - charm-slot and Hunter's Journal UI template FSMs report an
-    // invalid scene despite having already run Awake()/Preprocess() for real). Fsm.Preprocessed is kept
-    // alongside scene.IsValid() (not replacing it) for the same reason: a freshly-instantiated-but-not-
-    // yet-Preprocessed object still needs to match via the scene check.
-    // Not a LINQ .Where(...) - Enumerable.Where's Func<TSource,bool> predicate is one of the closed
-    // generic instantiations missing from hk1432's stripped mscorlib.dll (see ConfigGetter<T>'s own
-    // comment in Config/FieldConfigValue.cs for the full story), and unlike FieldConfigValue's own
-    // delegates this one can't be swapped for an FsmMaster-owned type - Where's signature is fixed by
-    // System.Core. A plain filtering loop sidesteps needing that instantiation at all.
-    private static PlayMakerFSM[] FindAllPlayMakerFsms()
-    {
-        PlayMakerFSM[] all = Resources.FindObjectsOfTypeAll<PlayMakerFSM>();
-        var matching = new List<PlayMakerFSM>(all.Length);
-        foreach (PlayMakerFSM fsm in all)
-        {
-            if (fsm.gameObject.scene.IsValid() || fsm.Fsm.Preprocessed)
-            {
-                matching.Add(fsm);
-            }
-        }
-
-        return matching.ToArray();
-    }
+    // Those templates are kept rather than filtered out: an FSM's structure is worth reading whether or
+    // not a copy of it happens to be placed in the room, and a template is the one place a graph layout
+    // can be arranged before the object it belongs to ever appears. They're listed under a bucket of
+    // their own (see FsmDataCollector.CollectSnapshot) and never edited through (see
+    // FsmIdentity.CollectLiveInstances), which is what keeps them out of the way of ordinary use.
+    //
+    // Telling a template from a live instance is not just gameObject.scene.IsValid(): that
+    // false-negatives on a large class of genuinely live, persistent objects on this engine generation
+    // (charm-slot and Hunter's Journal UI template FSMs report an invalid scene despite having already
+    // run Awake()/Preprocess() for real), which is what Fsm.Preprocessed covers - Preprocess() only ever
+    // runs from a component's own Awake()/Init() path.
+    private static PlayMakerFSM[] FindAllPlayMakerFsms() => Resources.FindObjectsOfTypeAll<PlayMakerFSM>();
 
     // Called from DebugModSavestateCompat.PollLoadingTransition once the DebugMod savestate load it's
     // watching finishes, with exactly the edit sets that savestate captured (null/empty if it never
@@ -391,7 +464,7 @@ internal class FsmMasterDriver : MonoBehaviour
 
         string sceneName = FsmSceneNaming.GetSafeSceneName(() => UnityEngine.SceneManagement.SceneManager.GetActiveScene().name, _log);
         PlayMakerFSM[] fsms = FindAllPlayMakerFsms();
-        Dictionary<string, List<PlayMakerFSM>> groups = ApplyPersistedEditsForScene(sceneName, fsms);
+        Dictionary<string, List<PlayMakerFSM>> groups = ApplyPersistedEdits(fsms, sceneName);
         _graphOverlay.RefreshSnapshot(sceneName, fsms);
         _tabManager.RebindAfterRefresh(groups);
 
@@ -429,7 +502,7 @@ internal class FsmMasterDriver : MonoBehaviour
     // player has never looked at would be surprising. Returns the FsmKey groups it computed, so the
     // caller can feed the same grouping straight into FsmTabManager.RebindAfterRefresh instead of that
     // method re-deriving keys from scratch with a second regex-driven walk over every live FSM.
-    private Dictionary<string, List<PlayMakerFSM>> ApplyPersistedEditsForScene(string sceneName, PlayMakerFSM[] components)
+    private Dictionary<string, List<PlayMakerFSM>> ApplyPersistedEdits(PlayMakerFSM[] components, string sceneName)
     {
         if (EditManager == null || _tabManager == null)
         {
@@ -438,18 +511,9 @@ internal class FsmMasterDriver : MonoBehaviour
 
         Dictionary<string, List<PlayMakerFSM>> groups = FsmIdentity.DiscoverFsmGroups(components);
 
-        var instancesByKey = new Dictionary<string, List<Fsm>>();
-        foreach (KeyValuePair<string, List<PlayMakerFSM>> group in groups)
-        {
-            var fsms = new List<Fsm>(group.Value.Count);
-            foreach (PlayMakerFSM component in group.Value)
-            {
-                fsms.Add(component.Fsm);
-            }
-
-            instancesByKey[group.Key] = fsms;
-        }
-        EditManager.ReplaceLiveInstances(instancesByKey);
+        // Grouped instances minus the prefab templates - a template is listed and inspectable, but an
+        // edit is only ever written through the copies actually placed in a scene.
+        EditManager.ReplaceLiveInstances(FsmIdentity.CollectLiveInstances(groups));
 
         if (!_settings!.AutoLoadLastConfiguration)
         {
@@ -459,17 +523,56 @@ internal class FsmMasterDriver : MonoBehaviour
         var openFsmKeysPresent = new List<string>();
         foreach (FsmTabState tab in _tabManager.Tabs)
         {
-            if (groups.ContainsKey(tab.FsmKey))
+            // GroupContains rather than ContainsKey: a pinned tab's instance key names one member of its
+            // base key's group rather than a group of its own (see FsmIdentity).
+            if (FsmIdentity.GroupContains(groups, tab.FsmKey))
             {
                 openFsmKeysPresent.Add(tab.FsmKey);
             }
         }
 
-        foreach (FsmEditSet editSet in FsmSaveDataStore.LoadLastChosenForScene(sceneName, openFsmKeysPresent))
+        foreach (FsmEditSet editSet in FsmSaveDataStore.LoadLastChosen(openFsmKeysPresent, sceneName))
         {
             EditManager.ApplyEditSet(editSet);
         }
 
         return groups;
+    }
+
+    // Same "Auto-Load Last Configuration" reapplication ApplyPersistedEdits does above, but for
+    // one FsmKey that just went live outside of a scene load (OnFsmEnable) - that method's own scan only
+    // ever runs at Awake/OnSceneLoaded, so a clone or pooled reactivation that appears mid-scene (this
+    // feature's whole reason for existing - see OnFsmEnable's own comment in FsmActivationPatches.cs)
+    // never got its last-chosen preset reapplied at all until now. Still restricted to fsmKeys with an
+    // open tab already, same as the scene-wide pass above - see that method's own comment for why.
+    internal void TryAutoLoadForFsmKey(string fsmKey)
+    {
+        if (EditManager == null || _tabManager == null || _settings is not { AutoLoadLastConfiguration: true })
+        {
+            return;
+        }
+
+        // Every open tab on this key, pinned copies included - a pinned tab's instance key shares the
+        // base key the activation hook reports (see FsmIdentity), and its own last-chosen save is what
+        // should come back for it.
+        var keysToLoad = new List<string>();
+        foreach (FsmTabState tab in _tabManager.Tabs)
+        {
+            if (FsmIdentity.BaseKeyOf(tab.FsmKey) == fsmKey && !keysToLoad.Contains(tab.FsmKey))
+            {
+                keysToLoad.Add(tab.FsmKey);
+            }
+        }
+
+        if (keysToLoad.Count == 0)
+        {
+            return;
+        }
+
+        string sceneName = FsmSceneNaming.GetSafeSceneName(() => UnityEngine.SceneManagement.SceneManager.GetActiveScene().name, _log);
+        foreach (FsmEditSet editSet in FsmSaveDataStore.LoadLastChosen(keysToLoad, sceneName))
+        {
+            EditManager.ApplyEditSet(editSet);
+        }
     }
 }

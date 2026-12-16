@@ -18,6 +18,7 @@ internal sealed class CanvasSectionBlock : CanvasImage
     private bool _selected;
     private bool _disabled;
     private bool _dragging;
+    private Color? _flashColor;
 
     public event Action? OnClicked;
 
@@ -73,12 +74,35 @@ internal sealed class CanvasSectionBlock : CanvasImage
         }
     }
 
-    private void RefreshTint() =>
-        Tint = _dragging
+    // Momentary attention highlight, set and cleared a few times by the caller to blink the block, or null
+    // when it isn't blinking. The color is the caller's because the meaning is: FsmActiveStatePanel
+    // blinks SectionBlockBlockedColor for an edit that couldn't be applied yet and SectionBlockSearchColor
+    // for the action a search just found. Outranks every other state below, including Dragging - it's
+    // driven for a fixed short interval, so whatever the block would otherwise be showing is what it goes
+    // back to on its own.
+    public Color? FlashColor
+    {
+        get => _flashColor;
+        set
+        {
+            _flashColor = value;
+            RefreshTint();
+        }
+    }
+
+    // What Tint falls back to with no FlashColor set - exposed so a caller animating FlashColor can
+    // interpolate out of the block's own resting appearance rather than snapping between it and a solid
+    // color, without having to know which of the states below the block is currently in.
+    public Color RestingTint => ResolveRestingTint();
+
+    private void RefreshTint() => Tint = _flashColor ?? ResolveRestingTint();
+
+    private Color ResolveRestingTint() =>
+        (_dragging
             ? _ui.SectionBlockDraggingColor
             : _disabled
                 ? (_selected ? _ui.SectionBlockSelectedDisabledColor : _ui.SectionBlockDisabledColor)
-                : (_selected ? _ui.SectionBlockSelectedColor : _ui.SectionBlockColor);
+                : (_selected ? _ui.SectionBlockSelectedColor : _ui.SectionBlockColor));
 
     public override void Build(Transform? rootParent = null)
     {

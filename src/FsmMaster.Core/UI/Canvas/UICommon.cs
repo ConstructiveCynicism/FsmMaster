@@ -26,8 +26,24 @@ internal sealed class UICommon
     public Font? HeaderFont { get; }
 
     public Color PanelBackground { get; } = new(28f / 255f, 30f / 255f, 36f / 255f, 0.92f);
+
+    // Floating popups (FsmMenuDropdown, FsmOpenDropdown, FsmFlatListPicker) and every dialog hung off a
+    // menu-bar title button (Save/Load/Preferences/Panels/Docks) read against pure black rather than
+    // PanelBackground's blue-grey tint, so anything opened from the menu bar reads as distinctly
+    // "floating over" the panel behind it instead of blending into it.
+    public Color DropdownBackground { get; } = new(0f, 0f, 0f, 0.92f);
     public Color PanelBorder { get; } = new(70f / 255f, 74f / 255f, 84f / 255f, 1f);
     public Color ButtonNormal { get; } = new(42f / 255f, 45f / 255f, 53f / 255f, 0.95f);
+
+    // Resting fill for every clickable block inside a floating list popup - the selectable rows
+    // (FsmOpenDropdown's scene/object/FSM rows, FsmFlatListPicker's action-type/variable/variable-type
+    // rows) and that popup's own chrome buttons (Back, the page arrows) alike, so the whole popup reads
+    // as one dark surface instead of a black list wrapped in light-grey controls. A neutral dark grey
+    // rather than ButtonNormal's lighter blue-grey, and opaque where DropdownBackground is only 0.92, so
+    // nothing from the scene behind the popup bleeds through a label. Rows keep CanvasButton's hover
+    // border and ButtonActive toggle tint, so only the resting state changes.
+    public Color DropdownRowNormal { get; } = new(26f / 255f, 26f / 255f, 28f / 255f, 1f);
+
     public Color ButtonActive { get; } = new(58f / 255f, 98f / 255f, 150f / 255f, 0.95f);
     public Color AccentColor { get; } = new(120f / 255f, 170f / 255f, 235f / 255f, 1f);
     public Color TextColor { get; } = new(230f / 255f, 230f / 255f, 235f / 255f, 1f);
@@ -47,6 +63,12 @@ internal sealed class UICommon
     public Color NumericValueColor { get; } = new(140f / 255f, 190f / 255f, 225f / 255f, 1f);
     public Color StringValueColor { get; } = new(210f / 255f, 160f / 255f, 120f / 255f, 1f);
     public Color ReadOnlyColor { get; } = new(140f / 255f, 140f / 255f, 145f / 255f, 0.75f);
+
+    // The "(VariableName)" tag drawn at the right end of an action field's value line when that field
+    // reads one of the FSM's own named variables (FsmActiveStatePanel.AddVariableReferenceOverlay) - a
+    // muted violet, deliberately not any of the per-type value colors above, since it labels where the
+    // value beside it comes from rather than being part of the value itself.
+    public Color VariableReferenceColor { get; } = new(185f / 255f, 155f / 255f, 220f / 255f, 1f);
 
     // Everything below this point is FsmActiveStatePanel's right-click-disabled-action look
     // (FsmEditManager.SetActionEnabled) - applied ONLY to a disabled action's own header/rows, never to
@@ -101,6 +123,22 @@ internal sealed class UICommon
     // "still disabled" to the eye at the same time.
     public Color SectionBlockDraggingColor { get; } = new(52f / 255f, 62f / 255f, 86f / 255f, 1f);
 
+    // An action block blinked to say an edit couldn't be applied to it yet (see
+    // CanvasSectionBlock.FlashColor) - a muted, desaturated red rather than ErrorColor's brighter one,
+    // since this is a whole background rather than a line of text and has to stay readable with rows
+    // drawn on top of it.
+    public Color SectionBlockBlockedColor { get; } = new(96f / 255f, 44f / 255f, 48f / 255f, 0.9f);
+
+    // The single green every part of an event search marks with: a matched state's pulsing body on the
+    // graph (IFsmGraphColorConfig.SearchBackgroundColor's default is this same value), the select button
+    // of a tab a search opened, and the action block below. Dark and muted rather than a bright green
+    // because in all three places it's a background carrying text, not a label.
+    public Color SearchHighlightColor { get; } = new(44f / 255f, 92f / 255f, 52f / 255f, 1f);
+
+    // An action block pulsed to point out that this is the action a search was looking for - the same
+    // green, at the alpha the blocked red above uses, since both sit behind the same rows.
+    public Color SectionBlockSearchColor { get; } = new(44f / 255f, 92f / 255f, 52f / 255f, 0.9f);
+
     // Label color for an action field PlayMaker never serializes/shows in its own editor (private
     // runtime bookkeeping like Wait's startTime/timer) - see FsmActionFieldInfo.IsHidden. A muted
     // violet rather than ReadOnlyColor's gray, since these fields aren't read-only (they use the same
@@ -113,9 +151,17 @@ internal sealed class UICommon
     public Color SuccessColor { get; } = new(130f / 255f, 205f / 255f, 140f / 255f, 1f);
     public Color ErrorColor { get; } = new(225f / 255f, 120f / 255f, 120f / 255f, 1f);
 
-    // Tab strip's per-tab minimize "-" / close "x" glyphs (FsmTabStripPanel) - WarningColor reuses
-    // ErrorColor's saturation/lightness so the two read as a matched pair of controls rather than one
-    // looking like an afterthought next to the other.
+    // Backgrounds for the white-glyph action buttons that create or destroy something: the tab strip's
+    // and Sequencer block's close "x", each action header's delete "x", the Add-action box's "+".
+    // Deliberately deeper/less saturated than the Success/Error status-text pair above - those are read
+    // as small colored text against the panel background and need the extra lightness, while these are
+    // filled button backgrounds carrying white text, where the same lightness reads as glaring.
+    public Color DestructiveColor { get; } = new(150f / 255f, 58f / 255f, 58f / 255f, 1f);
+    public Color ConstructiveColor { get; } = new(62f / 255f, 128f / 255f, 74f / 255f, 1f);
+
+    // Tab strip's per-tab minimize "-" glyph (FsmTabStripPanel), sitting immediately left of that tab's
+    // own close "x" - a filled background with white text, same as the close button beside it, so the
+    // two read as a matched pair of controls rather than one looking like an afterthought.
     public Color WarningColor { get; } = new(225f / 255f, 205f / 255f, 90f / 255f, 1f);
 
     public int FontSize => ScaleHeight(13);
@@ -137,11 +183,15 @@ internal sealed class UICommon
 
         (DotFilledTexture, DotFilledSprite, DotRingTexture, DotRingSprite) = CreateDotSprites();
 
-        // Unity's own built-in font, guaranteed present in every player regardless of what fonts the
-        // host game ships - safer than guessing which of Silksong's own loaded font asset names to
-        // grab (unverified without running the game; if this reads oddly in-game, check what fonts
-        // Resources.FindObjectsOfTypeAll<Font>() actually finds loaded and switch to one of those).
-        BodyFont = Resources.GetBuiltinResource<Font>("Arial.ttf");
+        // The six owned UnityEngine.Objects: the solid texture/sprite pair above and the two dot
+        // texture/sprite pairs just created. Counted as one group since they are created and destroyed
+        // together; Destroy below decrements each individually.
+        LeakCounters.UiCommonObjectsCreated += 6;
+
+        // Unity's own built-in font, present in every player regardless of what fonts the host game or
+        // the OS supply (see FsmFonts for the two names it goes by). If even that is missing, any font
+        // the game has loaded beats drawing nothing.
+        BodyFont = FsmFonts.GetBuiltinFont() ?? FindAnyLoadedFont();
 
         // Looks up Silksong's own bold display font by name among the game's currently loaded fonts.
         // Falls back silently to BodyFont if not found - a missing header font is a cosmetic
@@ -190,6 +240,19 @@ internal sealed class UICommon
         return (filledTexture, filledSprite, ringTexture, ringSprite);
     }
 
+    private static Font? FindAnyLoadedFont()
+    {
+        foreach (Font font in Resources.FindObjectsOfTypeAll<Font>())
+        {
+            if (font != null)
+            {
+                return font;
+            }
+        }
+
+        return null;
+    }
+
     private static Font? FindLoadedFont(string name)
     {
         foreach (Font font in Resources.FindObjectsOfTypeAll<Font>())
@@ -216,31 +279,37 @@ internal sealed class UICommon
         if (SolidSprite != null)
         {
             Object.Destroy(SolidSprite);
+            LeakCounters.UiCommonObjectsDestroyed++;
         }
 
         if (SolidTexture != null)
         {
             Object.Destroy(SolidTexture);
+            LeakCounters.UiCommonObjectsDestroyed++;
         }
 
         if (DotFilledSprite != null)
         {
             Object.Destroy(DotFilledSprite);
+            LeakCounters.UiCommonObjectsDestroyed++;
         }
 
         if (DotFilledTexture != null)
         {
             Object.Destroy(DotFilledTexture);
+            LeakCounters.UiCommonObjectsDestroyed++;
         }
 
         if (DotRingSprite != null)
         {
             Object.Destroy(DotRingSprite);
+            LeakCounters.UiCommonObjectsDestroyed++;
         }
 
         if (DotRingTexture != null)
         {
             Object.Destroy(DotRingTexture);
+            LeakCounters.UiCommonObjectsDestroyed++;
         }
     }
 }

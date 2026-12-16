@@ -11,6 +11,14 @@ public class FsmMasterGlobalSettings
 {
     public bool AutoLoadLastConfiguration { get; set; }
 
+    // The graph's own visual state - where each state's node sits and what color it is drawn in - saved and
+    // reloaded per FSM, separately from the edit presets because none of it changes what an FSM does. Both
+    // default on, unlike AutoLoadLastConfiguration: reapplying an edit silently changes how the game
+    // behaves, while restoring a graph arrangement cannot.
+    public bool AutoSaveGraphLayout { get; set; } = true;
+
+    public bool AutoLoadGraphLayout { get; set; } = true;
+
     public bool FirstRunComplete { get; set; }
 
     // Hotkeys - plain KeyCode, no modifier-combo support, matching every other loader.
@@ -27,6 +35,26 @@ public class FsmMasterGlobalSettings
     // (ICustomMenuMod covers keybinds/toggles, not a general property grid), so this is toggled by
     // hand-editing the settings JSON.
     public bool GraphDiagnostics { get; set; }
+
+    // View menu state - which panels and which of the active-state panel's sub-tabs are shown, plus the
+    // three display toggles alongside them. All default to on, matching what the View menu showed before
+    // any of it was remembered across sessions. See IFsmViewOptionsConfig for the two View flags that
+    // deliberately aren't stored here.
+    public bool ShowMonitorPanel { get; set; } = true;
+
+    public bool ShowInternalFields { get; set; } = true;
+
+    public bool ShowTooltips { get; set; } = true;
+
+    public bool ShowFullObjectPath { get; set; } = true;
+
+    public bool ShowActionsDock { get; set; } = true;
+
+    public bool ShowEventsDock { get; set; } = true;
+
+    public bool ShowVariablesDock { get; set; } = true;
+
+    public bool ShowSequencerDock { get; set; } = true;
 
     // Every Color member below is explicitly routed through ColorJsonConverter - see that class for
     // why an unannotated UnityEngine.Color silently serializes to `{}` here and reads back fully
@@ -94,6 +122,12 @@ public class FsmMasterGlobalSettings
 
     [JsonConverter(typeof(ColorJsonConverter))]
     public Color SelectedStateColor { get; set; } = Color.yellow;
+
+    [JsonConverter(typeof(ColorJsonConverter))]
+    public Color SearchBackgroundColor { get; set; } = new(44f / 255f, 92f / 255f, 52f / 255f);
+
+    [JsonConverter(typeof(ColorJsonConverter))]
+    public Color SearchNoResultColor { get; set; } = Color.red;
 
     [JsonConverter(typeof(ColorJsonConverter))]
     public Color DisabledOutlineColor { get; set; } = new(0.5f, 0.5f, 0.5f);

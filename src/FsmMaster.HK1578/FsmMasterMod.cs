@@ -83,6 +83,8 @@ public class FsmMasterMod : Mod, IGlobalSettings<FsmMasterGlobalSettings>, ICust
         Instance = this;
 
         On.HutongGames.PlayMaker.Fsm.Preprocess += FsmActivationPatches.OnFsmPreprocess;
+        On.PlayMakerFSM.OnEnable += FsmActivationPatches.OnFsmEnable;
+        On.HutongGames.PlayMaker.Fsm.ProcessEvent += FsmActivationPatches.OnFsmProcessEvent;
         ModHooks.CursorHook += FsmActivationPatches.OnCursorHook;
 #if !HK1315
         // See the #if !HK1315 block in FocusOnHoverSuppressionPatch.cs - this game version's HookGen
