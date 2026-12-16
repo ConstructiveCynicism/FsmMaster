@@ -9,7 +9,7 @@ websiteUrl = "https://github.com/ConstructiveCynicism/FsmMaster"
 containsNsfwContent = false
 
 [package.dependencies]
-"silksong_modding-BepInExPack_Silksong" = "5.4.2304"
+"silksong_modding-BepInExPack_Silksong" = "1.0.3"
 "silksong_modding-Modlist" = "0.3.1"
 
 [build]

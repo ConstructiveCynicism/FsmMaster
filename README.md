@@ -87,6 +87,10 @@ For any questions or bug reports, please join the [Modding Discord](https://disc
 | Hollow Knight 1.3.1.5 | — (manual only) | [FsmMaster-hk1315.zip](https://github.com/ConstructiveCynicism/FsmMaster/releases/latest/download/FsmMaster-hk1315.zip) | `hollow_knight_Data/Managed/Mods/` |
 | Hollow Knight 1.2.2.1 | — (manual only) | [FsmMaster-hk1221.zip](https://github.com/ConstructiveCynicism/FsmMaster/releases/latest/download/FsmMaster-hk1221.zip) | `hollow_knight_Data/Managed/Mods/` |
 
+Hollow Knight 1.5.12620 is installed by hand only: unzip `FsmMaster-hk1512620.zip` into
+`hollow_knight_Data/Managed/Mods/` of a copy of the game with the Modding API for that version
+installed. It is not listed on modlinks, so Lumafly and Scarab will not offer it.
+
 > [!IMPORTANT]
 > For moderation reasons, the Silksong version requires [Silksong.ModList](https://github.com/silksong-modding/Silksong.ModList) to be installed. This mod is included in the Silksong release download.
 If Silksong.ModList is not installed, FsmMaster will silently fail to load.

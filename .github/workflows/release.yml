@@ -153,6 +153,8 @@ jobs:
             --notes-file release-notes.md
 
       - name: Open modlinks PR (hk1578)
+        # hk1578 only, by design: modlinks tracks the 1.5.78 build, and the 1.5.12620 target is a
+        # manual, GitHub-release-only install like hk1221/hk1315/hk1432 - never add it here.
         # Bumps the existing FsmMaster <Manifest> entry in hk-modding/modlinks - requires the
         # one-time manual listing PR (adds Name/Description/Dependencies/Authors) to already be
         # merged upstream; this step only ever patches Version/Link/SHA256 on an entry that's
