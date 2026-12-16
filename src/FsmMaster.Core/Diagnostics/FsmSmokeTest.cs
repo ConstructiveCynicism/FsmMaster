@@ -451,13 +451,14 @@ internal sealed class FsmSmokeRunner
         }
     }
 
+    // ScreenCapture is resolved at runtime rather than referenced: the net35 Core is compiled against
+    // Unity 5.6, which has only Application.CaptureScreenshot, yet also runs on 1.4.3.2's Unity 2017.4,
+    // where that method throws NotSupportedException and the ScreenCapture class it points at lives in a
+    // module the 5.6 reference set doesn't have; and the CI reference stubs for the net472 build carry
+    // only the modules Core already needed. One reflective lookup covers every engine, with the legacy
+    // call as the fallback where it still exists.
     private static void CaptureScreenshot(string path)
     {
-#if NET35
-        // The net35 Core is compiled against Unity 5.6, which has only Application.CaptureScreenshot - but
-        // it also runs on 1.4.3.2's Unity 2017.4, where that method throws NotSupportedException and the
-        // ScreenCapture class it points at lives in a module the 5.6 reference set doesn't have. So the
-        // newer API is looked up at runtime and the legacy one is the fallback.
         System.Type? screenCapture = System.Type.GetType("UnityEngine.ScreenCapture, UnityEngine.ScreenCaptureModule", throwOnError: false);
         if (screenCapture == null)
         {
@@ -478,9 +479,10 @@ internal sealed class FsmSmokeRunner
             return;
         }
 
+#if NET35
         Application.CaptureScreenshot(path);
 #else
-        ScreenCapture.CaptureScreenshot(path);
+        throw new InvalidOperationException("UnityEngine.ScreenCapture not found in any loaded assembly.");
 #endif
     }
 
