@@ -137,6 +137,7 @@ internal sealed class FsmGraphOverlay
     private bool _glMaterialFailed;
 
     private Font? _dynamicFont;
+    private bool _dynamicFontOwned;
 
     // Bumped by Font.textureRebuilt. A dynamic font repacks its atlas whenever it is asked for glyphs
     // that do not fit, which moves every glyph already in it - so every UV read before the repack is
@@ -690,8 +691,12 @@ internal sealed class FsmGraphOverlay
 
         if (_dynamicFont != null)
         {
-            UnityEngine.Object.Destroy(_dynamicFont);
+            if (_dynamicFontOwned)
+            {
+                UnityEngine.Object.Destroy(_dynamicFont);
+            }
             _dynamicFont = null;
+            _dynamicFontOwned = false;
         }
 
         // Closes the leak log's file handle. Skipping this on a ScriptEngine reload would leak the
@@ -1483,7 +1488,7 @@ internal sealed class FsmGraphOverlay
     }
 
     private void EnsurePickFont() =>
-        _dynamicFont ??= Font.CreateDynamicFontFromOSFont(DynamicFontNames, (int)DynamicFontPointSize);
+        EnsureDynamicFont();
 
     // The menu a completed pick leaves at the cursor, listing the clicked object's FSMs so one of them can
     // be opened without going back to the panel for it. Drawn here rather than handed to the right panel's
@@ -1719,7 +1724,7 @@ internal sealed class FsmGraphOverlay
     // nothing next to the hundreds that pass replaced.
     private void DrawEditIndicator()
     {
-        _dynamicFont ??= Font.CreateDynamicFontFromOSFont(DynamicFontNames, (int)DynamicFontPointSize);
+        EnsureDynamicFont();
 
         if (_editIndicatorStyle == null)
         {
@@ -1748,9 +1753,19 @@ internal sealed class FsmGraphOverlay
     // CreateDynamicFontFromOSFont's string[] overload picks the first installed name from
     // DynamicFontNames it finds; the rendered size is requested per glyph at gather time, so this base
     // size is arbitrary and the font is never re-created per zoom level.
-    private void EnsureLabelFont()
+    private void EnsureLabelFont() => EnsureDynamicFont();
+
+    // One font for every label/HUD string this overlay draws. Falls back to Unity's built-in font when
+    // the OS can't supply one (see FsmFonts) - _dynamicFontOwned records which happened, since the
+    // built-in font is the engine's to keep and must not be destroyed in Shutdown.
+    private void EnsureDynamicFont()
     {
-        _dynamicFont ??= Font.CreateDynamicFontFromOSFont(DynamicFontNames, (int)DynamicFontPointSize);
+        if (_dynamicFont != null)
+        {
+            return;
+        }
+
+        _dynamicFont = FsmFonts.CreateOsFont(DynamicFontNames, (int)DynamicFontPointSize, _logger, out _dynamicFontOwned);
     }
 
     // Clears every FsmKey's layout cache, not just whichever one _currentCache happens to point at -

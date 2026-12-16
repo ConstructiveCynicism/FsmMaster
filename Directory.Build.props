@@ -58,6 +58,11 @@
     <HK1578ManagedFolder Condition="'$(HK1578Folder)' != ''">$(HK1578Folder)\hollow_knight_Data\Managed</HK1578ManagedFolder>
     <!-- hk1578 installs into its own subfolder (Mods/FsmMaster), unlike hk1221/hk1432 which are flat. -->
     <HK1578ModsFolder Condition="'$(HK1578Folder)' != ''">$(HK1578ManagedFolder)\Mods</HK1578ModsFolder>
+
+    <!-- hk1512620 (the Unity 6 rebuild) keeps 1.5.78's install layout: same Managed folder, same
+         Mods/FsmMaster subfolder. -->
+    <HK1512620ManagedFolder Condition="'$(HK1512620Folder)' != ''">$(HK1512620Folder)\hollow_knight_Data\Managed</HK1512620ManagedFolder>
+    <HK1512620ModsFolder Condition="'$(HK1512620Folder)' != ''">$(HK1512620ManagedFolder)\Mods</HK1512620ModsFolder>
   </PropertyGroup>
 
   <!--

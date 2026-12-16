@@ -188,11 +188,10 @@ internal sealed class UICommon
         // together; Destroy below decrements each individually.
         LeakCounters.UiCommonObjectsCreated += 6;
 
-        // Unity's own built-in font, guaranteed present in every player regardless of what fonts the
-        // host game ships - safer than guessing which of Silksong's own loaded font asset names to
-        // grab (unverified without running the game; if this reads oddly in-game, check what fonts
-        // Resources.FindObjectsOfTypeAll<Font>() actually finds loaded and switch to one of those).
-        BodyFont = Resources.GetBuiltinResource<Font>("Arial.ttf");
+        // Unity's own built-in font, present in every player regardless of what fonts the host game or
+        // the OS supply (see FsmFonts for the two names it goes by). If even that is missing, any font
+        // the game has loaded beats drawing nothing.
+        BodyFont = FsmFonts.GetBuiltinFont() ?? FindAnyLoadedFont();
 
         // Looks up Silksong's own bold display font by name among the game's currently loaded fonts.
         // Falls back silently to BodyFont if not found - a missing header font is a cosmetic
@@ -239,6 +238,19 @@ internal sealed class UICommon
         ringSprite.hideFlags = HideFlags.HideAndDontSave;
 
         return (filledTexture, filledSprite, ringTexture, ringSprite);
+    }
+
+    private static Font? FindAnyLoadedFont()
+    {
+        foreach (Font font in Resources.FindObjectsOfTypeAll<Font>())
+        {
+            if (font != null)
+            {
+                return font;
+            }
+        }
+
+        return null;
     }
 
     private static Font? FindLoadedFont(string name)

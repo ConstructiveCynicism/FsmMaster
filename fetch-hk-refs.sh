@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # CI-only helper: fetches the private Refasmer-stripped reference-assembly stubs for
-# hk1221/hk1315/hk1432/hk1578 (see ConstructiveCynicism/FsmMaster-hk-refs) and writes CIRefs.props
+# hk1221/hk1315/hk1432/hk1578/hk1512620 (see ConstructiveCynicism/FsmMaster-hk-refs) and writes CIRefs.props
 # pointing HK*ManagedFolder at them. This is the CI analogue of a contributor's LocalBuild.props
 # pointing at a real local game install - see Directory.Build.props, which imports whichever one
 # is present and only falls back to CIRefs.props for whichever HK*ManagedFolder is still unset.
@@ -43,8 +43,17 @@ else
   HK1315_REFS_AVAILABLE=false
   echo "fetch-hk-refs: $REFS_REPO has no hk1315/ folder yet - HK1315 will be skipped."
 fi
+# Same again for hk1512620 (the Unity 6 rebuild), whose stubs come from a different engine's
+# assemblies and so can't be shared with hk1578's despite the identical PlayMaker build.
+if [ -d "$REFS_DIR/hk1512620" ]; then
+  HK1512620_REFS_AVAILABLE=true
+else
+  HK1512620_REFS_AVAILABLE=false
+  echo "fetch-hk-refs: $REFS_REPO has no hk1512620/ folder yet - HK1512620 will be skipped."
+fi
 if [ -n "${GITHUB_ENV:-}" ]; then
   echo "HK1315_REFS_AVAILABLE=$HK1315_REFS_AVAILABLE" >> "$GITHUB_ENV"
+  echo "HK1512620_REFS_AVAILABLE=$HK1512620_REFS_AVAILABLE" >> "$GITHUB_ENV"
 fi
 
 # MSBuild needs a native path. Under Git Bash/MSYS (which is what the Windows CI runners use for
@@ -66,6 +75,11 @@ EOF
 if [ "$HK1315_REFS_AVAILABLE" = "true" ]; then
   cat >> "$REPO_ROOT/CIRefs.props" <<EOF
     <HK1315ManagedFolder Condition="'\$(HK1315ManagedFolder)' == ''">$REFS_DIR/hk1315</HK1315ManagedFolder>
+EOF
+fi
+if [ "$HK1512620_REFS_AVAILABLE" = "true" ]; then
+  cat >> "$REPO_ROOT/CIRefs.props" <<EOF
+    <HK1512620ManagedFolder Condition="'\$(HK1512620ManagedFolder)' == ''">$REFS_DIR/hk1512620</HK1512620ManagedFolder>
 EOF
 fi
 cat >> "$REPO_ROOT/CIRefs.props" <<EOF

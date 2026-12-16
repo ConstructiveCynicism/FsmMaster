@@ -45,7 +45,7 @@ jobs:
         run: |
           TAG="$GITHUB_REF_NAME"
           VERSION="${TAG#v}"
-          ALL="silksong hk1221 hk1315 hk1432 hk1578"
+          ALL="silksong hk1221 hk1315 hk1432 hk1578 hk1512620"
 
           # release.sh writes "platforms: <names>" into the annotated tag message. Read it from
           # the API rather than the checkout, so this does not depend on the tag object having
@@ -92,6 +92,7 @@ jobs:
               hk1315)   project=src/FsmMaster.HK1315/FsmMaster.HK1315.csproj;     prefix=hk1315 ;;
               hk1432)   project=src/FsmMaster.HK1432/FsmMaster.HK1432.csproj;     prefix=hk1432 ;;
               hk1578)   project=src/FsmMaster.HK1578/FsmMaster.HK1578.csproj;     prefix=hk1578 ;;
+              hk1512620) project=src/FsmMaster.HK1512620/FsmMaster.HK1512620.csproj; prefix=hk1512620 ;;
             esac
             echo "::group::$platform"
             # The tag is authoritative for a release, so no file has to be edited to cut one.

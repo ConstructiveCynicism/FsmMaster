@@ -7,7 +7,7 @@ reapply them later.
 
 Press `F3` to toggle the overlay. You can bind a key for a monitor only mode.
 Both are rebindable in-game via BepInEx's Configuration Manager (Silksong) or
-the Modding API's own mod settings menu (Hollow Knight 1.3.1.5/1.4.3.2/1.5.78);
+the Modding API's own mod settings menu (Hollow Knight 1.3.1.5/1.4.3.2/1.5.78/1.5.12620);
 on Hollow Knight 1.2.2.1, whose Modding API predates in-game settings menus,
 rebind by editing the mod's saved settings file directly.
 
@@ -80,6 +80,7 @@ For any questions or bug reports, please join the [Modding Discord](https://disc
 | Game | Manager | Manual download | Install to |
 |---|---|---|---|
 | Silksong | [Thunderstore](https://thunderstore.io/c/hollow-knight-silksong/p/ConstructiveCynicism/FsmMaster) / [Cogfly](https://github.com/Nix-main/Cogfly/releases/latest) | [FsmMaster-silksong.zip](https://github.com/ConstructiveCynicism/FsmMaster/releases/latest/download/FsmMaster-silksong.zip) | `BepInEx/plugins/` |
+| Hollow Knight 1.5.12620 (current Steam build) | — (manual only) | [FsmMaster-hk1512620.zip](https://github.com/ConstructiveCynicism/FsmMaster/releases/latest/download/FsmMaster-hk1512620.zip) | `hollow_knight_Data/Managed/Mods/` |
 | Hollow Knight 1.5.78 | [Lumafly](https://themulhima.github.io/Lumafly/) / [Scarab](https://github.com/fifty-six/Scarab) | [FsmMaster-hk1578.zip](https://github.com/ConstructiveCynicism/FsmMaster/releases/latest/download/FsmMaster-hk1578.zip) | `hollow_knight_Data/Managed/Mods/` |
 | Hollow Knight 1.4.3.2 | — (manual only) | [FsmMaster-hk1432.zip](https://github.com/ConstructiveCynicism/FsmMaster/releases/latest/download/FsmMaster-hk1432.zip) | `hollow_knight_Data/Managed/Mods/` |
 | Hollow Knight 1.3.1.5 | — (manual only) | [FsmMaster-hk1315.zip](https://github.com/ConstructiveCynicism/FsmMaster/releases/latest/download/FsmMaster-hk1315.zip) | `hollow_knight_Data/Managed/Mods/` |
