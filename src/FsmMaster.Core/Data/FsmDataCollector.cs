@@ -24,7 +24,43 @@ internal static class FsmDataCollector
             fsms.Add(CollectIdentity(component));
         }
 
+        CollectTemplateIdentities(fsms);
+
         return new FsmSnapshot { SceneName = sceneName, Fsms = fsms };
+    }
+
+    // The FSM templates currently resident, appended to whatever the loader's own scan found. Gathered
+    // here rather than by each loader because a template is not a component: it is a ScriptableObject
+    // asset holding an Fsm, so no walk of the object graph reaches one and every loader would otherwise
+    // need the identical extra query. Listing them is worth the one call per scan - a template is the
+    // authored source of an FSM that may have no copy placed anywhere in the game right now, and until
+    // now none of them appeared anywhere in the mod.
+    //
+    // Appended last, so a template can never win the back-to-front resolve walk against a real component
+    // sharing its key (see FsmGraphOverlay.ResolveFsmInfo) - and they carry their own scene bucket, so
+    // they are never mistaken for something placed in a room.
+    private static void CollectTemplateIdentities(List<FsmIdentityInfo> fsms)
+    {
+        // Non-generic overload: the generic one isn't present on every Unity version this compiles
+        // against (see FsmGameObjectPath.CollectRoots).
+        foreach (UnityEngine.Object candidate in UnityEngine.Resources.FindObjectsOfTypeAll(typeof(FsmTemplate)))
+        {
+            var template = (FsmTemplate)candidate;
+            if (template.fsm == null)
+            {
+                continue;
+            }
+
+            fsms.Add(new FsmIdentityInfo
+            {
+                Template = template,
+                FsmKey = FsmIdentity.GetFsmKey(template.name, template.fsm.Name),
+                FsmName = template.fsm.Name,
+                GameObjectName = template.name,
+                SceneBucket = FsmGameObjectPath.TemplateBucket,
+                IsPrefab = true,
+            });
+        }
     }
 
     // One snapshot entry. Also used for an FSM that goes live mid-scene (see
@@ -35,6 +71,7 @@ internal static class FsmDataCollector
         return new FsmIdentityInfo
         {
             Component = component,
+            FsmKey = FsmIdentity.GetFsmKey(component),
             FsmName = component.FsmName,
             GameObjectName = component.gameObject.name,
             SceneBucket = isPrefab
@@ -65,23 +102,54 @@ internal static class FsmDataCollector
     {
         Fsm fsm = component.Fsm;
 
-        var states = new List<FsmStateInfo>(fsm.States.Length);
-        foreach (FsmState state in fsm.States)
-        {
-            states.Add(CollectStateInfo(state));
-        }
-
         return new FsmInfo
         {
             Component = component,
+            FsmKey = FsmIdentity.GetFsmKey(component),
             Fsm = fsm,
             FsmName = component.FsmName,
             GameObjectName = component.gameObject.name,
             ActiveStateName = component.ActiveStateName,
-            States = states,
+            States = CollectStates(fsm, component),
             GlobalTransitions = CollectTransitions(fsm.GlobalTransitions),
             ActionsUnavailable = !fsm.Initialized,
         };
+    }
+
+    // The same collection for a template asset. Everything a graph draws - states, transitions, names - is
+    // deserialized data present on the template's own Fsm, so the walk is identical; what a template can
+    // never have is an owning component, a running state, or (because its states are never initialized)
+    // any action data at all. ActionsUnavailable says so, and unlike the placed-object case it never
+    // resolves: nothing initializes a template, so a caller that re-collects on Fsm.Initialized simply
+    // keeps getting the same answer rather than looping.
+    public static FsmInfo CollectTemplateFsmInfo(FsmTemplate template)
+    {
+        Fsm fsm = template.fsm;
+
+        return new FsmInfo
+        {
+            Template = template,
+            FsmKey = FsmIdentity.GetFsmKey(template.name, fsm.Name),
+            Fsm = fsm,
+            FsmName = fsm.Name,
+            GameObjectName = template.name,
+            ActiveStateName = "",
+            States = CollectStates(fsm, owner: null),
+            GlobalTransitions = CollectTransitions(fsm.GlobalTransitions),
+            ActionsUnavailable = true,
+        };
+    }
+
+    private static List<FsmStateInfo> CollectStates(Fsm fsm, PlayMakerFSM? owner)
+    {
+        FsmState[] fsmStates = fsm.States;
+        var states = new List<FsmStateInfo>(fsmStates.Length);
+        foreach (FsmState state in fsmStates)
+        {
+            states.Add(CollectStateInfo(state, owner));
+        }
+
+        return states;
     }
 
     // Re-reads one already-collected state's live action array back into its FsmStateInfo. A collected
@@ -93,18 +161,22 @@ internal static class FsmDataCollector
     public static void RefreshStateActions(FsmStateInfo state)
     {
         state.Actions = CollectStateActions(state.State);
-        state.NamedEvents = FsmEventSenders.CollectNamedEvents(state.Actions, state.State.Fsm.FsmComponent);
+        state.NamedEvents = FsmEventSenders.CollectNamedEvents(state.Actions, state.Owner);
     }
 
-    private static FsmStateInfo CollectStateInfo(FsmState state)
+    // The owner is passed in rather than read back off state.Fsm: that property logs an error for every
+    // state whose Fsm hasn't been initialized, which is every state of a template and of any prefab whose
+    // object has never been active - both of which are collected here routinely.
+    private static FsmStateInfo CollectStateInfo(FsmState state, PlayMakerFSM? owner)
     {
         List<FsmActionInfo> actions = CollectStateActions(state);
         return new FsmStateInfo
         {
             State = state,
+            Owner = owner,
             Name = state.Name,
             Actions = actions,
-            NamedEvents = FsmEventSenders.CollectNamedEvents(actions, state.Fsm.FsmComponent),
+            NamedEvents = FsmEventSenders.CollectNamedEvents(actions, owner),
             Transitions = CollectTransitions(state.Transitions),
         };
     }

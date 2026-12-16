@@ -11,6 +11,14 @@ public class FsmMasterGlobalSettings
 {
     public bool AutoLoadLastConfiguration { get; set; }
 
+    // The graph's own visual state - where each state's node sits and what color it is drawn in - saved and
+    // reloaded per FSM, separately from the edit presets because none of it changes what an FSM does. Both
+    // default on, unlike AutoLoadLastConfiguration: reapplying an edit silently changes how the game
+    // behaves, while restoring a graph arrangement cannot.
+    public bool AutoSaveGraphLayout { get; set; } = true;
+
+    public bool AutoLoadGraphLayout { get; set; } = true;
+
     public bool FirstRunComplete { get; set; }
 
     // Hotkeys - plain KeyCode, no modifier-combo support, matching every other loader.

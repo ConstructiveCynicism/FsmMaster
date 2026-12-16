@@ -24,6 +24,11 @@ public partial class FsmMasterPlugin : BaseUnityPlugin
     private IFsmLog? _log;
     private FsmEditManager? _editManager;
     private IDebugModCompat? _debugModCompat;
+    private AddressablePrefabSource? _prefabSource;
+    private ConfigEntry<KeyboardShortcut>? _loadTemplatesHotkey;
+    private ConfigEntry<string>? _templateBundleFilter;
+    private FsmProgressBar? _progressBar;
+    private Coroutine? _templateLoadRoutine;
     private FsmVariableTracker? _variableTracker;
     private FsmTabManager? _tabManager;
     private FsmGraphOverlay? _graphOverlay;
@@ -36,8 +41,10 @@ public partial class FsmMasterPlugin : BaseUnityPlugin
     private FsmPanelLayoutConfig? _rightPanelLayout;
     private FsmPanelLayoutConfig? _monitorPanelLayout;
     private FsmGraphPerformanceConfig? _graphPerformance;
+    private FsmGraphColorConfig? _graphColors;
     private FsmViewOptions? _viewOptions;
     private ConfigEntry<bool>? _autoLoadConfig;
+    private FsmLayoutSaveConfig? _layoutSaveConfig;
     private ConfigEntry<KeyboardShortcut>? _toggleOverlayHotkey;
     private List<IFsmHotkey>? _hotkeys;
     private ConfigEntry<bool>? _firstRunComplete;
@@ -50,6 +57,7 @@ public partial class FsmMasterPlugin : BaseUnityPlugin
     // single tick regardless of whether either panel is even visible.
     private readonly List<CanvasNode> _rightPanelSubtreeBuffer = new();
     private readonly List<CanvasNode> _monitorPanelSubtreeBuffer = new();
+    private readonly List<CanvasNode> _progressBarSubtreeBuffer = new();
     private int _rightPanelSubtreeVersion = -1;
     private int _monitorPanelSubtreeVersion = -1;
 
@@ -143,8 +151,25 @@ public partial class FsmMasterPlugin : BaseUnityPlugin
             "Toggle Minimal View",
             KeyboardShortcut.Empty,
             "While the overlay is visible, switches between the full selection UI and a minimal graph-only view. Unbound by default.");
+        _loadTemplatesHotkey = Config.Bind(
+            "Hotkeys",
+            "Load All FSM Templates",
+            KeyboardShortcut.Empty,
+            "Loads every FSM template in the game's content catalog so all of them are listed, not only the ones "
+                + "this room's FSMs happen to reference. Costs memory that is only given back when the mod unloads, "
+                + "and stalls briefly while the templates are read. Unbound by default.");
 
-        FsmGraphColorConfig graphColors = FsmGraphColorConfig.Bind(Config);
+        _templateBundleFilter = Config.Bind(
+            "General",
+            "Template Bundle Filter",
+            "fsmtemplates",
+            "Which of the game's content bundles the \"Load All FSM Templates\" hotkey opens, matched as a "
+                + "case-insensitive substring of the bundle name. FSM templates aren't indexed by the content "
+                + "catalog individually - only their bundles are - so they have to be read a bundle at a time, "
+                + "and this is what picks the bundles. An empty value opens every bundle in the game, which "
+                + "works but costs a great deal of memory.");
+
+        _graphColors = FsmGraphColorConfig.Bind(Config);
         _graphPerformance = FsmGraphPerformanceConfig.Bind(Config);
 
         _autoLoadConfig = Config.Bind(
@@ -153,6 +178,23 @@ public partial class FsmMasterPlugin : BaseUnityPlugin
             false,
             "When enabled, each FSM's most recently saved/loaded named configuration is automatically "
                 + "reapplied whenever a scene containing that FSM loads. Toggled in-game by the panel's Auto button.");
+
+        // The graph's own visual state - where each node sits and what color it is - which is kept apart
+        // from the edit presets above because it changes nothing about what an FSM does (see FsmLayoutSet).
+        // Both default on: a graph arranged by hand is worth keeping without being asked for.
+        _layoutSaveConfig = new FsmLayoutSaveConfig(
+            new BepInExConfigValue<bool>(Config.Bind(
+                "General",
+                "Auto Save Graph Layout",
+                true,
+                "When enabled, dragging a state's node or recolouring it is written to disk for that FSM, "
+                    + "separately from any saved edit configuration.")),
+            new BepInExConfigValue<bool>(Config.Bind(
+                "General",
+                "Auto Load Graph Layout",
+                true,
+                "When enabled, an FSM's saved graph layout is reapplied the first time a tab is opened for "
+                    + "it, wherever that FSM turns up.")));
 
         Directory.CreateDirectory(FsmSaveDataStore.DataDirectory);
         _uiStateConfig = new ConfigFile(Path.Combine(FsmSaveDataStore.DataDirectory, $"{Id}.UIState.cfg"), saveOnInit: false);
@@ -170,12 +212,15 @@ public partial class FsmMasterPlugin : BaseUnityPlugin
                 null,
                 hiddenFromConfigManager));
 
-        _editManager = new FsmEditManager(_log);
+        _editManager = new FsmEditManager(_log, _layoutSaveConfig);
         ActiveEditManagerForPatches = _editManager;
         ActiveInstanceForPatches = this;
         _debugModCompat = DebugModCompatFactory.TryCreate(_editManager, RescanLiveFsmsForDebugModLoad, Logger);
+        _prefabSource = AddressablePrefabSource.TryCreate(_log);
         _variableTracker = new FsmVariableTracker(fsmKey => _editManager.GetLiveInstances(fsmKey));
-        _tabManager = new FsmTabManager();
+        // Opening a tab is the first moment an FSM's saved graph layout is worth reading off disk - see
+        // FsmEditManager.EnsureLayoutLoaded for why it hangs off this rather than off the scene scan.
+        _tabManager = new FsmTabManager(_editManager.EnsureLayoutLoaded);
 
         // Shared by the overlay (which owns the minimal-view half of it) and the right panel's View
         // menu (which writes all of it), and read below for the monitor panel's own visibility - so it
@@ -190,6 +235,7 @@ public partial class FsmMasterPlugin : BaseUnityPlugin
         {
             new BepInExHotkey(_toggleOverlayHotkey),
             new BepInExHotkey(toggleMinimalViewHotkey),
+            new BepInExHotkey(_loadTemplatesHotkey),
         };
 
         _graphOverlay = new FsmGraphOverlay(
@@ -198,7 +244,7 @@ public partial class FsmMasterPlugin : BaseUnityPlugin
             _tabManager,
             _hotkeys[0],
             _hotkeys[1],
-            graphColors,
+            _graphColors,
             _graphPerformance,
             _viewOptions);
         ActiveGraphOverlayForPatches = _graphOverlay;
@@ -207,7 +253,7 @@ public partial class FsmMasterPlugin : BaseUnityPlugin
         string sceneName = FsmSceneNaming.GetSafeSceneName(() => SceneManager.GetActiveScene().name, _log);
         PlayMakerFSM[] fsms = FindAllPlayMakerFsms();
 
-        Dictionary<string, List<PlayMakerFSM>> groups = ApplyPersistedEditsForScene(sceneName, fsms);
+        Dictionary<string, List<PlayMakerFSM>> groups = ApplyPersistedEdits(fsms, sceneName);
         _graphOverlay.RefreshSnapshot(sceneName, fsms);
         _tabManager.RebindAfterRefresh(groups);
 
@@ -259,6 +305,22 @@ public partial class FsmMasterPlugin : BaseUnityPlugin
         _debugModCompat?.Unhook();
         _debugModCompat = null;
 
+        // Stopped before the source it is driving is torn down. ScriptEngine destroys this MonoBehaviour
+        // on unload, which stops its coroutines anyway, but a half-finished load would otherwise leave
+        // the progress bar's last state behind and skip the routine's own cleanup - and being explicit
+        // here is what keeps the Awake/OnDestroy pairing readable.
+        if (_templateLoadRoutine != null)
+        {
+            StopCoroutine(_templateLoadRoutine);
+            _templateLoadRoutine = null;
+        }
+
+        // Hands back every asset loaded out of the content catalog. Symmetric with the TryCreate in
+        // Awake, and not optional: without it a hot reload leaves the previous load's bundles resident
+        // with nothing left holding a handle to release them.
+        _prefabSource?.ReleaseAll();
+        _prefabSource = null;
+
         _editManager?.RevertAllForUnload();
         _editManager = null;
         ActiveEditManagerForPatches = null;
@@ -296,6 +358,13 @@ public partial class FsmMasterPlugin : BaseUnityPlugin
 
         _graphOverlay?.Update();
 
+        // Checked after the overlay's own Update so it obeys the same "not while a text field has focus
+        // or a rebind is armed" gate that hotkey does, rather than firing underneath a dialog.
+        if (_hotkeys is { Count: > 2 } && FsmGraphOverlay.HotkeysEnabled && _hotkeys[2].IsDown())
+        {
+            LoadAllCatalogTemplates();
+        }
+
         // Mirrors the graph overlay's own toggle-overlay hotkey state (see FsmGraphOverlay.Update)
         // onto ForceCursorVisiblePatch's static flag - Silksong's InputHandler recalculates and
         // (re-)applies Cursor.visible every frame based on its own pause/menu state (see
@@ -322,6 +391,24 @@ public partial class FsmMasterPlugin : BaseUnityPlugin
         }
 
         ForceCursorVisible = overlayVisible;
+
+        // Pumped on its own rather than with the two panels below, because unlike them it is not gated on
+        // the overlay being visible: the load it reports can be started from the hotkey with the UI shut,
+        // and a progress bar nobody is updating is worse than no progress bar. Costs nothing while
+        // hidden, and its subtree is four fixed nodes, so it needs none of the StructureVersion caching
+        // the panels do.
+        if (_progressBar is { ActiveSelf: true })
+        {
+            _progressBarSubtreeBuffer.Clear();
+            _progressBar.CollectSubtree(_progressBarSubtreeBuffer);
+            foreach (CanvasNode node in _progressBarSubtreeBuffer)
+            {
+                if (node.ActiveInHierarchy)
+                {
+                    node.Update();
+                }
+            }
+        }
 
         // The overlay's uGUI panels don't receive pointer events until the player has opened the pause
         // menu at least once: InControlInputModule.allowMouseInput starts false and stays false until
@@ -378,7 +465,7 @@ public partial class FsmMasterPlugin : BaseUnityPlugin
                     }
                 }
 
-                _rightPanel.ActiveStatePanel.Refresh(activeFsm, activeTab?.SelectedStateName, activeTab?.FsmKey, activeTab?.HighlightedEventName);
+                _rightPanel.ActiveStatePanel.Refresh(activeFsm, activeTab?.SelectedStateName, activeTab?.FsmKey, activeTab?.HighlightedEventName, activeTab?.SelectedStateNames);
 
                 // One-shot request from a transition click in the graph overlay (see
                 // FsmGraphOverlay.HandleTransitionLeftClick) - consumed and cleared here rather than left on
@@ -475,7 +562,16 @@ public partial class FsmMasterPlugin : BaseUnityPlugin
         // hole rather than relying on rightPanelScreenRect to cover it.
         Rect? openDropdownScreenRect = _rightPanel?.OpenDropdownScreenRect;
 
-        _graphOverlay?.OnGUI(_tabManager?.GetActive(), rightPanelScreenRect, monitorPanelScreenRect, openDropdownScreenRect);
+        // Only present while a load is running. Unlike the panels above it isn't gated on the overlay
+        // being open, so the graph has to be told to leave room for it whenever it is up at all.
+        Rect? progressBarScreenRect = null;
+        if (_progressBar is { ActiveInHierarchy: true })
+        {
+            progressBarScreenRect = new Rect(_progressBar.Position.x, _progressBar.Position.y, _progressBar.Size.x, _progressBar.Size.y);
+        }
+
+        _graphOverlay?.OnGUI(
+            _tabManager?.GetActive(), rightPanelScreenRect, monitorPanelScreenRect, openDropdownScreenRect, progressBarScreenRect);
     }
 
     // Creates a backup Event System if needed
@@ -505,10 +601,15 @@ public partial class FsmMasterPlugin : BaseUnityPlugin
             _log!,
             _rightPanelLayout!,
             _graphPerformance!,
+            _graphColors!,
             _viewOptions!,
             new BepInExConfigValue<bool>(_autoLoadConfig!),
+            _layoutSaveConfig!,
             _hotkeys!,
-            () => _graphOverlay?.Hide());
+            () => _graphOverlay?.Hide(),
+            // Null unless this build actually has a content catalog to read, which is what decides
+            // whether the File menu offers a prefab browser at all.
+            _prefabSource != null ? new AddressablePrefabCatalog(this) : (IFsmPrefabCatalog?)null);
 
         // Lets an Events-tab row be dragged onto a state in the graph (see
         // FsmActiveStatePanel.EndEventRowDrag). The panel is uGUI and the graph is legacy IMGUI, so only
@@ -523,6 +624,12 @@ public partial class FsmMasterPlugin : BaseUnityPlugin
         _monitorPanel = new FsmMonitorPanel(_uiCommon, _variableTracker!, _monitorPanelLayout!);
         _monitorPanel.ActiveSelf = false;
         _monitorPanel.Build(_canvasGameObject.transform);
+
+        // Built last so it draws over both panels. It starts hidden and is only shown for the duration of
+        // a long-running load, so it is deliberately not tied to the overlay's visibility - the load it
+        // reports can be started from a hotkey with the UI closed.
+        _progressBar = new FsmProgressBar(_uiCommon);
+        _progressBar.Build(_canvasGameObject.transform);
     }
 
     private void DestroyRightPanel()
@@ -532,6 +639,9 @@ public partial class FsmMasterPlugin : BaseUnityPlugin
 
         _monitorPanel?.Destroy();
         _monitorPanel = null;
+
+        _progressBar?.Destroy();
+        _progressBar = null;
 
         if (_canvasGameObject != null)
         {
@@ -554,21 +664,101 @@ public partial class FsmMasterPlugin : BaseUnityPlugin
         _uiCommon = null;
     }
 
+    // Every prefab the game's content catalog knows about, whether or not it is currently in memory -
+    // empty when this build has no catalog to read (see AddressablePrefabSource).
+    internal List<string> GetCatalogPrefabKeys() => _prefabSource?.GetPrefabKeys() ?? new List<string>();
+
+    // Whether this prefab has already been pulled out of the catalog by the mod. Not "is it resident" -
+    // an asset the game loaded on its own account is not something the mod tracks - which is the right
+    // question for the browser: it decides whether asking for it again would do anything.
+    internal bool IsCatalogPrefabLoaded(string key) => _prefabSource?.IsLoaded(key, typeof(GameObject)) ?? false;
+
+    // Brings one catalogued prefab into memory and rescans, which is what makes its FSMs appear in the
+    // usual Prefabs bucket - discovery only ever reports what is loaded, and loading an asset is not
+    // something anything notices on its own. Returns false when the prefab could not be loaded, or was
+    // already resident and so has been listed all along.
+    internal bool LoadCatalogPrefab(string key)
+    {
+        if (_prefabSource == null || !_prefabSource.TryLoadPrefab(key))
+        {
+            return false;
+        }
+
+        RescanLiveFsmsForDebugModLoad();
+        return true;
+    }
+
+    // Every FSM template in the catalog, loaded in one go, then a rescan so the Templates bucket lists
+    // all of them rather than just the ones this room's FSMs happen to reference. Templates are small
+    // and there is no useful way to pick one from a list of names you cannot see the contents of, so
+    // this is all-or-nothing where prefabs are one at a time. Returns how many were newly loaded.
+    // Starts the load if one isn't already running - a second press while it's in flight is ignored
+    // rather than starting a competing pass over the same bundles.
+    internal void LoadAllCatalogTemplates()
+    {
+        if (_prefabSource == null || _templateLoadRoutine != null)
+        {
+            return;
+        }
+
+        _templateLoadRoutine = StartCoroutine(LoadAllCatalogTemplatesRoutine());
+    }
+
+    // Read out of whole bundles rather than looked up by name. The content catalog only indexes what
+    // something addresses by name, and FSM templates are not addressed - they are reached as
+    // dependencies of the FSMs that run them - so there is no template location to ask for. Their
+    // bundles are catalogued, so those are what gets opened. See
+    // AddressablePrefabSource.LoadAssetsFromBundlesRoutine, which also owns the frame-slicing; this
+    // method is only the progress reporting and the rescan at the end.
+    private System.Collections.IEnumerator LoadAllCatalogTemplatesRoutine()
+    {
+        int loaded = 0;
+        _progressBar?.Show("Loading FSM templates");
+
+        yield return _prefabSource!.LoadAssetsFromBundlesRoutine(
+            _templateBundleFilter?.Value ?? "",
+            typeof(FsmTemplate),
+            (fraction, label) => _progressBar?.SetProgress(fraction, label),
+            count => loaded = count);
+
+        if (loaded > 0)
+        {
+            RescanLiveFsmsForDebugModLoad();
+        }
+        else
+        {
+            // Nothing came back, which is either the wrong filter or a catalog that isn't shaped the way
+            // this expects. The summary distinguishes them, and is the thing to read before guessing.
+            _prefabSource.LogCatalogSummary();
+        }
+
+        _log?.LogInfo($"[FsmMaster] Loaded {loaded} FSM template(s) from the content catalog.");
+        _rightPanel?.ShowStatus(
+            loaded > 0 ? $"Loaded {loaded} Templates" : "No Templates Found",
+            loaded > 0 ? _uiCommon!.SuccessColor : _uiCommon!.ErrorColor);
+
+        _progressBar?.Hide();
+        _templateLoadRoutine = null;
+    }
+
     //Debug savestates can mess with scene loading, rescan manually when savestates done
     internal void RescanLiveFsmsForDebugModLoad()
     {
         string sceneName = FsmSceneNaming.GetSafeSceneName(() => SceneManager.GetActiveScene().name, _log);
         PlayMakerFSM[] fsms = FindAllPlayMakerFsms();
-        Dictionary<string, List<PlayMakerFSM>> groups = ApplyPersistedEditsForScene(sceneName, fsms);
+        Dictionary<string, List<PlayMakerFSM>> groups = ApplyPersistedEdits(fsms, sceneName);
         _graphOverlay?.RefreshSnapshot(sceneName, fsms);
         _tabManager?.RebindAfterRefresh(groups);
     }
 
     private void OnSceneLoaded(Scene scene, LoadSceneMode mode)
     {
+        // The scene that just loaded, not the globally-active one: a scene-pinned preset names the room
+        // its FSM is standing in, and the FSMs this pass has just discovered are the ones that arrived
+        // with this scene. RefreshSnapshot below keys off the active scene instead, as it always has.
         string loadedSceneName = FsmSceneNaming.GetSafeSceneName(() => scene.name, _log);
         PlayMakerFSM[] fsms = FindAllPlayMakerFsms();
-        Dictionary<string, List<PlayMakerFSM>> groups = ApplyPersistedEditsForScene(loadedSceneName, fsms);
+        Dictionary<string, List<PlayMakerFSM>> groups = ApplyPersistedEdits(fsms, loadedSceneName);
 
         // Have to refresh on reload
         _graphOverlay?.RefreshSnapshot(FsmSceneNaming.GetSafeSceneName(() => SceneManager.GetActiveScene().name, _log), fsms);
@@ -579,20 +769,34 @@ public partial class FsmMasterPlugin : BaseUnityPlugin
 
     // Every PlayMakerFSM worth listing: the ones in loaded scenes (inactive ones included - plenty of
     // objects here only enable themselves once a trigger or cutscene fires), plus the prefab templates
-    // sitting in memory that no scene has ever claimed.
+    // sitting in memory that no scene has ever claimed. A template is inspectable but never edited
+    // through: see FsmIdentity.CollectLiveInstances.
     //
-    // FindObjectsByType only ever reports the first group, so the templates are gathered separately with
-    // Resources.FindObjectsOfTypeAll, which reports both - the scene objects it also returns are dropped
-    // here so they aren't listed twice. A template is inspectable but never edited through: see
-    // FsmIdentity.CollectLiveInstances.
+    // Both enumerations are unioned rather than each being trusted for one half of that. FindObjectsByType
+    // reports scene objects only, and skips ones whose owner is flagged not to be saved; the deliberate
+    // ones among those are exactly the runtime-built objects most worth inspecting, and they do have a
+    // valid scene, so a union that only took sceneless objects from the second call dropped them
+    // entirely. Resources.FindObjectsOfTypeAll has no such exclusion - it reports everything of the type
+    // currently resident, scene objects included - so the union is deduplicated by instance ID rather than
+    // by which call found it.
+    //
+    // What neither call can reach is a prefab that is not resident at all: this game streams its content,
+    // and a template only exists as a managed object once something has asked for its asset. That bound is
+    // a property of the engine's loading model, not of the query - see FsmDiscoveryCensus, which sizes it.
     private static PlayMakerFSM[] FindAllPlayMakerFsms()
     {
         PlayMakerFSM[] inScene = Object.FindObjectsByType<PlayMakerFSM>(FindObjectsInactive.Include, FindObjectsSortMode.None);
 
         var all = new List<PlayMakerFSM>(inScene);
+        var seen = new HashSet<int>();
+        foreach (PlayMakerFSM fsm in inScene)
+        {
+            seen.Add(fsm.GetInstanceID());
+        }
+
         foreach (PlayMakerFSM fsm in Resources.FindObjectsOfTypeAll<PlayMakerFSM>())
         {
-            if (FsmGameObjectPath.IsPrefabObject(fsm.gameObject))
+            if (seen.Add(fsm.GetInstanceID()))
             {
                 all.Add(fsm);
             }
@@ -602,7 +806,7 @@ public partial class FsmMasterPlugin : BaseUnityPlugin
     }
 
     //Find all edits in scene, track them, apply them
-    private Dictionary<string, List<PlayMakerFSM>> ApplyPersistedEditsForScene(string sceneName, PlayMakerFSM[] components)
+    private Dictionary<string, List<PlayMakerFSM>> ApplyPersistedEdits(PlayMakerFSM[] components, string sceneName)
     {
         if (_editManager == null || _tabManager == null)
         {
@@ -625,7 +829,7 @@ public partial class FsmMasterPlugin : BaseUnityPlugin
             .Select(tab => tab.FsmKey)
             .Where(groups.ContainsKey);
 
-        foreach (FsmEditSet editSet in FsmSaveDataStore.LoadLastChosenForScene(sceneName, openFsmKeysPresent))
+        foreach (FsmEditSet editSet in FsmSaveDataStore.LoadLastChosen(openFsmKeysPresent, sceneName))
         {
             _editManager.ApplyEditSet(editSet);
         }
@@ -634,13 +838,13 @@ public partial class FsmMasterPlugin : BaseUnityPlugin
     }
 
     // Reverts a live FSM to its original state
-    public void ResetFsm(string sceneName, string fsmKey)
+    public void ResetFsm(string fsmKey)
     {
         _editManager?.ResetFsm(fsmKey);
-        FsmSaveDataStore.ClearAllSavesForFsm(sceneName, fsmKey);
+        FsmSaveDataStore.ClearAllSavesForFsm(fsmKey);
     }
 
-    // Same "Auto-Load Last Configuration" reapplication ApplyPersistedEditsForScene does, but for one
+    // Same "Auto-Load Last Configuration" reapplication ApplyPersistedEdits does, but for one
     // FsmKey that just went live outside of a scene load (FsmEnabledPatch below) - that method's own
     // scan only ever runs at Awake/OnSceneLoaded, so a clone or pooled reactivation that appears mid-scene
     // (this feature's whole reason for existing - see FsmEnabledPatch's own comment) never got its last-
@@ -659,7 +863,7 @@ public partial class FsmMasterPlugin : BaseUnityPlugin
         }
 
         string sceneName = FsmSceneNaming.GetSafeSceneName(() => SceneManager.GetActiveScene().name, _log);
-        foreach (FsmEditSet editSet in FsmSaveDataStore.LoadLastChosenForScene(sceneName, new[] { fsmKey }))
+        foreach (FsmEditSet editSet in FsmSaveDataStore.LoadLastChosen(new[] { fsmKey }, sceneName))
         {
             _editManager.ApplyEditSet(editSet);
         }

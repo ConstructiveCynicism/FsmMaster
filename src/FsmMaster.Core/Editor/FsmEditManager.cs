@@ -31,16 +31,20 @@ internal sealed class FsmEditManager
         VariableType.GameObject,
     };
 
-    // Element types supported for per-element editing of an Array-typed FSM variable. Narrower than
-    // SupportedVariableTypes on purpose: FsmArray.Values stores every element as a boxed primitive
-    // keyed only by ElementType (HutongGames.PlayMaker.FsmArray - Values/Get/Set/SaveChanges), with no
-    // per-element NamedVariable wrapper to delegate to - vector/rect/quaternion/color-typed arrays pack
-    // their elements as Vector4 internally, which isn't verified safe to round-trip through the same
-    // plain-float-list format FormatFloats/ParseFloats use for a whole (non-array) variable of those
-    // types, so those stay read-only for now rather than risk a wrong cast.
+    // Element types supported for per-element editing of an Array-typed FSM variable. The same set as
+    // SupportedVariableTypes, reached a different way: FsmArray.Values stores every element as a boxed
+    // value keyed only by ElementType (HutongGames.PlayMaker.FsmArray - Values/Get/Set/SaveChanges), with
+    // no per-element NamedVariable wrapper to delegate to. The Vector4-packed types (vector/rect/
+    // quaternion/color) are boxed back out as their real types by FsmArray's own Load, and repacked by its
+    // Save, so an element of one round-trips through exactly the plain-float-list format FormatFloats/
+    // ParseFloats already use for a whole variable of that type - no cast of ours ever sees the Vector4.
+    // Object/Material/Texture stay out for the same reason they're out of SupportedVariableTypes: there is
+    // nothing to pick a value from.
     private static readonly HashSet<VariableType> SupportedArrayElementTypes = new()
     {
         VariableType.Float, VariableType.Int, VariableType.Bool, VariableType.String,
+        VariableType.Vector2, VariableType.Vector3, VariableType.Rect, VariableType.Quaternion,
+        VariableType.Color, VariableType.Enum, VariableType.GameObject,
     };
 
     private readonly IFsmLog _logger;
@@ -50,6 +54,31 @@ internal sealed class FsmEditManager
     // The edits currently in effect per FsmKey, as opposed to _pristine's "what to restore" - this is what a
     // caller (e.g. a "save all changes" action) serializes to FsmSaveDataStore.
     private readonly Dictionary<string, FsmEditSet> _activeEdits = new();
+
+    // The same pair as _activeEdits/_pristine, for the visual-only overrides that are deliberately NOT edits
+    // (see FsmLayoutSet): what each key's graph currently looks like, and what it looked like as authored.
+    // Kept apart from the two above so Reset - which is "Reset Edits", and only that - leaves a hand-arranged
+    // graph alone, and so a layout can be saved and reloaded on its own without dragging an edit set along.
+    private readonly Dictionary<string, FsmLayoutSet> _layouts = new();
+    private readonly Dictionary<string, FsmLayoutSet> _layoutPristine = new();
+
+    // FsmKeys whose stored layout has already been looked for on disk this session - one read per key, no
+    // matter how many times its tab is opened or how often its instances come and go.
+    private readonly HashSet<string> _layoutLoadAttempted = new();
+
+    // FsmKeys whose layout has changed since the last write. Flushed from PollPendingActivations rather than
+    // written at the call site: one node drag applies through every live instance of the key, and a group
+    // drag through every selected state as well, so writing per apply would turn one gesture into dozens of
+    // file writes.
+    private readonly HashSet<string> _layoutsToSave = new();
+
+    // True while a stored (or undone) layout is being replayed onto live instances, which is what stops that
+    // replay from marking the layout dirty and writing straight back out what it just read in.
+    private bool _applyingStoredLayout;
+
+    // Null on a loader that supplies no layout persistence at all - layouts then live for the session and
+    // never reach disk, rather than each call site having to check.
+    private readonly FsmLayoutSaveConfig? _layoutSaveConfig;
 
     // Every (state, event) slot that some FsmKey currently has a disabled transition on, flattened across
     // every edit set - the lookup the Fsm.ProcessEvent feed filters on before it does anything per-FSM.
@@ -67,6 +96,11 @@ internal sealed class FsmEditManager
     // rather than suppressed. See _historyMode and Undo/Redo.
     private readonly Dictionary<string, Stack<Action>> _redoStacks = new();
     private HistoryMode _historyMode = HistoryMode.Recording;
+
+    // Non-null only while a group gesture is running through RunAsOneHistoryStep: the counterparts its
+    // edits record land here instead of on a stack, and the group pushes one entry replaying all of them
+    // when it finishes. Orthogonal to _historyMode, which still decides which stack that one entry goes on.
+    private List<Action>? _batchedUndo;
 
     // Where PushUndo sends the entry an edit method produces, which is the whole difference between a
     // fresh edit, an undo and a redo - the edit methods themselves are identical in all three cases.
@@ -184,9 +218,10 @@ internal sealed class FsmEditManager
         }
     }
 
-    public FsmEditManager(IFsmLog logger)
+    public FsmEditManager(IFsmLog logger, FsmLayoutSaveConfig? layoutSaveConfig = null)
     {
         _logger = logger;
+        _layoutSaveConfig = layoutSaveConfig;
         FsmEventDispatchBridge.EventProcessed += OnEventProcessed;
     }
 
@@ -214,7 +249,7 @@ internal sealed class FsmEditManager
     // Each scene (re)load hands DisableState/InstallSequencer a brand new PlayMakerFSM/Fsm/FsmState/
     // FsmStateAction object graph for the same FsmKey (see FsmIdentity), and both of those methods
     // unconditionally append to these lists rather than replace - without this, reapplying a persisted
-    // DisableState/Sequencer edit on every revisit (see FsmMasterPlugin.ApplyPersistedEditsForScene)
+    // DisableState/Sequencer edit on every revisit (see FsmMasterPlugin.ApplyPersistedEdits)
     // would keep appending forever while the previous scene's now-destroyed Fsm graph stays reachable,
     // and therefore un-collectible, through the reference this class itself holds. Called right after
     // _liveInstances is replaced above, so "alive" always reflects the freshly (re)scanned scene.
@@ -299,6 +334,15 @@ internal sealed class FsmEditManager
         {
             ApplyEditSet(editSet);
         }
+
+        // A brand new instance of this key (a scene revisit, a pooled respawn, a clone) arrives with the
+        // positions and colors the FSM was authored with, so whatever layout is in effect has to be put back
+        // onto it. Only ever a dictionary probe for a key with no layout, which is nearly all of them - the
+        // disk read that could populate it happens once, when a tab is opened (see EnsureLayoutLoaded).
+        if (_layouts.TryGetValue(fsmKey, out FsmLayoutSet? layout) && !layout.IsEmpty)
+        {
+            ApplyLayoutToInstance(fsmKey, fsm, layout);
+        }
     }
 
     // Called every frame from FsmMasterPlugin.Update() - retries every FsmKey that InstallSequencer or
@@ -309,6 +353,11 @@ internal sealed class FsmEditManager
     // the real apply call converges regardless of why the earlier attempt didn't stick.
     public void PollPendingActivations()
     {
+        // Not gated on the pending-activation set below: this is the once-per-frame tick every loader
+        // already has, and it is the only thing a layout auto-save needs (see _layoutsToSave). Costs one
+        // count check per frame when nothing has been rearranged.
+        FlushLayoutSaves();
+
         if (_pendingActivationFsmKeys.Count == 0)
         {
             return;
@@ -403,6 +452,7 @@ internal sealed class FsmEditManager
         var disabledStates = editSet.DisabledStates.ToArray();
         var stateAdditions = editSet.StateAdditions.ToArray();
         var statePositions = editSet.StatePositions.ToArray();
+        var stateColors = editSet.StateColors.ToArray();
         var transitionRetargets = editSet.TransitionRetargets.ToArray();
         var stateTransitionAdditions = editSet.StateTransitionAdditions.ToArray();
         var eventAdditions = editSet.EventAdditions.ToArray();
@@ -507,6 +557,13 @@ internal sealed class FsmEditManager
                 ApplyStatePositionOverride(editSet.FsmKey, fsm, move);
             }
 
+            // Order-independent for the same reason the moves above are - a recolour touches only
+            // FsmState.ColorIndex, which nothing else here reads or writes.
+            foreach (StateColorOverride color in stateColors)
+            {
+                ApplyStateColorOverride(editSet.FsmKey, fsm, color);
+            }
+
             // Before the global additions below: a set can hold both a declaration and the global
             // transition later dragged onto a state for that same event, and the two have to land in that
             // order or the transition would declare the event itself and own the declaration.
@@ -547,7 +604,7 @@ internal sealed class FsmEditManager
             + $"{variableOverrides.Length} variable, {actionFieldOverrides.Length} action-field, {actionFieldBindings.Length} action-field-reference, "
             + $"{actionEnabledOverrides.Length} action-enabled, "
             + $"{actionReorders.Length} action-reorder, {actionStructureOps.Length} action-structure, {disabledStates.Length} disabled-state, "
-            + $"{stateAdditions.Length} added-state, {statePositions.Length} state-position, "
+            + $"{stateAdditions.Length} added-state, {statePositions.Length} state-position, {stateColors.Length} state-color, "
             + $"{transitionRetargets.Length} transition, {stateTransitionAdditions.Length} added-transition, "
             + $"{eventAdditions.Length} added-event, "
             + $"{globalEventAdditions.Length} global-event, {sequencerOverrides.Length} sequencer override(s).");
@@ -555,6 +612,10 @@ internal sealed class FsmEditManager
 
     // Restores every live instance of fsmKey to its pristine snapshot and drops all edit/undo bookkeeping
     // for that key, so a subsequent edit starts from a clean slate.
+    //
+    // The graph layout is deliberately left exactly as it is - this is the Edit menu's "Reset Edits", and a
+    // hand-arranged, hand-colored graph is not an edit (see FsmLayoutSet). ResetLayout is the separate
+    // control for putting that back.
     public void ResetFsm(string fsmKey)
     {
         if (!_pristine.TryGetValue(fsmKey, out FsmPristineSnapshot? snapshot))
@@ -582,6 +643,11 @@ internal sealed class FsmEditManager
     // unload/reload cycle doesn't leave live FSMs double-patched.
     public void RevertAllForUnload()
     {
+        // Before the restores below, while _layouts still describes what is on screen - a reload that
+        // dropped an unwritten drag would lose it for good, since nothing else remembers it.
+        FlushLayoutSaves();
+        RestoreAllLayouts();
+
         foreach (KeyValuePair<string, FsmPristineSnapshot> entry in _pristine)
         {
             _liveInstances.TryGetValue(entry.Key, out List<Fsm>? instances);
@@ -603,6 +669,9 @@ internal sealed class FsmEditManager
         _activeEdits.Clear();
         _undoStacks.Clear();
         _redoStacks.Clear();
+        _layouts.Clear();
+        _layoutPristine.Clear();
+        _layoutLoadAttempted.Clear();
 
         // Paired with the constructor's subscription, and the reason this manager can be torn down and
         // rebuilt (Silksong's ScriptEngine reload does exactly that) without the loader's ProcessEvent
@@ -675,8 +744,65 @@ internal sealed class FsmEditManager
     private static int Depth(Dictionary<string, Stack<Action>> stacks, string fsmKey) =>
         stacks.TryGetValue(fsmKey, out Stack<Action>? stack) ? stack.Count : 0;
 
+    // Runs a sequence of ordinary edits as ONE history step: the counterparts they record are collected
+    // instead of pushed, and a single entry replaying all of them (in reverse - the counterpart of a
+    // sequence is its steps' counterparts, backwards) is pushed once at the end. Any group gesture that
+    // ends up calling a per-item edit method in a loop needs this, for the same reason ResetLayout and
+    // MoveStates each record one step rather than one per state: without it, Undo walks the group apart an
+    // item at a time, and - since each of those replays pushes its own counterpart - the redo stack ends up
+    // describing a partial state of the FSM that never existed.
+    //
+    // The composite entry re-enters this method when it's replayed, so undoing a group produces exactly one
+    // redo entry (and vice versa), which is also what Replay's "this step recorded nothing" bookkeeping
+    // expects. A group whose members recorded no counterparts at all pushes nothing, the same honest gap
+    // AddAction/RemoveAction already leave.
+    public void RunAsOneHistoryStep(string fsmKey, Action edits)
+    {
+        // A nested group joins the one already running rather than starting its own - the outer gesture is
+        // the one the user made, and two entries for it would defeat the point.
+        if (_batchedUndo != null)
+        {
+            edits();
+            return;
+        }
+
+        var collected = new List<Action>();
+        _batchedUndo = collected;
+        try
+        {
+            edits();
+        }
+        finally
+        {
+            _batchedUndo = null;
+        }
+
+        if (collected.Count == 0)
+        {
+            return;
+        }
+
+        PushUndo(fsmKey, () => RunAsOneHistoryStep(fsmKey, () =>
+        {
+            for (int i = collected.Count - 1; i >= 0; i--)
+            {
+                collected[i]();
+            }
+        }));
+    }
+
     private void PushUndo(string fsmKey, Action undo)
     {
+        // Inside a group (see RunAsOneHistoryStep), counterparts are collected rather than pushed - the
+        // whole group becomes one entry once it finishes. The redo stack is deliberately left alone here
+        // too: that invalidation belongs to the single entry the group pushes at the end, not to each of
+        // the edits inside it.
+        if (_batchedUndo != null)
+        {
+            _batchedUndo.Add(undo);
+            return;
+        }
+
         // An edit made normally invalidates every recorded redo: those entries describe undoing steps
         // that are no longer the most recent thing that happened to this FSM.
         if (_historyMode == HistoryMode.Recording)
@@ -1525,7 +1651,15 @@ internal sealed class FsmEditManager
         // saved edit set the same way the Reset button does.
         FsmEditSet active = GetOrCreateActiveEditSet(fsmKey);
         active.VariableOverrides.RemoveAll(v => v.Name == ov.Name && v.ArrayIndex == -1);
-        if (FormatNamedVariable(variable) != pristineEntry.StringValue)
+        string formattedAfter = FormatNamedVariable(variable);
+
+        // Same case ApplyActionFieldOverride spells out for an object-holding action field: an address naming
+        // nothing loaded here leaves the variable pointing where it did, which the comparison below would read
+        // as a no-op and drop - quietly losing the edit from a preset loaded in the wrong room the moment that
+        // preset was saved again. Keep it recorded so it applies on the next visit to the room it names.
+        bool unresolvedObject = variable.VariableType == VariableType.GameObject && formattedAfter != ov.StringValue;
+
+        if (unresolvedObject || formattedAfter != pristineEntry.StringValue)
         {
             active.VariableOverrides.Add(ov);
         }
@@ -1537,14 +1671,16 @@ internal sealed class FsmEditManager
     // ---- Added variables ----
 
     // The variable types the Variables tab can declare from a type choice alone. Narrower than
-    // SupportedVariableTypes: an Enum variable needs a backing enum type, an Array one an element type, and
-    // a GameObject/Object/Material/Texture one a value, none of which a type name on its own supplies (and
-    // none of which this panel can edit afterwards either) - see PlayMakerFsmOps.AddVariable.
+    // SupportedVariableTypes: an Enum variable needs a backing enum type and an Array one an element type,
+    // neither of which a type name on its own supplies, and an Object/Material/Texture one needs a value
+    // there's nowhere to pick from - see PlayMakerFsmOps.AddVariable. A GameObject one belongs here even
+    // though it also starts without a value: it starts as "no object", which is a real value for that type
+    // (the same one a cleared reference has), and the row it gets offers a choice of every loaded object.
     private static readonly VariableType[] AddableVariableTypes =
     {
         VariableType.Float, VariableType.Int, VariableType.Bool, VariableType.String,
         VariableType.Vector2, VariableType.Vector3, VariableType.Rect, VariableType.Quaternion,
-        VariableType.Color,
+        VariableType.Color, VariableType.GameObject,
     };
 
     // Matched by name rather than parsed with Enum.TryParse, which net35 doesn't have - the type tag every
@@ -1902,7 +2038,14 @@ internal sealed class FsmEditManager
         // back down the next time this override list is rebuilt from scratch.
         FsmEditSet active = GetOrCreateActiveEditSet(fsmKey);
         active.VariableOverrides.RemoveAll(v => v.Name == ov.Name && v.ArrayIndex == ov.ArrayIndex);
-        if (isNewElement || pristineEntry == null || FormatArrayElement(array.ElementType, array.Get(ov.ArrayIndex)) != pristineEntry.StringValue)
+        string formattedAfter = FormatArrayElement(array.ElementType, array.Get(ov.ArrayIndex));
+
+        // Same "an object override whose target isn't loaded here is still an edit" case ApplyActionFieldOverride
+        // spells out: the assignment left the element alone, so the comparison below would read it as a no-op and
+        // drop it, losing the edit the moment the set was saved from a room the target doesn't exist in.
+        bool unresolvedObject = array.ElementType == VariableType.GameObject && formattedAfter != ov.StringValue;
+
+        if (isNewElement || pristineEntry == null || unresolvedObject || formattedAfter != pristineEntry.StringValue)
         {
             active.VariableOverrides.Add(ov);
         }
@@ -2028,18 +2171,37 @@ internal sealed class FsmEditManager
         }
     }
 
+    // What a freshly appended element holds before anything is typed into it. Matches what FsmArray's own
+    // Save writes for a null element of each type (see its per-type switch), so growing an array by one and
+    // reading the new slot straight back reports the same value either way rather than a value that only
+    // appears once the edit set is replayed.
     private static string DefaultArrayElementStringValue(VariableType elementType) => elementType switch
     {
         VariableType.Float => "0",
         VariableType.Int => "0",
         VariableType.Bool => false.ToString(CultureInfo.InvariantCulture),
         VariableType.String => "",
+        VariableType.Vector2 => FormatFloats(0f, 0f),
+        VariableType.Vector3 => FormatFloats(0f, 0f, 0f),
+        VariableType.Rect => FormatFloats(0f, 0f, 0f, 0f),
+        VariableType.Quaternion => FormatFloats(0f, 0f, 0f, 1f),
+        VariableType.Color => FormatFloats(1f, 1f, 1f, 1f),
+        VariableType.Enum => "0",
+
+        // The address of "no object" - the one address that clears a reference rather than leaving it
+        // alone (see AssignArrayElement's GameObject case).
+        VariableType.GameObject => "",
         _ => throw new NotSupportedException($"Array element type '{elementType}' is not supported for editing."),
     };
 
     private static void AssignArrayElement(FsmArray array, int index, string stringValue)
     {
-        array.Set(index, ParseArrayElement(array.ElementType, stringValue));
+        if (!TryParseArrayElement(array, stringValue, out object? parsed))
+        {
+            return;
+        }
+
+        array.Set(index, parsed);
 
         // Set() alone only updates FsmArray's boxed Values[] cache (and, in-editor only, an internal
         // Save call) - SaveChanges is the public call that flushes every boxed value back into the
@@ -2050,23 +2212,130 @@ internal sealed class FsmEditManager
 
     internal static bool IsSupportedArrayElementType(VariableType elementType) => SupportedArrayElementTypes.Contains(elementType);
 
+    // The string form of one element, in the same format the whole-variable path uses for that type (see
+    // FormatNamedVariable), so an element and a variable of the same type read and parse identically.
     internal static string FormatArrayElement(VariableType elementType, object? rawValue) => elementType switch
     {
         VariableType.Float => Convert.ToSingle(rawValue, CultureInfo.InvariantCulture).ToString("R", CultureInfo.InvariantCulture),
         VariableType.Int => Convert.ToInt32(rawValue, CultureInfo.InvariantCulture).ToString(CultureInfo.InvariantCulture),
         VariableType.Bool => Convert.ToBoolean(rawValue).ToString(CultureInfo.InvariantCulture),
         VariableType.String => rawValue as string ?? "",
+
+        // FsmArray boxes these back out as their real types rather than as the Vector4 it stores them in,
+        // so each is read exactly as its whole-variable counterpart is.
+        VariableType.Vector2 => FormatVector2(rawValue),
+        VariableType.Vector3 => FormatVector3(rawValue),
+        VariableType.Rect => FormatRect(rawValue),
+        VariableType.Quaternion => FormatQuaternion(rawValue),
+        VariableType.Color => FormatColor(rawValue),
+
+        // Same underlying-int form FormatNamedVariable uses for an FsmEnum, and for the same reason: the
+        // backing enum type is the array's, not the element's, so an element carries only the value.
+        VariableType.Enum => Convert.ToInt32(rawValue ?? 0, CultureInfo.InvariantCulture).ToString(CultureInfo.InvariantCulture),
+        VariableType.GameObject => FsmDataCollector.DescribeGameObjectValue(rawValue),
         _ => throw new NotSupportedException($"Array element type '{elementType}' is not supported for editing."),
     };
 
-    private static object ParseArrayElement(VariableType elementType, string stringValue) => elementType switch
+    private static string FormatVector2(object? rawValue)
     {
-        VariableType.Float => float.Parse(stringValue, CultureInfo.InvariantCulture),
-        VariableType.Int => int.Parse(stringValue, CultureInfo.InvariantCulture),
-        VariableType.Bool => bool.Parse(stringValue),
-        VariableType.String => stringValue,
-        _ => throw new NotSupportedException($"Array element type '{elementType}' is not supported for editing."),
-    };
+        var value = rawValue is Vector2 v ? v : Vector2.zero;
+        return FormatFloats(value.x, value.y);
+    }
+
+    private static string FormatVector3(object? rawValue)
+    {
+        var value = rawValue is Vector3 v ? v : Vector3.zero;
+        return FormatFloats(value.x, value.y, value.z);
+    }
+
+    private static string FormatRect(object? rawValue)
+    {
+        var value = rawValue is Rect r ? r : new Rect(0f, 0f, 0f, 0f);
+        return FormatFloats(value.x, value.y, value.width, value.height);
+    }
+
+    private static string FormatQuaternion(object? rawValue)
+    {
+        var value = rawValue is Quaternion q ? q : Quaternion.identity;
+        return FormatFloats(value.x, value.y, value.z, value.w);
+    }
+
+    private static string FormatColor(object? rawValue)
+    {
+        var value = rawValue is Color c ? c : Color.white;
+        return FormatFloats(value.r, value.g, value.b, value.a);
+    }
+
+    // False means "this string names nothing to write here", which leaves the element as it is rather than
+    // clearing it - the same policy AssignNamedVariable applies to a GameObject variable, and reached for
+    // the same two ordinary reasons (a preset loaded in a room its target doesn't exist in, and a
+    // hand-typed address with a typo in it). The array is passed rather than just its ElementType because
+    // an Enum element's value only means anything against the array's own backing enum type.
+    private static bool TryParseArrayElement(FsmArray array, string stringValue, out object? parsed)
+    {
+        parsed = null;
+
+        switch (array.ElementType)
+        {
+            case VariableType.Float:
+                parsed = float.Parse(stringValue, CultureInfo.InvariantCulture);
+                return true;
+            case VariableType.Int:
+                parsed = int.Parse(stringValue, CultureInfo.InvariantCulture);
+                return true;
+            case VariableType.Bool:
+                parsed = bool.Parse(stringValue);
+                return true;
+            case VariableType.String:
+                parsed = stringValue;
+                return true;
+            case VariableType.Vector2:
+                float[] v2 = ParseFloats(stringValue, 2);
+                parsed = new Vector2(v2[0], v2[1]);
+                return true;
+            case VariableType.Vector3:
+                float[] v3 = ParseFloats(stringValue, 3);
+                parsed = new Vector3(v3[0], v3[1], v3[2]);
+                return true;
+            case VariableType.Rect:
+                float[] r = ParseFloats(stringValue, 4);
+                parsed = new Rect(r[0], r[1], r[2], r[3]);
+                return true;
+            case VariableType.Quaternion:
+                float[] q = ParseFloats(stringValue, 4);
+                parsed = new Quaternion(q[0], q[1], q[2], q[3]);
+                return true;
+            case VariableType.Color:
+                float[] c = ParseFloats(stringValue, 4);
+                parsed = new Color(c[0], c[1], c[2], c[3]);
+                return true;
+
+            // An array whose backing enum type was never set reports PlayMaker's own None placeholder
+            // instead (FsmArray.InitObjectType), which is an enum and takes the value fine; anything else
+            // is a shape Enum.ToObject would throw on, so it declines rather than throwing mid-replay.
+            case VariableType.Enum:
+                Type? enumType = array.ObjectType;
+                if (enumType == null || !enumType.IsEnum)
+                {
+                    return false;
+                }
+
+                parsed = Enum.ToObject(enumType, int.Parse(stringValue, CultureInfo.InvariantCulture));
+                return true;
+
+            case VariableType.GameObject:
+                if (!FsmGameObjectPath.TryResolve(stringValue, out GameObject? resolved))
+                {
+                    return false;
+                }
+
+                parsed = resolved;
+                return true;
+
+            default:
+                throw new NotSupportedException($"Array element type '{array.ElementType}' is not supported for editing.");
+        }
+    }
 
     // ---- Action fields ----
 
@@ -3275,9 +3544,10 @@ internal sealed class FsmEditManager
         }
 
         // Everything that only ever described this state. The pristine counterparts go too: an added
-        // state's action array and node position were never anything a Reset would need to put back.
+        // state's action array, node position and color were never anything a Reset would need to put back.
         active.StateAdditions.Remove(addition);
         active.StatePositions.RemoveAll(p => p.StateName == stateName);
+        active.StateColors.RemoveAll(c => c.StateName == stateName);
         active.ActionStructureOps.RemoveAll(op => op.StateName == stateName);
         active.ActionReorders.RemoveAll(r => r.StateName == stateName);
         active.ActionFieldOverrides.RemoveAll(o => o.StateName == stateName);
@@ -3290,9 +3560,15 @@ internal sealed class FsmEditManager
         {
             snapshot.AddedStates.Remove(stateName);
             snapshot.OriginalValues.StatePositions.RemoveAll(p => p.StateName == stateName);
+            snapshot.OriginalValues.StateColors.RemoveAll(c => c.StateName == stateName);
             snapshot.OriginalActionOrders.Remove(stateName);
             snapshot.NeuteredActionIndices.Remove(stateName);
         }
+
+        // An added state's node position and color live in the edit set (see ApplyStatePositionOverride), so
+        // there is normally nothing here to drop - except for a layout loaded from disk that still names this
+        // state, which would otherwise keep trying to place a state that no longer exists.
+        RemoveLayoutEntriesForState(fsmKey, stateName);
 
         PruneActiveEditSetIfEmpty(fsmKey);
 
@@ -3337,12 +3613,15 @@ internal sealed class FsmEditManager
     }
 
     // ---- State layout ----
+    //
+    // Everything in this section records into an FsmLayoutSet rather than an FsmEditSet: FsmState.Position
+    // and FsmState.ColorIndex are metadata PlayMaker's runtime never acts on, so none of it is an edit. It
+    // still goes through the same undo machinery (a mis-drag is one Undo away) and the same per-instance
+    // apply shape, but it is saved, loaded and reset on its own - see FsmLayoutStore, and ResetLayout below
+    // for the counterpart to ResetFsm.
 
     // Moves one state's node to (x, y) in PlayMaker's own editor-canvas space on every live instance
-    // sharing fsmKey - the graph overlay's drag-a-node entry point. FsmState.Position is layout metadata
-    // the PlayMaker runtime never reads, so unlike every other edit here this changes nothing about how
-    // the FSM behaves; it goes through the same machinery anyway so a hand-arranged layout saves, undoes
-    // and resets alongside the edits it was arranged around.
+    // sharing fsmKey - the graph overlay's drag-a-node entry point.
     public void MoveState(string fsmKey, string stateName, float x, float y)
     {
         Vector2? previous = GetCurrentStatePosition(fsmKey, stateName);
@@ -3359,13 +3638,54 @@ internal sealed class FsmEditManager
         }
     }
 
-    public bool HasMovedStates(string fsmKey) =>
-        _activeEdits.TryGetValue(fsmKey, out FsmEditSet? active) && active.StatePositions.Count > 0;
+    // The group counterpart to MoveState, for a multi-state selection dragged as one (see
+    // FsmGraphOverlay's node drag): every node moves and the whole thing undoes in ONE history step, for
+    // the same reason ResetLayout/RestoreLayout are one step rather than one per state - a per-state entry
+    // would make Undo walk a rearranged layout back a node at a time, and, since each of those replays
+    // pushes its own counterpart, leave the redo stack describing a partial layout that never existed.
+    public void MoveStates(string fsmKey, List<StatePositionOverride> moves)
+    {
+        if (moves.Count == 0)
+        {
+            return;
+        }
 
-    // Puts every node this session moved back where the FSM authored it, dropping the overrides rather
-    // than recording moves to the original coordinates - so a layout dialled all the way back reports as
-    // unedited again instead of leaving no-op entries behind in every save and export from then on.
-    // Every other kind of edit is left alone, which is the whole reason this exists next to ResetFsm.
+        // Every "where it was" is read before anything is written: the counterpart has to describe the
+        // layout as it stood before this whole group moved, not part-way through applying it.
+        var previous = new List<StatePositionOverride>(moves.Count);
+        foreach (StatePositionOverride move in moves)
+        {
+            Vector2? before = GetCurrentStatePosition(fsmKey, move.StateName);
+            if (before.HasValue)
+            {
+                previous.Add(new StatePositionOverride { StateName = move.StateName, X = before.Value.x, Y = before.Value.y });
+            }
+        }
+
+        foreach (Fsm fsm in GetLiveInstances(fsmKey))
+        {
+            foreach (StatePositionOverride move in moves)
+            {
+                ApplyStatePositionOverride(fsmKey, fsm, move);
+            }
+        }
+
+        if (previous.Count > 0)
+        {
+            PushUndo(fsmKey, () => MoveStates(fsmKey, previous));
+        }
+    }
+
+    // Whether this key's graph has been arranged or recoloured at all - what the Edit menu's Reset Layout
+    // row reports "nothing to do" off, and the same question the auto-save flush answers by writing a file
+    // or deleting one.
+    public bool HasLayoutOverrides(string fsmKey) =>
+        _layouts.TryGetValue(fsmKey, out FsmLayoutSet? layout) && !layout.IsEmpty;
+
+    // Puts every node this session moved or recoloured back the way the FSM authored it, dropping the
+    // overrides rather than recording moves to the original coordinates - so a layout dialled all the way
+    // back reports as unarranged again instead of leaving no-op entries behind in every save from then on.
+    // Every actual edit is left alone, which is the whole reason this exists next to ResetFsm.
     //
     // The layout is reset (and restored) as ONE history step, not one per state: pushing a per-state
     // entry would make Undo walk a rearranged graph back a node at a time, and - since each of those
@@ -3374,43 +3694,54 @@ internal sealed class FsmEditManager
     // counterpart, which is what Replay's own bookkeeping expects (see its comment).
     public void ResetLayout(string fsmKey)
     {
-        if (!_activeEdits.TryGetValue(fsmKey, out FsmEditSet? active) || active.StatePositions.Count == 0)
+        if (!_layouts.TryGetValue(fsmKey, out FsmLayoutSet? layout) || layout.IsEmpty)
         {
             return;
         }
 
-        List<StatePositionOverride> undone = active.StatePositions.ConvertAll(p =>
-            new StatePositionOverride { StateName = p.StateName, X = p.X, Y = p.Y });
+        FsmLayoutSet undone = layout.Copy();
 
-        if (_pristine.TryGetValue(fsmKey, out FsmPristineSnapshot? snapshot))
+        if (_layoutPristine.TryGetValue(fsmKey, out FsmLayoutSet? original))
         {
             foreach (Fsm fsm in GetLiveInstances(fsmKey))
             {
-                foreach (StatePositionOverride original in snapshot.OriginalValues.StatePositions)
+                foreach (StatePositionOverride position in original.StatePositions)
                 {
-                    RestoreStatePosition(fsm, original);
+                    RestoreStatePosition(fsm, position);
+                }
+
+                foreach (StateColorOverride color in original.StateColors)
+                {
+                    RestoreStateColor(fsm, color);
                 }
             }
 
-            snapshot.OriginalValues.StatePositions.Clear();
+            _layoutPristine.Remove(fsmKey);
         }
 
-        active.StatePositions.Clear();
+        _layouts.Remove(fsmKey);
 
-        PruneActiveEditSetIfEmpty(fsmKey);
+        // Dirty even though there is nothing left to write - an emptied layout deletes its file rather than
+        // being left on disk to be reloaded on the next visit (see FsmLayoutStore.Save).
+        MarkLayoutDirty(fsmKey);
         PushUndo(fsmKey, () => RestoreLayout(fsmKey, undone));
         BumpEditGeneration();
     }
 
     // Reapplies a whole captured layout in one step - only ever reached as ResetLayout's counterpart, so
     // it records exactly one of its own (a fresh move by hand goes through MoveState instead).
-    private void RestoreLayout(string fsmKey, List<StatePositionOverride> moves)
+    private void RestoreLayout(string fsmKey, FsmLayoutSet layout)
     {
         foreach (Fsm fsm in GetLiveInstances(fsmKey))
         {
-            foreach (StatePositionOverride move in moves)
+            foreach (StatePositionOverride move in layout.StatePositions)
             {
                 ApplyStatePositionOverride(fsmKey, fsm, move);
+            }
+
+            foreach (StateColorOverride color in layout.StateColors)
+            {
+                ApplyStateColorOverride(fsmKey, fsm, color);
             }
         }
 
@@ -3430,21 +3761,46 @@ internal sealed class FsmEditManager
             return;
         }
 
-        FsmPristineSnapshot snapshot = GetOrCreateSnapshot(fsmKey);
-        if (!snapshot.OriginalValues.StatePositions.Exists(p => p.StateName == move.StateName))
-        {
-            Rect authored = state.Position;
-            snapshot.OriginalValues.StatePositions.Add(new StatePositionOverride
-            {
-                StateName = move.StateName,
-                X = authored.x,
-                Y = authored.y,
-            });
-        }
+        Rect authored = state.Position;
 
-        FsmEditSet active = GetOrCreateActiveEditSet(fsmKey);
-        active.StatePositions.RemoveAll(p => p.StateName == move.StateName);
-        active.StatePositions.Add(move);
+        // A state FsmMaster created is described entirely by the edit set that created it, so its node
+        // position belongs there too - a layout entry naming it would name a state that doesn't exist
+        // wherever the layout is loaded without those edits. Every other state's position is layout.
+        if (IsAddedState(fsmKey, move.StateName))
+        {
+            FsmPristineSnapshot snapshot = GetOrCreateSnapshot(fsmKey);
+            if (!snapshot.OriginalValues.StatePositions.Exists(p => p.StateName == move.StateName))
+            {
+                snapshot.OriginalValues.StatePositions.Add(new StatePositionOverride
+                {
+                    StateName = move.StateName,
+                    X = authored.x,
+                    Y = authored.y,
+                });
+            }
+
+            FsmEditSet active = GetOrCreateActiveEditSet(fsmKey);
+            active.StatePositions.RemoveAll(p => p.StateName == move.StateName);
+            active.StatePositions.Add(move);
+        }
+        else
+        {
+            FsmLayoutSet pristine = GetOrCreateLayoutPristine(fsmKey);
+            if (!pristine.StatePositions.Exists(p => p.StateName == move.StateName))
+            {
+                pristine.StatePositions.Add(new StatePositionOverride
+                {
+                    StateName = move.StateName,
+                    X = authored.x,
+                    Y = authored.y,
+                });
+            }
+
+            FsmLayoutSet layout = GetOrCreateLayout(fsmKey);
+            layout.StatePositions.RemoveAll(p => p.StateName == move.StateName);
+            layout.StatePositions.Add(move);
+            MarkLayoutDirty(fsmKey);
+        }
 
         SetStatePosition(state, move.X, move.Y);
         BumpEditGeneration();
@@ -3480,6 +3836,371 @@ internal sealed class FsmEditManager
         }
 
         return null;
+    }
+
+    // ---- State color ----
+
+    // How many colors a state can be given - PlayMaker's own palette size, which is what FsmState.ColorIndex
+    // indexes into. Fixed rather than read off the loader's IFsmGraphColorConfig: that palette is FsmMaster's
+    // own re-tintable rendering of these eight, so it's the one that has to match this, not the other way
+    // round.
+    public const int StateColorCount = 8;
+
+    // Recolours one state's node on every live instance sharing fsmKey - the state panel's color swatch
+    // entry point. FsmState.ColorIndex is editor metadata the PlayMaker runtime only tints its own debug
+    // GUI with, so like MoveState this changes nothing about how the FSM behaves; it goes through the same
+    // machinery anyway so a colored-up graph saves, undoes and resets alongside the edits it was marking up.
+    public void SetStateColor(string fsmKey, string stateName, int colorIndex)
+    {
+        int? previous = GetStateColorIndex(fsmKey, stateName);
+
+        var color = new StateColorOverride { StateName = stateName, ColorIndex = colorIndex };
+        foreach (Fsm fsm in GetLiveInstances(fsmKey))
+        {
+            ApplyStateColorOverride(fsmKey, fsm, color);
+        }
+
+        if (previous.HasValue)
+        {
+            int restored = previous.Value;
+            PushUndo(fsmKey, () => SetStateColor(fsmKey, stateName, restored));
+        }
+    }
+
+    // What color a state is showing right now, read off the first live instance that has it - null for a
+    // key with no live instance carrying that state, which is what the UI shows a swatch for at all off.
+    public int? GetStateColorIndex(string fsmKey, string stateName)
+    {
+        foreach (Fsm fsm in GetLiveInstances(fsmKey))
+        {
+            FsmState? state = fsm.GetState(stateName);
+            if (state != null)
+            {
+                return Mathf.Clamp(state.ColorIndex, 0, StateColorCount - 1);
+            }
+        }
+
+        return null;
+    }
+
+    // Applies one recolour to a single live Fsm instance, capturing the authored color on first touch. No
+    // IsInitialized guard, same as ApplyStatePositionOverride: ColorIndex is a plain serialized field on
+    // FsmState, readable and writable without forcing the action-array deserialization an uninitialized
+    // instance would otherwise be dragged through.
+    public void ApplyStateColorOverride(string fsmKey, Fsm fsm, StateColorOverride color)
+    {
+        FsmState? state = fsm.GetState(color.StateName);
+        if (state == null)
+        {
+            _logger.LogWarning($"[FsmMaster] State '{color.StateName}' not found on fsm '{fsm.Name}'; skipping recolour.");
+            return;
+        }
+
+        // Same split as ApplyStatePositionOverride above, for the same reason - see its comment.
+        if (IsAddedState(fsmKey, color.StateName))
+        {
+            FsmPristineSnapshot snapshot = GetOrCreateSnapshot(fsmKey);
+            if (!snapshot.OriginalValues.StateColors.Exists(c => c.StateName == color.StateName))
+            {
+                snapshot.OriginalValues.StateColors.Add(new StateColorOverride
+                {
+                    StateName = color.StateName,
+                    ColorIndex = state.ColorIndex,
+                });
+            }
+
+            FsmEditSet active = GetOrCreateActiveEditSet(fsmKey);
+            active.StateColors.RemoveAll(c => c.StateName == color.StateName);
+            active.StateColors.Add(color);
+        }
+        else
+        {
+            FsmLayoutSet pristine = GetOrCreateLayoutPristine(fsmKey);
+            if (!pristine.StateColors.Exists(c => c.StateName == color.StateName))
+            {
+                pristine.StateColors.Add(new StateColorOverride
+                {
+                    StateName = color.StateName,
+                    ColorIndex = state.ColorIndex,
+                });
+            }
+
+            FsmLayoutSet layout = GetOrCreateLayout(fsmKey);
+            layout.StateColors.RemoveAll(c => c.StateName == color.StateName);
+            layout.StateColors.Add(color);
+            MarkLayoutDirty(fsmKey);
+        }
+
+        state.ColorIndex = Mathf.Clamp(color.ColorIndex, 0, StateColorCount - 1);
+        BumpEditGeneration();
+    }
+
+    private static void RestoreStateColor(Fsm fsm, StateColorOverride original)
+    {
+        FsmState? state = fsm.GetState(original.StateName);
+        if (state != null)
+        {
+            state.ColorIndex = original.ColorIndex;
+        }
+    }
+
+    // ---- Layout persistence ----
+
+    // What fsmKey's graph currently looks like, or null if it has never been arranged - the read side for a
+    // caller that wants to inspect or export a layout without going through the store.
+    public FsmLayoutSet? GetLayout(string fsmKey) =>
+        _layouts.TryGetValue(fsmKey, out FsmLayoutSet? layout) ? layout : null;
+
+    // Reads fsmKey's stored layout and applies it, once per key per session. Called when a tab is opened for
+    // the key (see FsmTabManager) rather than for every FSM a scene scan discovers: a layout is only ever
+    // observable through the graph, and one file probe per FSM in the room - most of which are never looked
+    // at - is not worth paying on every scene load.
+    //
+    // Nothing happens with auto-load off. A layout arranged by hand this session still applies to every
+    // later instance of its key either way (see ReconcileAndApplyLiveInstance); the switch only decides
+    // whether one is read back from a previous session.
+    public void EnsureLayoutLoaded(string fsmKey)
+    {
+        if (_layoutSaveConfig is not { AutoLoad.Value: true } || !_layoutLoadAttempted.Add(fsmKey))
+        {
+            return;
+        }
+
+        FsmLayoutSet? stored;
+        try
+        {
+            stored = FsmLayoutStore.Load(fsmKey);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning($"[FsmMaster] Couldn't read the saved graph layout for '{fsmKey}' from '{FsmLayoutStore.GetFilePath(fsmKey)}': {ex.Message}");
+            return;
+        }
+
+        if (stored == null || stored.IsEmpty)
+        {
+            return;
+        }
+
+        ApplyLayoutSet(stored);
+        _logger.LogInfo($"[FsmMaster] Applied the saved graph layout for '{fsmKey}': {stored.StatePositions.Count} position(s), {stored.StateColors.Count} color(s).");
+    }
+
+    // Applies a whole layout to every live instance of its key and records it as the layout now in effect.
+    // Entries are snapshotted first for the same reason ApplyEditSet snapshots its lists: layout is very
+    // often the exact instance the per-state applies below are about to add to.
+    //
+    // markChanged separates the two callers: replaying what was just read off disk must not write it back
+    // out again (auto-load would otherwise re-save on every scene load, forever), while a layout the user
+    // pasted in is a change like any other and should be saved if auto-save is on.
+    //
+    // Entries are merged per state rather than replacing the layout wholesale, matching how pasting an edit
+    // set applies on top of what's there: a state the incoming layout doesn't mention keeps where it is.
+    public void ApplyLayoutSet(FsmLayoutSet layout, bool markChanged = false)
+    {
+        var positions = layout.StatePositions.ToArray();
+        var colors = layout.StateColors.ToArray();
+
+        bool wasApplyingStored = _applyingStoredLayout;
+        _applyingStoredLayout = true;
+        try
+        {
+            foreach (Fsm fsm in GetLiveInstances(layout.FsmKey))
+            {
+                foreach (StatePositionOverride position in positions)
+                {
+                    ApplyStatePositionOverride(layout.FsmKey, fsm, position);
+                }
+
+                foreach (StateColorOverride color in colors)
+                {
+                    ApplyStateColorOverride(layout.FsmKey, fsm, color);
+                }
+            }
+
+            // Recorded even with no live instance to write through: the key's tab can be open while its FSM
+            // is between rooms, and ReconcileAndApplyLiveInstance is what puts this onto the next instance.
+            // Repeats what the applies above already did where there was an instance, and skips a state
+            // FsmMaster added the same way they do - a stored layout naming one (this session's edits happen
+            // to have created a state of that name) belongs to the edit set that created it, not here.
+            FsmLayoutSet active = GetOrCreateLayout(layout.FsmKey);
+            foreach (StatePositionOverride position in positions)
+            {
+                if (IsAddedState(layout.FsmKey, position.StateName))
+                {
+                    continue;
+                }
+
+                active.StatePositions.RemoveAll(p => p.StateName == position.StateName);
+                active.StatePositions.Add(position);
+            }
+
+            foreach (StateColorOverride color in colors)
+            {
+                if (IsAddedState(layout.FsmKey, color.StateName))
+                {
+                    continue;
+                }
+
+                active.StateColors.RemoveAll(c => c.StateName == color.StateName);
+                active.StateColors.Add(color);
+            }
+
+            if (active.IsEmpty)
+            {
+                _layouts.Remove(layout.FsmKey);
+            }
+        }
+        finally
+        {
+            _applyingStoredLayout = wasApplyingStored;
+        }
+
+        // After the flag is back, since MarkLayoutDirty is exactly what it suppresses.
+        if (markChanged)
+        {
+            MarkLayoutDirty(layout.FsmKey);
+        }
+    }
+
+    // One instance's worth of the above - the path a respawned or newly cloned instance takes, where the
+    // layout is already known and only this Fsm is missing it.
+    private void ApplyLayoutToInstance(string fsmKey, Fsm fsm, FsmLayoutSet layout)
+    {
+        var positions = layout.StatePositions.ToArray();
+        var colors = layout.StateColors.ToArray();
+
+        bool wasApplyingStored = _applyingStoredLayout;
+        _applyingStoredLayout = true;
+        try
+        {
+            foreach (StatePositionOverride position in positions)
+            {
+                ApplyStatePositionOverride(fsmKey, fsm, position);
+            }
+
+            foreach (StateColorOverride color in colors)
+            {
+                ApplyStateColorOverride(fsmKey, fsm, color);
+            }
+        }
+        finally
+        {
+            _applyingStoredLayout = wasApplyingStored;
+        }
+    }
+
+    // Drops everything either half of the layout bookkeeping records about one state - for a state that has
+    // just been deleted, where an entry left behind would be reapplied against every later instance and
+    // written back out on every save.
+    private void RemoveLayoutEntriesForState(string fsmKey, string stateName)
+    {
+        bool changed = false;
+        if (_layouts.TryGetValue(fsmKey, out FsmLayoutSet? layout))
+        {
+            int removed = layout.StatePositions.RemoveAll(p => p.StateName == stateName);
+            removed += layout.StateColors.RemoveAll(c => c.StateName == stateName);
+            changed = removed > 0;
+
+            if (layout.IsEmpty)
+            {
+                _layouts.Remove(fsmKey);
+            }
+        }
+
+        if (_layoutPristine.TryGetValue(fsmKey, out FsmLayoutSet? pristine))
+        {
+            pristine.StatePositions.RemoveAll(p => p.StateName == stateName);
+            pristine.StateColors.RemoveAll(c => c.StateName == stateName);
+        }
+
+        if (changed)
+        {
+            MarkLayoutDirty(fsmKey);
+        }
+    }
+
+    private FsmLayoutSet GetOrCreateLayout(string fsmKey)
+    {
+        if (!_layouts.TryGetValue(fsmKey, out FsmLayoutSet? layout))
+        {
+            layout = new FsmLayoutSet { FsmKey = fsmKey };
+            _layouts[fsmKey] = layout;
+        }
+
+        return layout;
+    }
+
+    private FsmLayoutSet GetOrCreateLayoutPristine(string fsmKey)
+    {
+        if (!_layoutPristine.TryGetValue(fsmKey, out FsmLayoutSet? pristine))
+        {
+            pristine = new FsmLayoutSet { FsmKey = fsmKey };
+            _layoutPristine[fsmKey] = pristine;
+        }
+
+        return pristine;
+    }
+
+    // Queues fsmKey's layout for a write on the next frame. Replaying a stored or undone layout doesn't
+    // count - that would write straight back out what was just read in, once per scene load forever.
+    private void MarkLayoutDirty(string fsmKey)
+    {
+        if (_applyingStoredLayout || _layoutSaveConfig is not { AutoSave.Value: true })
+        {
+            return;
+        }
+
+        _layoutsToSave.Add(fsmKey);
+    }
+
+    // Writes every queued layout, dropping each key from the queue whether or not its write succeeded - a
+    // disk that can't be written to would otherwise be retried every single frame, one log line at a time.
+    private void FlushLayoutSaves()
+    {
+        if (_layoutsToSave.Count == 0)
+        {
+            return;
+        }
+
+        foreach (string fsmKey in _layoutsToSave.ToArray())
+        {
+            _layoutsToSave.Remove(fsmKey);
+
+            try
+            {
+                FsmLayoutStore.Save(_layouts.TryGetValue(fsmKey, out FsmLayoutSet? layout)
+                    ? layout
+                    : new FsmLayoutSet { FsmKey = fsmKey });
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning($"[FsmMaster] Couldn't save the graph layout for '{fsmKey}' to '{FsmLayoutStore.GetFilePath(fsmKey)}': {ex.Message}");
+            }
+        }
+    }
+
+    // Puts every live instance's node positions and colors back the way its FSM authored them, without
+    // touching the recorded layouts - the unload half of the layout's lifetime (see RevertAllForUnload).
+    // Without it, a ScriptEngine reload would re-capture the *arranged* positions as if they were the
+    // authored ones, and Reset Layout would then have nothing true left to restore.
+    private void RestoreAllLayouts()
+    {
+        foreach (KeyValuePair<string, FsmLayoutSet> entry in _layoutPristine)
+        {
+            foreach (Fsm fsm in GetLiveInstances(entry.Key))
+            {
+                foreach (StatePositionOverride position in entry.Value.StatePositions)
+                {
+                    RestoreStatePosition(fsm, position);
+                }
+
+                foreach (StateColorOverride color in entry.Value.StateColors)
+                {
+                    RestoreStateColor(fsm, color);
+                }
+            }
+        }
     }
 
     // ---- States ----
@@ -3916,6 +4637,24 @@ internal sealed class FsmEditManager
         PruneActiveEditSetIfEmpty(fsmKey);
         PushUndo(fsmKey, () => DisableTransition(fsmKey, stateName, eventName));
         BumpEditGeneration();
+    }
+
+    // The destination a disabled transition pointed at before it was disabled, or null if this state/event
+    // has no disable recorded. Disabling removes the transition from the live FSM outright (see
+    // ApplyTransitionRetarget), so a fresh collection of the FSM no longer describes it at all - the graph
+    // needs this to keep drawing the greyed-out row that the right-click to re-enable is aimed at. Keyed the
+    // same way EnableTransition looks its own entry up, so the two can never disagree about which pristine
+    // entry belongs to a given state/event.
+    public string? GetDisabledTransitionOriginalToState(string fsmKey, string stateName, string eventName)
+    {
+        if (!_pristine.TryGetValue(fsmKey, out FsmPristineSnapshot? snapshot))
+        {
+            return null;
+        }
+
+        TransitionRetarget? original = snapshot.OriginalValues.TransitionRetargets.Find(t =>
+            t.NewStateName == stateName && EffectiveNewEventName(t) == eventName);
+        return original?.NewToState;
     }
 
     // Rebuilt wholesale from the active edit sets rather than maintained at each call site that disables or
@@ -4870,6 +5609,11 @@ internal sealed class FsmEditManager
             foreach (StatePositionOverride original in snapshot.OriginalValues.StatePositions)
             {
                 RestoreStatePosition(fsm, original);
+            }
+
+            foreach (StateColorOverride original in snapshot.OriginalValues.StateColors)
+            {
+                RestoreStateColor(fsm, original);
             }
 
             foreach (TransitionRetarget original in snapshot.OriginalValues.TransitionRetargets)

@@ -4,11 +4,11 @@
     ".NETFramework,Version=v3.5": {
       "HarmonyX": {
         "type": "Direct",
-        "requested": "[2.9.0, )",
-        "resolved": "2.9.0",
-        "contentHash": "vB03a0lJJefzSnPP8VJSzyTtgSx81dnxU2olfirHTBnbXY8Uc2BMoxCODPK1nzg4C53lQR0NOi+bp9170sYVFA==",
+        "requested": "[2.13.0, )",
+        "resolved": "2.13.0",
+        "contentHash": "8Ztam2iiaQ8CedoVO41F2YY2safV7+ce5thI5fOxgkrrYfZal11uDb7Mubwa6/EYo2dOhaT0kG64aLlqaUYsHg==",
         "dependencies": {
-          "MonoMod.RuntimeDetour": "22.1.29.1"
+          "MonoMod.RuntimeDetour": "25.1.2"
         }
       },
       "ILRepack.Lib.MSBuild.Task": {
@@ -42,21 +42,50 @@
         "resolved": "0.10.4",
         "contentHash": "BHukPf7zfXu+akTcFEAWvU4x3hVMMIDC+ihGAl/+8OozrY0f/ajrpuaSUf2Q3Xvgsge5NryvOkjtyhV5TNXoSg=="
       },
-      "MonoMod.RuntimeDetour": {
+      "MonoMod.Backports": {
         "type": "Transitive",
-        "resolved": "22.1.29.1",
-        "contentHash": "CksRFEGCPs8VGKe6pc3zsOPd2Jik+FMlmx5HDxWVTxz9JlAmWDk1+0PCwAVw4iGDuDZmIUjZDjhSACasyw9y/Q==",
+        "resolved": "1.1.2",
+        "contentHash": "baYlNy8n8kmaNhNvqmZ/dIPOeO1r9//dG1i2WbunMWtWZ2EKtIgmXaS+ZzphzTsikkGnoD4Jwr5g0TVdpDjgpw==",
+        "dependencies": {
+          "MonoMod.ILHelpers": "1.1.0"
+        }
+      },
+      "MonoMod.Core": {
+        "type": "Transitive",
+        "resolved": "1.1.2",
+        "contentHash": "6Yvjx2W0QFnPNyBjCKnrhYimskBE2MUKEMJz0t+2fJO67Jt4Lmams6BdZPTVudQykmEWTh5c2fwEfAMxKQtC4Q==",
         "dependencies": {
           "Mono.Cecil": "0.10.4",
-          "MonoMod.Utils": "22.1.29.1"
+          "MonoMod.Backports": "1.1.2",
+          "MonoMod.ILHelpers": "1.1.0",
+          "MonoMod.Utils": "25.0.6"
+        }
+      },
+      "MonoMod.ILHelpers": {
+        "type": "Transitive",
+        "resolved": "1.1.0",
+        "contentHash": "L2FWjhTrv7tcIxshfZ+M3OcaNr4cNw0IwiVZEgwqRnZ5QAN3+RrNJ8ZwCzwXUWyPDqooJxMcjjg8PsSYUiNBjQ=="
+      },
+      "MonoMod.RuntimeDetour": {
+        "type": "Transitive",
+        "resolved": "25.1.2",
+        "contentHash": "eNf/V6FqS5ErkvdA+vyVM5d7SFeKCkltn5XhT2GrjJ2xec6BG3E7lk/52qVIqDSsMrU+M6dTM8W+fl4IxKQWHw==",
+        "dependencies": {
+          "Mono.Cecil": "0.10.4",
+          "MonoMod.Backports": "1.1.2",
+          "MonoMod.Core": "1.1.2",
+          "MonoMod.ILHelpers": "1.1.0",
+          "MonoMod.Utils": "25.0.6"
         }
       },
       "MonoMod.Utils": {
         "type": "Transitive",
-        "resolved": "22.1.29.1",
-        "contentHash": "qKyM/JXIA3hr2BpE5LTtYfZvIFlcLB62pkORARRv0bXKSk1n23Nl3oAdYymQMjNfrhn/jCPZRqKDFftrYa1K2Q==",
+        "resolved": "25.0.6",
+        "contentHash": "FAGqXHT4ENtg3UTA5PKBgLYcRP8w+u4zMUN2M73yfb0aYLIpCTVOcTfO1iTM2Jse0ukBxjd+ovO5KnCYt+Z0ag==",
         "dependencies": {
-          "Mono.Cecil": "0.10.4"
+          "Mono.Cecil": "0.10.4",
+          "MonoMod.Backports": "1.1.2",
+          "MonoMod.ILHelpers": "1.1.0"
         }
       },
       "fsmmaster.core": {

@@ -26,6 +26,14 @@ internal sealed class SceneEdits
 internal sealed class FsmEditSet
 {
     public string FsmKey = "";
+
+    // The scene this set is pinned to, or "" for "applies wherever this FsmKey turns up" - saves are no
+    // longer foldered by scene (see FsmSaveDataStore), so a preset for a recurring enemy follows it from
+    // room to room by default. A set that names a scene is the opt-out: auto-load skips it everywhere
+    // else, which is what a preset written against one specific encounter needs. Only ever consulted by
+    // auto-load - explicitly picking a save from the Import dialog applies it regardless, since that is
+    // the user asking for exactly this set right now.
+    public string SceneName = "";
     public List<VariableAddition> VariableAdditions = new();
     public List<VariableOverride> VariableOverrides = new();
     public List<ActionFieldOverride> ActionFieldOverrides = new();
@@ -36,6 +44,7 @@ internal sealed class FsmEditSet
     public List<string> DisabledStates = new();
     public List<StateAddition> StateAdditions = new();
     public List<StatePositionOverride> StatePositions = new();
+    public List<StateColorOverride> StateColors = new();
     public List<TransitionRetarget> TransitionRetargets = new();
     public List<StateTransitionAddition> StateTransitionAdditions = new();
     public List<EventAddition> EventAdditions = new();
@@ -57,11 +66,56 @@ internal sealed class FsmEditSet
         && DisabledStates.Count == 0
         && StateAdditions.Count == 0
         && StatePositions.Count == 0
+        && StateColors.Count == 0
         && TransitionRetargets.Count == 0
         && StateTransitionAdditions.Count == 0
         && EventAdditions.Count == 0
         && GlobalEventAdditions.Count == 0
         && SequencerOverrides.Count == 0;
+}
+
+// The visual-only half of what FsmMaster records, kept apart from FsmEditSet above: where an existing
+// state's node sits on the graph and which of PlayMaker's eight colors it is drawn in. Neither changes
+// anything about how the FSM behaves (FsmState.Position and FsmState.ColorIndex are editor metadata the
+// runtime never acts on), which is why they are not edits and are not reset, saved, exported or pinned
+// alongside them: arranging a big FSM's graph is how it gets read, and that work should survive resetting
+// the edits it was done to explain.
+//
+// One of these per FsmKey, and deliberately no SceneName - a layout describes an FSM's shape, which is the
+// same in every room the FSM turns up in, so unlike an edit set there is nothing here worth pinning to one
+// scene (see FsmEditSet.SceneName for the opposite case).
+//
+// A state FsmMaster itself created is the exception that stays in the edit set: its StateAddition, its
+// actions and its coordinates all describe something that only exists because of an edit, so a layout entry
+// for it would name a state a layout-only load could never find. See FsmEditManager.ApplyStatePositionOverride,
+// which is the single place that split is decided.
+[Serializable]
+internal sealed class FsmLayoutSet
+{
+    public string FsmKey = "";
+    public List<StatePositionOverride> StatePositions = new();
+    public List<StateColorOverride> StateColors = new();
+
+    // Same role IsEmpty plays on FsmEditSet: a layout dialled all the way back is dropped rather than left
+    // behind as an empty record, so nothing keeps reporting the key as laid out (and auto-save deletes its
+    // file instead of writing an empty one).
+    public bool IsEmpty => StatePositions.Count == 0 && StateColors.Count == 0;
+
+    public FsmLayoutSet Copy()
+    {
+        var copy = new FsmLayoutSet { FsmKey = FsmKey };
+        foreach (StatePositionOverride p in StatePositions)
+        {
+            copy.StatePositions.Add(new StatePositionOverride { StateName = p.StateName, X = p.X, Y = p.Y });
+        }
+
+        foreach (StateColorOverride c in StateColors)
+        {
+            copy.StateColors.Add(new StateColorOverride { StateName = c.StateName, ColorIndex = c.ColorIndex });
+        }
+
+        return copy;
+    }
 }
 
 // A brand-new variable FsmMaster declared on an FSM that never had one, so actions can be re-pointed at it
@@ -221,16 +275,35 @@ internal sealed class StateAddition
 // kept: node height is content-driven (see FsmGraphOverlay.ComputeNodeWorldHeight) and the width is left as
 // authored, so neither is a user-editable quantity there would be anything to restore.
 //
-// This is the one edit kind that changes nothing about how the FSM behaves - FsmState.Position is layout
-// metadata PlayMaker's runtime never reads. It still goes through the ordinary edit/undo/save machinery
-// rather than being kept as overlay-side view state, because a hand-arranged layout is exactly the kind of
-// thing worth keeping in a preset next to the edits it was arranged to explain.
+// FsmState.Position is layout metadata PlayMaker's runtime never reads, so this changes nothing about how
+// the FSM behaves - which is why it is recorded in an FsmLayoutSet rather than an FsmEditSet, and saved,
+// loaded and reset separately from the edits (see FsmLayoutStore). It still goes through the ordinary
+// edit/undo machinery rather than being kept as overlay-side view state, so a mis-drag is one Undo away.
+// The one case that stays in the edit set is a state FsmMaster itself created - see FsmLayoutSet.
 [Serializable]
 internal sealed class StatePositionOverride
 {
     public string StateName = "";
     public float X;
     public float Y;
+}
+
+// Which of PlayMaker's eight state colors one state's node is drawn in, once it has been recoloured by
+// hand. One entry per StateName - a state with no entry here is still whatever color the FSM was authored
+// with - and absolute rather than a delta, same reasoning as StatePositionOverride above.
+//
+// The second thing that changes nothing about how the FSM behaves: FsmState.ColorIndex is a hint to
+// PlayMaker's own editor, which the runtime only ever reads to tint its debug GUI. Recorded in an
+// FsmLayoutSet next to the node positions for that reason - grouping a big FSM's states by color is part of
+// making sense of it, and that work outlives whatever edits were being explained by it.
+[Serializable]
+internal sealed class StateColorOverride
+{
+    public string StateName = "";
+
+    // 0-7, matching the palette PlayMaker itself indexes with this (index 0 being its "no color set"
+    // default). Clamped on apply rather than trusted, since this arrives from a hand-editable save file.
+    public int ColorIndex;
 }
 
 // Covers both retargeting where a transition leads (its to-state) and relocating which state it leads

@@ -123,7 +123,10 @@ internal static class FsmEventSenders
     // genuinely ambiguous (unresolved/variable-fed) targets are still included - only a send provably
     // aimed elsewhere is excluded, consistent with FsmEventSenders' existing conservative-unless-proven
     // stance (see the file banner).
-    public static List<string> CollectNamedEvents(List<FsmActionInfo> actions, PlayMakerFSM owner)
+    // The owner is nullable because a template asset has none. That only reaches the filter below through
+    // actions, and a template's states are never initialized, so its action list is always empty and the
+    // filter is never asked about a null owner.
+    public static List<string> CollectNamedEvents(List<FsmActionInfo> actions, PlayMakerFSM? owner)
     {
         var named = new List<string>();
         foreach (FsmActionInfo action in actions)
@@ -240,9 +243,11 @@ internal static class FsmEventSenders
     // owner" but "is this provably aimed at something other than owner". Unresolved/ambiguous targets -
     // the same variable-fed or nameless cases CanReach treats as "not a match" - answer false here too,
     // so an event only drops out of CollectNamedEvents when its target is unambiguously somewhere else.
-    private static bool TargetsSpecificOtherFsm(FsmActionInfo action, PlayMakerFSM owner)
+    private static bool TargetsSpecificOtherFsm(FsmActionInfo action, PlayMakerFSM? owner)
     {
-        if (!IsCrossFsmSender(action.ActionType))
+        // No owner to compare against - a template asset - so nothing is provably aimed elsewhere, which
+        // is the same answer every other unresolvable case here gives.
+        if (owner == null || !IsCrossFsmSender(action.ActionType))
         {
             return false;
         }

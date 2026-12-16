@@ -181,6 +181,14 @@ internal sealed class FsmGraphOverlay
     // existing, already-tuned rendering code unchanged while still giving each tab its own persisted
     // pan/zoom/selected-state across switches - the observable behavior the tab system needs.
     private string? _selectedStateName;
+
+    // The active tab's own FsmTabState.SelectedStateNames - the whole selected group, primary included -
+    // held by reference for the duration of a DrawGraph call, the same way _visitedSearchMatches is, so
+    // there's no write-back step for it. _selectedStateName above stays the group's primary: a group is
+    // what gets moved/disabled/deleted together, while the panel and the selected-transition outline both
+    // describe exactly one state and keep reading that.
+    private HashSet<string> _selectedStateNames = new();
+
     private Vector2 _panWorldCenter;
     private float _zoom = 1f;
 
@@ -265,6 +273,14 @@ internal sealed class FsmGraphOverlay
         // does - matching this method's original per-call safety before the lazy cache existed.
         if (_fullInfoCache.TryGetValue(fsmKey, out FsmInfo? cached))
         {
+            // A template has no component and never gets one, so the destroyed-component check below
+            // would throw it away on every call - and there is nothing about it that can go stale either,
+            // since nothing initializes or edits a template.
+            if (cached.Template != null)
+            {
+                return cached;
+            }
+
             if (cached.Component == null)
             {
                 return null;
@@ -317,12 +333,22 @@ internal sealed class FsmGraphOverlay
         for (int i = _snapshot!.Fsms.Count - 1; i >= 0; i--)
         {
             FsmIdentityInfo identity = _snapshot.Fsms[i];
-            if (identity.Component == null || identity.IsPrefab != prefabs)
+            if (identity.IsPrefab != prefabs || identity.FsmKey != fsmKey)
             {
                 continue;
             }
 
-            if (FsmIdentity.GetFsmKey(identity.Component) == fsmKey)
+            // Templates are collected under IsPrefab, so they only ever come up on the second walk - the
+            // same "resolve a placed object first" ordering prefabs get, for the same reason.
+            if (identity.Template != null)
+            {
+                FsmInfo template = FsmDataCollector.CollectTemplateFsmInfo(identity.Template);
+                StampActionData(fsmKey, template);
+                _fullInfoCache[fsmKey] = template;
+                return template;
+            }
+
+            if (identity.Component != null)
             {
                 FsmInfo full = FsmDataCollector.CollectFsmInfo(identity.Component);
                 StampActionData(fsmKey, full);
@@ -584,6 +610,10 @@ internal sealed class FsmGraphOverlay
     // node outright, since a press on a node is not yet known to be a click or the start of a move.
     private DraggingNode? _draggingNode;
 
+    // Marquee selection state - see HandleMarqueeSelect. Like the two above it belongs to whichever tab is
+    // currently interactive, of which there is only ever one (see DrawGraph).
+    private MarqueeSelection? _marquee;
+
     public FsmGraphOverlay(
         IFsmLog logger,
         FsmEditManager editManager,
@@ -717,7 +747,7 @@ internal sealed class FsmGraphOverlay
     // default bindings, which would otherwise toggle the overlay mid-edit; and while Settings >
     // Preferences is listening for a new binding, the key most likely to be pressed is the one this
     // very hotkey is bound to right now (see FsmHotkeyCapture).
-    private static bool HotkeysEnabled => !CanvasTextField.AnyFieldFocused && !FsmHotkeyCapture.Active;
+    internal static bool HotkeysEnabled => !CanvasTextField.AnyFieldFocused && !FsmHotkeyCapture.Active;
 
     public void Update()
     {
@@ -848,6 +878,15 @@ internal sealed class FsmGraphOverlay
             _logger.LogInfo("[FsmMaster] Graph overlay: no live PlayMakerFSM instances found in this scene.");
         }
 
+        // Sizes what this scan did not see - see FsmDiscoveryCensus. Runs from here rather than from each
+        // loader's own scan so every platform reports the same numbers in the same shape, which is the
+        // only way the exclusions are comparable between them. Off unless diagnostics are on: it walks
+        // every loaded GameObject in the process.
+        if (_performance.DiagnosticsEnabled.Value)
+        {
+            FsmDiscoveryCensus.Report(_logger, sceneName, components);
+        }
+
         InvalidateGraphCaches();
     }
 
@@ -942,7 +981,11 @@ internal sealed class FsmGraphOverlay
     // computes them from CanvasNode.Position/Size each frame. openDropdownScreenRect is separate from
     // rightPanelScreenRect because the dropdown isn't clipped to the right panel's own rect and can
     // extend past it (see FsmRightPanel.OpenDropdownScreenRect).
-    public void OnGUI(FsmTabState? activeTab, Rect? rightPanelScreenRect, Rect? monitorPanelScreenRect, Rect? openDropdownScreenRect)
+    //
+    // progressBarScreenRect is optional because only a loader with something long-running to report has
+    // one (see FsmProgressBar) - the rest pass nothing and the graph draws over that region as before.
+    public void OnGUI(FsmTabState? activeTab, Rect? rightPanelScreenRect, Rect? monitorPanelScreenRect,
+        Rect? openDropdownScreenRect, Rect? progressBarScreenRect = null)
     {
         // Drawn regardless of _isVisible/_snapshot - active edits stay applied to their live FSMs
         // whether or not the graph overlay itself is currently open (see FsmEditManager._activeEdits),
@@ -965,7 +1008,7 @@ internal sealed class FsmGraphOverlay
         // what's being aimed at or competing for the same click.
         if (_viewOptions.ObjectPickActive)
         {
-            CollectHudOccluders(rightPanelScreenRect, monitorPanelScreenRect, openDropdownScreenRect);
+            CollectHudOccluders(rightPanelScreenRect, monitorPanelScreenRect, openDropdownScreenRect, progressBarScreenRect);
             HandleObjectPick();
             return;
         }
@@ -975,7 +1018,7 @@ internal sealed class FsmGraphOverlay
         // top of the uGUI canvas regardless of draw order, so anything the graph paints inside a panel's
         // rect covers that panel; both are recomputed per event because the panels are freely draggable
         // and resizable (see FsmRightPanel/FsmMonitorPanel's own drag/resize handles).
-        CollectHudOccluders(rightPanelScreenRect, monitorPanelScreenRect, openDropdownScreenRect);
+        CollectHudOccluders(rightPanelScreenRect, monitorPanelScreenRect, openDropdownScreenRect, progressBarScreenRect);
         SubtractRects(canvasRect, _hudOccluders, _graphClipRegions);
 
         // The menu a completed pick leaves behind gets first refusal on the event, for the same reason
@@ -1050,6 +1093,12 @@ internal sealed class FsmGraphOverlay
             // since panned or zoomed away from.
             _draggingNode = null;
         }
+        else if (_marquee != null)
+        {
+            // Same gap again: the box is anchored in screen space, so one left armed across a frame the
+            // graph didn't draw would commit against nodes the pan/zoom has since moved out from under it.
+            _marquee = null;
+        }
 
         if (_pickMenuOpen)
         {
@@ -1071,10 +1120,11 @@ internal sealed class FsmGraphOverlay
     // Both are reused across calls rather than freshly allocated: OnGUI (and everything it calls) runs
     // once per IMGUI event - Layout, Repaint, every mouse/key event - not once per frame, so a fresh
     // List<> here would allocate several times more often than the actual frame rate.
-    private readonly List<Rect> _hudOccluders = new(3);
+    private readonly List<Rect> _hudOccluders = new(4);
     private readonly List<Rect> _graphClipRegions = new(8);
 
-    private void CollectHudOccluders(Rect? rightPanelScreenRect, Rect? monitorPanelScreenRect, Rect? openDropdownScreenRect)
+    private void CollectHudOccluders(Rect? rightPanelScreenRect, Rect? monitorPanelScreenRect,
+        Rect? openDropdownScreenRect, Rect? progressBarScreenRect)
     {
         _hudOccluders.Clear();
         if (rightPanelScreenRect.HasValue)
@@ -1090,6 +1140,13 @@ internal sealed class FsmGraphOverlay
         if (monitorPanelScreenRect.HasValue)
         {
             _hudOccluders.Add(monitorPanelScreenRect.Value);
+        }
+
+        // Shown only while a long-running load is in flight, and deliberately not tied to the overlay's
+        // visibility - so unlike the panels above it can appear over a graph that is already drawn.
+        if (progressBarScreenRect.HasValue)
+        {
+            _hudOccluders.Add(progressBarScreenRect.Value);
         }
 
         // The Open dropdown isn't clipped to the right panel's own rect and routinely extends past it
@@ -1826,9 +1883,16 @@ internal sealed class FsmGraphOverlay
     // separately further down RebuildNodeLayoutCache. Folded into one list rather than drawn by a second
     // loop so an added transition goes through the identical row/curve/reconciliation path an original one
     // does, and so a later retarget or disable of it renders exactly the same way.
-    private static List<FsmTransitionInfo> BuildRowTransitions(FsmStateInfo state, FsmEditSet? editSet)
+    //
+    // Transitions disabled this session are folded in the same way and for a related reason: disabling one
+    // takes it off the live FSM outright (see FsmEditManager.ApplyTransitionRetarget), so as soon as
+    // anything re-collects this FSM - adding or deleting a state drops the collected DTOs, see
+    // ResolveFsmInfo - the row would otherwise vanish, taking with it the only thing a right-click can be
+    // aimed at to put the transition back. Its original destination comes from the pristine snapshot the
+    // disable captured, so the restored row shows the same arrow it had before.
+    private List<FsmTransitionInfo> BuildRowTransitions(FsmStateInfo state, FsmEditSet? editSet, string fsmKey)
     {
-        if (editSet == null || editSet.StateTransitionAdditions.Count == 0)
+        if (editSet == null || (editSet.StateTransitionAdditions.Count == 0 && editSet.TransitionRetargets.Count == 0))
         {
             return state.Transitions;
         }
@@ -1843,6 +1907,31 @@ internal sealed class FsmGraphOverlay
 
             combined ??= new List<FsmTransitionInfo>(state.Transitions);
             combined.Add(new FsmTransitionInfo { EventName = addition.EventName, ToState = addition.ToState });
+        }
+
+        foreach (TransitionRetarget retarget in editSet.TransitionRetargets)
+        {
+            if (retarget.StateName != state.Name || retarget.NewToState != TransitionRetarget.DisabledMarker)
+            {
+                continue;
+            }
+
+            // Checked against whichever list is standing in for the state's rows so far, so a disabled
+            // transition FsmMaster itself added (already folded in above) isn't listed a second time.
+            List<FsmTransitionInfo> soFar = combined ?? state.Transitions;
+            if (soFar.Exists(t => t.EventName == retarget.EventName))
+            {
+                continue;
+            }
+
+            string? originalToState = _editManager.GetDisabledTransitionOriginalToState(fsmKey, state.Name, retarget.EventName);
+            if (originalToState == null)
+            {
+                continue;
+            }
+
+            combined ??= new List<FsmTransitionInfo>(state.Transitions);
+            combined.Add(new FsmTransitionInfo { EventName = retarget.EventName, ToState = originalToState });
         }
 
         return combined ?? state.Transitions;
@@ -1878,6 +1967,14 @@ internal sealed class FsmGraphOverlay
         // an original one, so the row it draws (folded in by BuildAddedTransitions) replaces the marker row
         // rather than appearing beside it.
         if (editSet != null && editSet.StateTransitionAdditions.Exists(a => a.StateName == state.Name && a.EventName == eventName))
+        {
+            return true;
+        }
+
+        // A disabled transition still covers its event: it is gone from the live FSM but BuildRowTransitions
+        // keeps drawing its greyed-out row, so a marker row beside that one would be a duplicate.
+        if (editSet != null && editSet.TransitionRetargets.Exists(t =>
+                t.StateName == state.Name && t.EventName == eventName && t.NewToState == TransitionRetarget.DisabledMarker))
         {
             return true;
         }
@@ -1933,6 +2030,9 @@ internal sealed class FsmGraphOverlay
         _panWorldCenter = tab.PanWorldCenter;
         _zoom = tab.Zoom;
         _selectedStateName = tab.SelectedStateName;
+        // Held by reference, not copied, for the same reason _visitedSearchMatches below is: the group is
+        // mutated in place by the click/marquee handlers and there's no scalar write-back for it.
+        _selectedStateNames = tab.SelectedStateNames;
 
         _highlightedEventName = tab.HighlightedEventName;
         _noResultEventName = tab.NoResultEventName;
@@ -2029,6 +2129,7 @@ internal sealed class FsmGraphOverlay
             HandlePanAndZoom(canvasRect);
             HandleTransitionDrag(fsm);
             HandleNodeDrag(fsm);
+            HandleMarqueeSelect();
         }
 
         GUI.EndGroup();
@@ -2068,7 +2169,7 @@ internal sealed class FsmGraphOverlay
         // Active edit set drives disabled-state/transition styling below - null for an FSM with no edits
         // this session, in which case every IsDisabled/disabledByState/disabledDirectly check below is
         // simply false.
-        string fsmKey = FsmIdentity.GetFsmKey(fsm.Component);
+        string fsmKey = fsm.FsmKey;
         FsmEditSet? editSet = _editManager.GetActiveEditSet(fsmKey);
 
         var nodeScreenRects = new Dictionary<string, Rect>();
@@ -2083,7 +2184,7 @@ internal sealed class FsmGraphOverlay
             List<string> uncovered = BuildUncoveredNamedEvents(state, editSet);
             uncoveredByState[state.Name] = uncovered;
 
-            List<FsmTransitionInfo> rowTransitions = BuildRowTransitions(state, editSet);
+            List<FsmTransitionInfo> rowTransitions = BuildRowTransitions(state, editSet, fsmKey);
             rowTransitionsByState[state.Name] = rowTransitions;
 
             Rect worldRect = state.State.Position;
@@ -2253,6 +2354,34 @@ internal sealed class FsmGraphOverlay
                 }
 
                 addedList.Add(new FsmTransitionInfo { EventName = addition.EventName, ToState = toState });
+            }
+
+            // Same restoration the per-state rows get above (see BuildRowTransitions): a disabled global
+            // transition is gone from the live FSM, so once anything re-collects this FSM its pseudo-node
+            // would disappear instead of greying out, and there would be nothing left to right-click to put
+            // it back. Additions are skipped here because the loop above has already folded them in.
+            foreach (TransitionRetarget retarget in editSet.TransitionRetargets)
+            {
+                if (retarget.StateName != "" || retarget.NewToState != TransitionRetarget.DisabledMarker
+                    || fsm.GlobalTransitions.Exists(t => t.EventName == retarget.EventName)
+                    || editSet.GlobalEventAdditions.Exists(a => a.EventName == retarget.EventName))
+                {
+                    continue;
+                }
+
+                string? originalToState = _editManager.GetDisabledTransitionOriginalToState(fsmKey, "", retarget.EventName);
+                if (originalToState == null)
+                {
+                    continue;
+                }
+
+                if (!globalByTarget.TryGetValue(originalToState, out List<FsmTransitionInfo>? disabledList))
+                {
+                    disabledList = new List<FsmTransitionInfo>();
+                    globalByTarget[originalToState] = disabledList;
+                }
+
+                disabledList.Add(new FsmTransitionInfo { EventName = retarget.EventName, ToState = originalToState });
             }
         }
 
@@ -2583,6 +2712,11 @@ internal sealed class FsmGraphOverlay
                 // control - see DrawLineBufferGL), so that outline has nothing to grow into and the
                 // underlying re-emitted curve just gets fully overdrawn by the real line on top,
                 // invisible. Those styles recolor the line and arrowhead directly instead.
+                // Deliberately the primary alone, not every member of a multi-state selection: this
+                // outline says "these are the transitions of the state the panel is describing", which is
+                // one state by definition, and the cached line mesh is keyed on that one name (see
+                // DrawLineBufferGL). Group membership is shown by the node rings instead, which are
+                // gathered per frame and so cost nothing to key.
                 bool nodeIsSelectedForLines = _selectedStateName != null && node.Name == _selectedStateName;
                 bool selectionUsesOutline = nodeIsSelectedForLines && _performance.LineStyle.Value == GraphLineStyle.Thick;
                 bool selectionUsesColor = nodeIsSelectedForLines && !selectionUsesOutline;
@@ -2701,7 +2835,9 @@ internal sealed class FsmGraphOverlay
                 // a disabled state never shows the active halo even if it's still ActiveStateName for one
                 // frame, hence the !node.IsDisabled guard.
                 bool isActive = !node.IsDisabled && activeStateName != null && node.Name == activeStateName;
-                bool isSelected = _selectedStateName != null && node.Name == _selectedStateName;
+                // Every member of the selection wears the ring, not just the primary - a group has to be
+                // visible as a group for a move or a right-click on it to be predictable.
+                bool isSelected = IsStateSelected(node.Name);
 
                 // Selecting a match retires its ring: the ring exists to point at states the user hasn't
                 // looked at yet, and once they've clicked one, keeping it would only compete with the
@@ -2766,16 +2902,43 @@ internal sealed class FsmGraphOverlay
             //
             // The node itself deliberately stays drawn where it is until the move commits - a preview
             // that also hid the original would leave nothing to judge the new position against.
-            if (interactive && _draggingNode is { HasCrossedThreshold: true }
-                && _currentCache.NodeLayoutCache.TryGetValue(_draggingNode.StateName, out NodeLayout? draggedNode))
+            //
+            // Dragging a member of a multi-state selection moves the whole group (see DraggedGroupMoves),
+            // so every member gets a ghost - the preview has to show what the release will actually do.
+            if (interactive && _draggingNode is { HasCrossedThreshold: true })
             {
                 Vector2 dragOffset = Event.current.mousePosition - _draggingNode.MouseDownScreenPos;
-                var ghostRect = new Rect(
-                    draggedNode.ScreenRect.x + dragOffset.x,
-                    draggedNode.ScreenRect.y + dragOffset.y,
-                    draggedNode.ScreenRect.width,
-                    draggedNode.ScreenRect.height);
-                AddRoundedRectOutlineToChromeBuffer(ghostRect, Color.clear, _colors.DragTransitionColor.Value, NodeBorderThickness * _zoom);
+                bool groupDrag = _selectedStateNames.Count > 1 && IsStateSelected(_draggingNode.StateName);
+
+                foreach (NodeLayout ghosted in _currentCache.NodeLayoutCache.Values)
+                {
+                    if (groupDrag ? !IsStateSelected(ghosted.Name) : ghosted.Name != _draggingNode.StateName)
+                    {
+                        continue;
+                    }
+
+                    var ghostRect = new Rect(
+                        ghosted.ScreenRect.x + dragOffset.x,
+                        ghosted.ScreenRect.y + dragOffset.y,
+                        ghosted.ScreenRect.width,
+                        ghosted.ScreenRect.height);
+                    AddRoundedRectOutlineToChromeBuffer(ghostRect, Color.clear, _colors.DragTransitionColor.Value, NodeBorderThickness * _zoom);
+                }
+            }
+
+            // The marquee box itself, for as long as one is being dragged out (see HandleMarqueeSelect) -
+            // a semi-transparent blue fill plus a more opaque border of the same hue, read from the live
+            // mouse position. Distinct from DragTransitionColor's solid green, which stays reserved for
+            // gestures that preview a move (node drag ghosts, transition endpoint drags) rather than a
+            // selection.
+            if (interactive && _marquee != null)
+            {
+                Rect marqueeBox = _marquee.BoxTo(Event.current.mousePosition);
+                AddRoundedRectOutlineToChromeBuffer(
+                    marqueeBox,
+                    new Color(0.55f, 0.75f, 1f, 0.08f),
+                    new Color(0.55f, 0.75f, 1f, 0.6f),
+                    NodeBorderThickness * _zoom);
             }
 
             if (diag)
@@ -2939,6 +3102,9 @@ internal sealed class FsmGraphOverlay
                         // from that same snapshot) - it just has no authored position to move relative
                         // to, so the press stays click-only rather than being dropped outright.
                         CanMove = pressed != null,
+                        // Read at press time rather than at release: the gesture's meaning is decided by
+                        // what was held when it started, and a modifier let go mid-drag shouldn't change it.
+                        Additive = Event.current.shift || Event.current.control,
                     };
                 }
                 else if (Event.current.button == 1)
@@ -2957,6 +3123,17 @@ internal sealed class FsmGraphOverlay
             if (!hitNode && Event.current.button == 1)
             {
                 AddStateAt(fsm, ScreenToWorld(mousePos, canvasRect));
+                Event.current.Use();
+            }
+
+            // ...and on the left button with a modifier held, "select everything I drag a box around".
+            // Left-drag on the canvas is panning, which is far too common a gesture to give up, so the
+            // marquee takes the modifier - the same one that turns a node click into a group click.
+            // Consuming the MouseDown here is what keeps HandlePanAndZoom (which runs after this) from
+            // also starting a pan underneath it.
+            if (!hitNode && Event.current.button == 0 && (Event.current.shift || Event.current.control))
+            {
+                _marquee = new MarqueeSelection { StartScreenPos = mousePos };
                 Event.current.Use();
             }
         }
@@ -2984,7 +3161,9 @@ internal sealed class FsmGraphOverlay
             _lastNodeClickName = stateName;
         }
 
-        _selectedStateName = stateName;
+        // A plain click replaces the whole group, not just the primary - the group is only ever built up
+        // deliberately (modifier-click, marquee), so an ordinary click on a node is the way out of one.
+        SelectStateExclusively(stateName);
         _noResultEventName = null;
 
         // While a search is active, clicking one of the highlighted states retires it for good (see
@@ -3008,13 +3187,78 @@ internal sealed class FsmGraphOverlay
         }
     }
 
+    // ---- Multi-state selection ----
+
+    // Whether a node is part of the current selection at all. The primary is checked separately rather
+    // than relied on to be in the group: it's synced in from FsmTabState.SelectedStateName, which other
+    // code (the event search, the panel) also writes, so the two can legitimately disagree for a frame.
+    private bool IsStateSelected(string stateName) =>
+        stateName == _selectedStateName || _selectedStateNames.Contains(stateName);
+
+    private void SelectStateExclusively(string stateName)
+    {
+        _selectedStateNames.Clear();
+        _selectedStateNames.Add(stateName);
+        _selectedStateName = stateName;
+    }
+
+    // Modifier-click on a node: adds it to the group, or takes it back out if it was already in. Removing
+    // the primary hands that role to whatever is left rather than emptying the panel while states are
+    // still selected; removing the last one leaves nothing selected, which is the only way back to an
+    // empty selection short of clicking another node.
+    private void ToggleStateSelection(string stateName)
+    {
+        EnsurePrimaryInSelection();
+
+        if (_selectedStateNames.Remove(stateName))
+        {
+            if (_selectedStateName == stateName)
+            {
+                _selectedStateName = FirstSelected();
+            }
+        }
+        else
+        {
+            _selectedStateNames.Add(stateName);
+            _selectedStateName = stateName;
+        }
+
+        // A modifier-click is a selection gesture, never half of a double-click into SetState: forcing an
+        // FSM into a state is destructive enough that it should only ever come from the plain gesture.
+        _lastNodeClickTime = double.NegativeInfinity;
+        _lastNodeClickName = null;
+    }
+
+    // The group is the thing every multi-state operation reads, so a primary that isn't in it yet (the
+    // ordinary case: one state selected by a plain click, before any group gesture has happened) has to
+    // join it before that operation can see it.
+    private void EnsurePrimaryInSelection()
+    {
+        if (_selectedStateName != null)
+        {
+            _selectedStateNames.Add(_selectedStateName);
+        }
+    }
+
+    // Any remaining member, in whatever order the set happens to enumerate - there's no meaningful
+    // "next" among states picked in an arbitrary order, and this only decides which one the panel shows.
+    private string? FirstSelected()
+    {
+        foreach (string name in _selectedStateNames)
+        {
+            return name;
+        }
+
+        return null;
+    }
+
     // Creates an empty state with its top-left corner at the clicked point, under a generated name, and
     // selects it - so the panel is already showing it and the Actions tab's add box is the next thing to
     // hand. Deliberately doesn't ask for a name first: naming a state before there is anything in it is
     // the wrong order round, and the node is right there to be judged once it exists.
     private void AddStateAt(FsmInfo fsm, Vector2 worldPoint)
     {
-        string fsmKey = FsmIdentity.GetFsmKey(fsm.Component);
+        string fsmKey = fsm.FsmKey;
         string stateName = _editManager.GenerateStateName(fsmKey);
 
         if (!_editManager.AddState(fsmKey, stateName, worldPoint.x, worldPoint.y, out string failureReason))
@@ -3023,24 +3267,54 @@ internal sealed class FsmGraphOverlay
             return;
         }
 
-        _selectedStateName = stateName;
+        SelectStateExclusively(stateName);
     }
 
     // A state FsmMaster created is deleted, an authored one is disabled/re-enabled - the same "added
     // things are deleted, authored things are disabled" split the Events and Variables tabs draw with
     // their own red "x", and for the same reason: disabling keeps an original revertible, while a state
     // that was never there has nothing to revert to.
+    //
+    // Right-clicking any member of a multi-state selection applies the same thing to every member, which
+    // is most of the point of selecting a group: each state still makes its own added-vs-authored decision
+    // (a group can hold both), so this is the per-node meaning repeated, not a separate group meaning. The
+    // members are copied out first because deleting a state takes it back out of the selection.
+    //
+    // The whole group goes through FsmEditManager.RunAsOneHistoryStep, so one right-click is one Undo -
+    // otherwise undoing a group disable would re-enable the states one at a time, and each of those
+    // replays pushing its own counterpart would leave the redo stack describing a half-disabled group that
+    // never existed on screen. Same reasoning as MoveStates for the drag gesture.
     private void HandleNodeRightClick(FsmInfo fsm, string stateName)
     {
-        string fsmKey = FsmIdentity.GetFsmKey(fsm.Component);
+        if (_selectedStateNames.Count > 1 && IsStateSelected(stateName))
+        {
+            var group = new List<string>(_selectedStateNames);
+            _editManager.RunAsOneHistoryStep(fsm.FsmKey, () =>
+            {
+                foreach (string selected in group)
+                {
+                    ToggleStateDisabledOrDelete(fsm, selected);
+                }
+            });
+
+            return;
+        }
+
+        ToggleStateDisabledOrDelete(fsm, stateName);
+    }
+
+    private void ToggleStateDisabledOrDelete(FsmInfo fsm, string stateName)
+    {
+        string fsmKey = fsm.FsmKey;
 
         if (_editManager.IsAddedState(fsmKey, stateName))
         {
             _editManager.RemoveState(fsmKey, stateName);
 
+            _selectedStateNames.Remove(stateName);
             if (_selectedStateName == stateName)
             {
-                _selectedStateName = null;
+                _selectedStateName = FirstSelected();
             }
 
             return;
@@ -3101,24 +3375,27 @@ internal sealed class FsmGraphOverlay
 
     private void HandleTransitionRightClick(FsmInfo fsm, string owningStateName, string eventName)
     {
-        // Nothing to enable or disable on a row that stands in for an event only an action names - there is
-        // no transition here to remove and put back, and asking for one would just log a warning.
-        if (owningStateName != "" && ReadCurrentToState(fsm, owningStateName, eventName) == null)
-        {
-            return;
-        }
-
-        string fsmKey = FsmIdentity.GetFsmKey(fsm.Component);
+        string fsmKey = fsm.FsmKey;
         FsmEditSet? editSet = _editManager.GetActiveEditSet(fsmKey);
         bool isDisabled = editSet != null && editSet.TransitionRetargets.Exists(t =>
             t.StateName == owningStateName && t.EventName == eventName && t.NewToState == TransitionRetarget.DisabledMarker);
 
         if (isDisabled)
         {
+            // Tested before the "is there a transition here" check below, never after: disabling took the
+            // transition off the live FSM (see FsmEditManager.ApplyTransitionRetarget), so looking for it
+            // there would fail on every already-disabled row and swallow the click that re-enables it.
             _editManager.EnableTransition(fsmKey, owningStateName, eventName);
         }
         else
         {
+            // Nothing to disable on a row that stands in for an event only an action names - there is no
+            // transition here to remove and put back, and asking for one would just log a warning.
+            if (owningStateName != "" && ReadCurrentToState(fsm, owningStateName, eventName) == null)
+            {
+                return;
+            }
+
             _editManager.DisableTransition(fsmKey, owningStateName, eventName);
         }
 
@@ -3229,6 +3506,7 @@ internal sealed class FsmGraphOverlay
         {
             activeTab.HighlightedEventName = eventName;
             activeTab.SelectedStateName = null;
+            activeTab.SelectedStateNames.Clear();
             activeTab.VisitedSearchMatches.Clear();
         }
 
@@ -3269,7 +3547,7 @@ internal sealed class FsmGraphOverlay
         {
             if (identity.Component != null)
             {
-                string fsmKey = FsmIdentity.GetFsmKey(identity.Component);
+                string fsmKey = identity.FsmKey;
                 FsmInfo? info = ResolveFsmInfo(fsmKey);
                 if (info != null && info.ActionsUnavailable)
                 {
@@ -3324,6 +3602,7 @@ internal sealed class FsmGraphOverlay
         FsmTabState tab = _tabManager.EnsureOpenReturning(identity);
         tab.HighlightedEventName = eventName;
         tab.SelectedStateName = null;
+        tab.SelectedStateNames.Clear();
         tab.VisitedSearchMatches.Clear();
 
         if (fsmKey != activeFsmKey)
@@ -3674,7 +3953,15 @@ internal sealed class FsmGraphOverlay
 
         if (!dragging.HasCrossedThreshold)
         {
-            HandleNodeLeftClick(fsm, dragging.StateName);
+            if (dragging.Additive)
+            {
+                ToggleStateSelection(dragging.StateName);
+            }
+            else
+            {
+                HandleNodeLeftClick(fsm, dragging.StateName);
+            }
+
             return;
         }
 
@@ -3684,12 +3971,116 @@ internal sealed class FsmGraphOverlay
         // isn't possible (the same left button is held), so _panWorldCenter can't have moved underneath
         // this.
         Vector2 worldDelta = (current.mousePosition - dragging.MouseDownScreenPos) / _zoom;
-        Vector2 moved = dragging.OriginalWorldPosition + worldDelta;
+        string fsmKey = fsm.FsmKey;
 
-        // No InvalidateGraphCaches here, unlike the transition edits: those change data the FsmInfo DTO
-        // froze at collect time, while a node's position is read live off FsmState.Position on every
-        // layout rebuild - and MoveState's own edit-generation bump is already what forces that rebuild.
-        _editManager.MoveState(FsmIdentity.GetFsmKey(fsm.Component), dragging.StateName, moved.x, moved.y);
+        // No InvalidateGraphCaches on either branch, unlike the transition edits: those change data the
+        // FsmInfo DTO froze at collect time, while a node's position is read live off FsmState.Position on
+        // every layout rebuild - and the edit's own edit-generation bump already forces that rebuild.
+        if (DraggedGroupMoves(fsm, dragging, worldDelta) is { } groupMoves)
+        {
+            _editManager.MoveStates(fsmKey, groupMoves);
+            return;
+        }
+
+        Vector2 moved = dragging.OriginalWorldPosition + worldDelta;
+        _editManager.MoveState(fsmKey, dragging.StateName, moved.x, moved.y);
+    }
+
+    // Dragging any member of a multi-state selection moves the whole group by the same delta - null when
+    // the pressed node isn't part of one, which is the ordinary single-node move. Each member's starting
+    // point is read here rather than at press time: nothing has moved yet (the drag only commits on
+    // release), so the live FsmState.Position is still where each node was when the press landed, and
+    // there's no reason to snapshot the whole group on a press that usually turns out to be a click.
+    private List<StatePositionOverride>? DraggedGroupMoves(FsmInfo fsm, DraggingNode dragging, Vector2 worldDelta)
+    {
+        if (_selectedStateNames.Count <= 1 || !IsStateSelected(dragging.StateName))
+        {
+            return null;
+        }
+
+        var moves = new List<StatePositionOverride>(_selectedStateNames.Count);
+        foreach (string stateName in _selectedStateNames)
+        {
+            // Same reason DraggingNode.CanMove exists: a selected state the snapshot no longer describes
+            // has no authored position to move relative to, so it simply sits this move out.
+            FsmStateInfo? state = FindStateInfo(fsm, stateName);
+            if (state == null)
+            {
+                continue;
+            }
+
+            Vector2 origin = state.State.Position.position;
+            moves.Add(new StatePositionOverride
+            {
+                StateName = stateName,
+                X = origin.x + worldDelta.x,
+                Y = origin.y + worldDelta.y,
+            });
+        }
+
+        return moves.Count > 0 ? moves : null;
+    }
+
+    // ---- Marquee selection ----
+
+    // Called every OnGUI pass alongside HandleNodeDrag - a no-op unless a modifier-held press on empty
+    // canvas armed the gesture in DrawCachedGraph. Every node the released box touches joins the
+    // selection; nothing is taken out of it, so several boxes can be dragged in a row to build a group up
+    // (and a plain click on any node is the way back to one state). Touching, not containing: a node
+    // partly off the edge of the box is one the box was clearly drawn around, and requiring full
+    // containment on a graph zoomed in far enough that a single node fills the screen would make the
+    // gesture unusable exactly where it's most wanted.
+    private void HandleMarqueeSelect()
+    {
+        if (_marquee == null)
+        {
+            return;
+        }
+
+        Event current = Event.current;
+
+        if (current.type == EventType.MouseDrag)
+        {
+            current.Use();
+            return;
+        }
+
+        if (current.type != EventType.MouseUp)
+        {
+            return;
+        }
+
+        Rect box = _marquee.BoxTo(current.mousePosition);
+        _marquee = null;
+        current.Use();
+
+        // A modifier-click on empty canvas that never became a box - deliberately not a "clear the
+        // selection", since the same press with a node under it toggles one member rather than replacing
+        // the group, and a stray modifier-click shouldn't discard a group that took several to build.
+        if (box.width < DragStartThreshold && box.height < DragStartThreshold)
+        {
+            return;
+        }
+
+        // Nothing laid out to select against - the box was dragged over a graph that hasn't been through
+        // RebuildNodeLayoutCache yet (or whose cache was dropped mid-gesture by a structural edit).
+        if (_currentCache.NodeLayoutCache == null)
+        {
+            return;
+        }
+
+        EnsurePrimaryInSelection();
+
+        foreach (NodeLayout node in _currentCache.NodeLayoutCache.Values)
+        {
+            if (!node.ScreenRect.Overlaps(box))
+            {
+                continue;
+            }
+
+            _selectedStateNames.Add(node.Name);
+            _selectedStateName ??= node.Name;
+        }
     }
 
     // Resolves the drag preview's anchor point AND its exit direction together, re-picked against the
@@ -3767,7 +4158,7 @@ internal sealed class FsmGraphOverlay
     // entirely within its own owning state (or its own free-standing pseudo-node), never inside a neighbor.
     private void CommitTransitionDrag(FsmInfo fsm, DraggingTransition dragging, Vector2 dropScreenPos)
     {
-        string fsmKey = FsmIdentity.GetFsmKey(fsm.Component);
+        string fsmKey = fsm.FsmKey;
 
         if (TryHitTestEventNodeBox(dropScreenPos, out string targetOwnerStateName, out string targetEventName))
         {
@@ -5270,5 +5661,24 @@ internal sealed class FsmGraphOverlay
         public Vector2 OriginalWorldPosition;
         public bool CanMove;
         public bool HasCrossedThreshold;
+
+        // A modifier was held when the press landed, making this a group gesture: released as a click it
+        // toggles the node's membership of the selection instead of replacing it (see ToggleStateSelection).
+        public bool Additive;
+    }
+
+    // Marquee (rubber-band) selection state, held only while the box is being dragged out - see
+    // HandleMarqueeSelect. Only the anchor is stored: the other corner is wherever the mouse is on the
+    // event being handled, so the drawn box and the committed one are read from the same place and can't
+    // disagree by a frame.
+    private sealed class MarqueeSelection
+    {
+        public Vector2 StartScreenPos;
+
+        public Rect BoxTo(Vector2 corner) => Rect.MinMaxRect(
+            Mathf.Min(StartScreenPos.x, corner.x),
+            Mathf.Min(StartScreenPos.y, corner.y),
+            Mathf.Max(StartScreenPos.x, corner.x),
+            Mathf.Max(StartScreenPos.y, corner.y));
     }
 }

@@ -12,10 +12,20 @@ namespace FsmMaster;
 // to that call once pasted somewhere with access to FsmMaster.Core's internals.
 internal static class FsmCSharpExporter
 {
-    public static string ToCSharp(FsmEditSet edits)
+    // pinnedSceneName overrides the set's own SceneName, matching FsmSaveDataStore.ToJson - the Export
+    // dialog's Global switch means the same thing for every way a set leaves the mod. A blank one is left
+    // out of the initializer entirely rather than emitted as "", since that is the field's own default.
+    public static string ToCSharp(FsmEditSet edits, string? pinnedSceneName = null)
     {
         var sb = new StringBuilder();
-        sb.Append("var editSet = new FsmEditSet { FsmKey = ").Append(Literal(edits.FsmKey)).Append(" };\n");
+        string sceneName = pinnedSceneName ?? edits.SceneName;
+        sb.Append("var editSet = new FsmEditSet { FsmKey = ").Append(Literal(edits.FsmKey));
+        if (sceneName.Length > 0)
+        {
+            sb.Append(", SceneName = ").Append(Literal(sceneName));
+        }
+
+        sb.Append(" };\n");
 
         foreach (VariableAddition v in edits.VariableAdditions)
         {
@@ -92,6 +102,12 @@ internal static class FsmCSharpExporter
             sb.Append("editSet.StatePositions.Add(new StatePositionOverride { StateName = ").Append(Literal(v.StateName))
               .Append(", X = ").Append(Literal(v.X))
               .Append(", Y = ").Append(Literal(v.Y)).Append(" });\n");
+        }
+
+        foreach (StateColorOverride v in edits.StateColors)
+        {
+            sb.Append("editSet.StateColors.Add(new StateColorOverride { StateName = ").Append(Literal(v.StateName))
+              .Append(", ColorIndex = ").Append(Literal(v.ColorIndex)).Append(" });\n");
         }
 
         foreach (TransitionRetarget v in edits.TransitionRetargets)

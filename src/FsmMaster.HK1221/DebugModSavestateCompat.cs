@@ -298,7 +298,7 @@ internal static class DebugModSavestateCompat
         {
             // GetEditedFsmKeys returns every FsmKey edited at any point this session, including ones for
             // objects in rooms the player has since left - only bundle in edits whose FSM is actually
-            // live right now, matching FsmMasterDriver.ApplyPersistedEditsForScene's own filtering.
+            // live right now, matching FsmMasterDriver.ApplyPersistedEdits's own filtering.
             if (editManager.GetLiveInstances(fsmKey).Count == 0)
             {
                 continue;

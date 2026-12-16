@@ -345,8 +345,9 @@ internal static class PlayMakerFsmOps
 
     // Declares a brand-new variable of the given type on this Fsm and returns it. Null for any type this
     // can't build from a type choice alone: Enum needs a backing enum type, Array an element type, and
-    // GameObject/Object/Material/Texture a value there's nowhere to pick from yet, so none of those are
-    // offered as addable (see FsmEditManager.AddableVariableTypes).
+    // Object/Material/Texture a value there's nowhere to pick from yet, so none of those are offered as
+    // addable (see FsmEditManager.AddableVariableTypes). A GameObject one starts holding no object, which
+    // the panel's own object picker is then how a target gets chosen.
     public static NamedVariable? AddVariable(this Fsm fsm, VariableType type, string name)
     {
         FsmVariables variables = fsm.Variables;
@@ -417,6 +418,13 @@ internal static class PlayMakerFsmOps
                 created = variable;
                 break;
             }
+            case VariableType.GameObject:
+            {
+                var variable = new FsmGameObject();
+                variables.GameObjectVariables = AppendToArray(variables.GameObjectVariables, variable);
+                created = variable;
+                break;
+            }
             default:
                 return null;
         }
@@ -468,6 +476,9 @@ internal static class PlayMakerFsmOps
                 break;
             case VariableType.Color:
                 variables.ColorVariables = RemoveFromArray(variables.ColorVariables, v => v != null && v.Name == name);
+                break;
+            case VariableType.GameObject:
+                variables.GameObjectVariables = RemoveFromArray(variables.GameObjectVariables, v => v != null && v.Name == name);
                 break;
             default:
                 return false;

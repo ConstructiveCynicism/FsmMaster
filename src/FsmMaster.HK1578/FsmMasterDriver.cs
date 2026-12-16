@@ -37,7 +37,9 @@ internal class FsmMasterDriver : MonoBehaviour
     private FsmGraphOverlay? _graphOverlay;
     private FsmMasterGlobalSettings? _settings;
     private FsmMasterGraphPerformanceConfig? _graphPerformance;
+    private FsmMasterGraphColorConfig? _graphColors;
     private FsmViewOptions? _viewOptions;
+    private FsmLayoutSaveConfig? _layoutSaveConfig;
     private List<IFsmHotkey>? _hotkeys;
 
     private UICommon? _uiCommon;
@@ -75,9 +77,19 @@ internal class FsmMasterDriver : MonoBehaviour
         _settings = FsmMasterMod.Settings;
         _log = new ModLog(FsmMasterMod.Instance!.Log, FsmMasterMod.Instance!.LogWarn, FsmMasterMod.Instance!.LogError);
 
-        EditManager = new FsmEditManager(_log);
+        // The graph's own visual state - where each node sits and what color it is - kept apart from the
+        // edit presets because it changes nothing about what an FSM does (see FsmLayoutSet). Both halves
+        // default on, matching the settings defaults.
+        _layoutSaveConfig = new FsmLayoutSaveConfig(
+            new FieldConfigValue<bool>(() => _settings!.AutoSaveGraphLayout, v => _settings!.AutoSaveGraphLayout = v),
+            new FieldConfigValue<bool>(() => _settings!.AutoLoadGraphLayout, v => _settings!.AutoLoadGraphLayout = v));
+
+        EditManager = new FsmEditManager(_log, _layoutSaveConfig);
         _variableTracker = new FsmVariableTracker(fsmKey => EditManager.GetLiveInstances(fsmKey));
-        _tabManager = new FsmTabManager();
+
+        // Opening a tab is the first moment an FSM's saved graph layout is worth reading off disk - see
+        // FsmEditManager.EnsureLayoutLoaded for why it hangs off this rather than off the scene scan.
+        _tabManager = new FsmTabManager(EditManager.EnsureLayoutLoaded);
 
         // Shared by the overlay (which owns the minimal-view half of it) and the right panel's View
         // menu (which writes all of it), and read in Update for the monitor panel's own visibility -
@@ -85,6 +97,7 @@ internal class FsmMasterDriver : MonoBehaviour
         // see IFsmViewOptionsConfig for the two flags that stay per-session and why.
         _viewOptions = new FsmViewOptions(new FsmMasterViewOptionsConfig(_settings));
         _graphPerformance = new FsmMasterGraphPerformanceConfig(_settings);
+        _graphColors = new FsmMasterGraphColorConfig(_settings);
 
         // Built once and shared with the right panel's Preferences dialog, which lists them as
         // rebindable rows alongside the mod-settings menu's own keybind entries.
@@ -100,7 +113,7 @@ internal class FsmMasterDriver : MonoBehaviour
             _tabManager,
             _hotkeys[0],
             _hotkeys[1],
-            new FsmMasterGraphColorConfig(_settings),
+            _graphColors,
             _graphPerformance,
             _viewOptions);
 
@@ -109,12 +122,12 @@ internal class FsmMasterDriver : MonoBehaviour
         // Unity's), which silently wins over the using-imported one for an unqualified reference (a
         // type in the global namespace always beats one brought in by `using`, with no ambiguity error).
         // Routed through FsmSceneNaming so a custom/mod-added scene that errors on .name (not just
-        // returns null) still resolves to something FsmSaveDataStore's path building can use.
+        // returns null) still resolves to something the snapshot can be labelled with.
         string sceneName = FsmSceneNaming.GetSafeSceneName(() => UnityEngine.SceneManagement.SceneManager.GetActiveScene().name, _log);
 
         PlayMakerFSM[] fsms = FindAllPlayMakerFsms();
 
-        Dictionary<string, List<PlayMakerFSM>> groups = ApplyPersistedEditsForScene(sceneName, fsms);
+        Dictionary<string, List<PlayMakerFSM>> groups = ApplyPersistedEdits(fsms, sceneName);
         _graphOverlay.RefreshSnapshot(sceneName, fsms);
         _tabManager.RebindAfterRefresh(groups);
 
@@ -217,7 +230,7 @@ internal class FsmMasterDriver : MonoBehaviour
                     }
                 }
 
-                _rightPanel.ActiveStatePanel.Refresh(activeFsm, activeTab?.SelectedStateName, activeTab?.FsmKey, activeTab?.HighlightedEventName);
+                _rightPanel.ActiveStatePanel.Refresh(activeFsm, activeTab?.SelectedStateName, activeTab?.FsmKey, activeTab?.HighlightedEventName, activeTab?.SelectedStateNames);
 
                 // One-shot request from a transition click in the graph overlay - consumed and cleared here
                 // rather than left on the tab, so it doesn't re-fire on every subsequent frame this tab
@@ -346,8 +359,10 @@ internal class FsmMasterDriver : MonoBehaviour
                 () => _settings!.RightPanelPosition, v => _settings!.RightPanelPosition = v,
                 () => _settings!.RightPanelSize, v => _settings!.RightPanelSize = v),
             _graphPerformance!,
+            _graphColors!,
             _viewOptions!,
             new FieldConfigValue<bool>(() => _settings!.AutoLoadLastConfiguration, v => _settings!.AutoLoadLastConfiguration = v),
+            _layoutSaveConfig!,
             _hotkeys!,
             () => _graphOverlay?.Hide());
 
@@ -377,9 +392,12 @@ internal class FsmMasterDriver : MonoBehaviour
 
     private void OnSceneLoaded(Scene scene, LoadSceneMode mode)
     {
+        // The scene that just loaded, not the globally-active one: a scene-pinned preset names the room
+        // its FSM is standing in, and the FSMs this pass has just discovered are the ones that arrived
+        // with this scene.
         string loadedSceneName = FsmSceneNaming.GetSafeSceneName(() => scene.name, _log);
         PlayMakerFSM[] fsms = FindAllPlayMakerFsms();
-        Dictionary<string, List<PlayMakerFSM>> groups = ApplyPersistedEditsForScene(loadedSceneName, fsms);
+        Dictionary<string, List<PlayMakerFSM>> groups = ApplyPersistedEdits(fsms, loadedSceneName);
 
         // The overlay's own snapshot goes stale on every scene load - PlayMakerFSM instances from the
         // previous scene are destroyed and need re-collecting. Uses UnityEngine.SceneManagement.SceneManager.GetActiveScene().name
@@ -434,7 +452,7 @@ internal class FsmMasterDriver : MonoBehaviour
 
         string sceneName = FsmSceneNaming.GetSafeSceneName(() => UnityEngine.SceneManagement.SceneManager.GetActiveScene().name, _log);
         PlayMakerFSM[] fsms = FindAllPlayMakerFsms();
-        Dictionary<string, List<PlayMakerFSM>> groups = ApplyPersistedEditsForScene(sceneName, fsms);
+        Dictionary<string, List<PlayMakerFSM>> groups = ApplyPersistedEdits(fsms, sceneName);
         _graphOverlay.RefreshSnapshot(sceneName, fsms);
         _tabManager.RebindAfterRefresh(groups);
 
@@ -472,7 +490,7 @@ internal class FsmMasterDriver : MonoBehaviour
     // player has never looked at would be surprising. Returns the FsmKey groups it computed, so the
     // caller can feed the same grouping straight into FsmTabManager.RebindAfterRefresh instead of that
     // method re-deriving keys from scratch with a second regex-driven walk over every live FSM.
-    private Dictionary<string, List<PlayMakerFSM>> ApplyPersistedEditsForScene(string sceneName, PlayMakerFSM[] components)
+    private Dictionary<string, List<PlayMakerFSM>> ApplyPersistedEdits(PlayMakerFSM[] components, string sceneName)
     {
         if (EditManager == null || _tabManager == null)
         {
@@ -499,7 +517,7 @@ internal class FsmMasterDriver : MonoBehaviour
             }
         }
 
-        foreach (FsmEditSet editSet in FsmSaveDataStore.LoadLastChosenForScene(sceneName, openFsmKeysPresent))
+        foreach (FsmEditSet editSet in FsmSaveDataStore.LoadLastChosen(openFsmKeysPresent, sceneName))
         {
             EditManager.ApplyEditSet(editSet);
         }
@@ -507,7 +525,7 @@ internal class FsmMasterDriver : MonoBehaviour
         return groups;
     }
 
-    // Same "Auto-Load Last Configuration" reapplication ApplyPersistedEditsForScene does above, but for
+    // Same "Auto-Load Last Configuration" reapplication ApplyPersistedEdits does above, but for
     // one FsmKey that just went live outside of a scene load (OnFsmEnable) - that method's own scan only
     // ever runs at Awake/OnSceneLoaded, so a clone or pooled reactivation that appears mid-scene (this
     // feature's whole reason for existing - see OnFsmEnable's own comment in FsmActivationPatches.cs)
@@ -536,7 +554,7 @@ internal class FsmMasterDriver : MonoBehaviour
         }
 
         string sceneName = FsmSceneNaming.GetSafeSceneName(() => UnityEngine.SceneManagement.SceneManager.GetActiveScene().name, _log);
-        foreach (FsmEditSet editSet in FsmSaveDataStore.LoadLastChosenForScene(sceneName, new List<string> { fsmKey }))
+        foreach (FsmEditSet editSet in FsmSaveDataStore.LoadLastChosen(new List<string> { fsmKey }, sceneName))
         {
             EditManager.ApplyEditSet(editSet);
         }

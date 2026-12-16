@@ -16,6 +16,22 @@ public class FsmMasterGlobalSettings : IModSettings
         set => SetBool(value);
     }
 
+    // The graph's own visual state - where each state's node sits and what color it is drawn in - saved and
+    // reloaded per FSM, separately from the edit presets above because none of it changes what an FSM does.
+    // Both default on, unlike AutoLoadLastConfiguration: reapplying an edit silently changes how the game
+    // behaves, while restoring a graph arrangement cannot.
+    public bool AutoSaveGraphLayout
+    {
+        get => GetBool(true);
+        set => SetBool(value);
+    }
+
+    public bool AutoLoadGraphLayout
+    {
+        get => GetBool(true);
+        set => SetBool(value);
+    }
+
     public bool FirstRunComplete
     {
         get => GetBool(false);

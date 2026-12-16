@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: EUPL-1.2
+using System;
 using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.UI;
@@ -46,11 +47,14 @@ internal sealed class FsmPreferencesDialog : CanvasPanel
 
     private readonly IFsmGraphPerformanceConfig _performance;
     private readonly IFsmConfigValue<bool> _autoLoadConfig;
+    private readonly FsmLayoutSaveConfig _layoutSaveConfig;
     private readonly CanvasButton _anchorButton;
     private readonly CanvasButton _lineStyleButton;
     private readonly CanvasButton _boxStyleButton;
     private readonly CanvasToggleDot _diagnosticsDot;
     private readonly CanvasToggleDot _autoLoadLastEditsDot;
+    private readonly CanvasToggleDot _autoSaveLayoutDot;
+    private readonly CanvasToggleDot _autoLoadLayoutDot;
     private readonly UICommon _ui;
     private readonly List<IFsmHotkey> _hotkeys;
     private readonly List<CanvasButton> _hotkeyButtons = new List<CanvasButton>();
@@ -59,11 +63,12 @@ internal sealed class FsmPreferencesDialog : CanvasPanel
     // the mod-wide "a binding is being listened for" flag lives there rather than here.
     private int _capturingIndex = -1;
 
-    public FsmPreferencesDialog(UICommon ui, IFsmGraphPerformanceConfig performance, IFsmConfigValue<bool> autoLoadConfig, List<IFsmHotkey> hotkeys, CanvasButton anchorButton) : base("PreferencesDialog")
+    public FsmPreferencesDialog(UICommon ui, IFsmGraphPerformanceConfig performance, IFsmConfigValue<bool> autoLoadConfig, FsmLayoutSaveConfig layoutSaveConfig, List<IFsmHotkey> hotkeys, CanvasButton anchorButton) : base("PreferencesDialog")
     {
         _ui = ui;
         _performance = performance;
         _autoLoadConfig = autoLoadConfig;
+        _layoutSaveConfig = layoutSaveConfig;
         _hotkeys = hotkeys;
         _anchorButton = anchorButton;
         ActiveSelf = false;
@@ -95,56 +100,27 @@ internal sealed class FsmPreferencesDialog : CanvasPanel
             SyncValues();
         };
 
-        // Diagnostics is a plain on/off, laid out dot-then-label the same way Auto Load Last Edits is
-        // below rather than through AddSettingRow's label/value columns, so the two checkable rows in
-        // this dialog share one look instead of Diagnostics reading as a value picker next to it.
+        // Everything below is a plain on/off, laid out dot-then-label rather than through AddSettingRow's
+        // label/value columns: the labels are too long to fit its fixed LabelWidth without wrapping onto a
+        // second line, and the checkable rows share one look this way instead of reading as value pickers.
         rowY += RowHeight + RowGap;
-        CanvasButton diagnosticsRow = Add(new CanvasButton("DiagnosticsRow", ui));
-        diagnosticsRow.Text.Text = "";
-        diagnosticsRow.NormalTint = Color.clear;
-        diagnosticsRow.Tint = Color.clear;
-        diagnosticsRow.RemoveBorder();
-        diagnosticsRow.LocalPosition = new Vector2(Padding, rowY);
-        diagnosticsRow.Size = new Vector2(Width - Padding * 2f, RowHeight);
-        diagnosticsRow.OnClicked += ToggleDiagnostics;
-
-        CanvasText diagnosticsLabel = Add(new CanvasText("DiagnosticsLabel", ui) { Text = "Diagnostics" });
-        diagnosticsLabel.Alignment = TextAnchor.MiddleLeft;
-        diagnosticsLabel.Overflow = HorizontalWrapMode.Overflow;
-        diagnosticsLabel.LocalPosition = new Vector2(Padding + DotSize + 6f, rowY);
-        diagnosticsLabel.Size = new Vector2(Width - Padding * 2f - DotSize - 6f, RowHeight);
-
-        _diagnosticsDot = Add(new CanvasToggleDot("DiagnosticsDot", ui));
-        _diagnosticsDot.LocalPosition = new Vector2(Padding, rowY + (RowHeight - DotSize) / 2f);
-        _diagnosticsDot.Size = new Vector2(DotSize, DotSize);
-        _diagnosticsDot.OnClicked += ToggleDiagnostics;
+        _diagnosticsDot = AddCheckRow(ui, "Diagnostics", rowY, ToggleDiagnostics);
 
         // Auto Load Last Edits is a global toggle, not tied to any one tab's FSM (the old "Auto Load
         // Config" row, formerly its own checkable row on the Settings menu). Default-on per
-        // autoLoadConfig's own default - see each loader's settings wiring. Laid out dot-then-label
-        // rather than through AddSettingRow's label/value columns: the label text is too long to fit
-        // AddSettingRow's fixed LabelWidth without wrapping onto a second line and colliding with
-        // whatever's laid out below it.
+        // autoLoadConfig's own default - see each loader's settings wiring.
         rowY += RowHeight + RowGap;
-        CanvasButton autoLoadRow = Add(new CanvasButton("AutoLoadLastEditsRow", ui));
-        autoLoadRow.Text.Text = "";
-        autoLoadRow.NormalTint = Color.clear;
-        autoLoadRow.Tint = Color.clear;
-        autoLoadRow.RemoveBorder();
-        autoLoadRow.LocalPosition = new Vector2(Padding, rowY);
-        autoLoadRow.Size = new Vector2(Width - Padding * 2f, RowHeight);
-        autoLoadRow.OnClicked += ToggleAutoLoadLastEdits;
+        _autoLoadLastEditsDot = AddCheckRow(ui, "Auto Load Last Edits", rowY, ToggleAutoLoadLastEdits);
 
-        CanvasText autoLoadLabel = Add(new CanvasText("AutoLoadLastEditsLabel", ui) { Text = "Auto Load Last Edits" });
-        autoLoadLabel.Alignment = TextAnchor.MiddleLeft;
-        autoLoadLabel.Overflow = HorizontalWrapMode.Overflow;
-        autoLoadLabel.LocalPosition = new Vector2(Padding + DotSize + 6f, rowY);
-        autoLoadLabel.Size = new Vector2(Width - Padding * 2f - DotSize - 6f, RowHeight);
+        // The graph layout's own pair, kept next to the edit toggle above but deliberately separate from it:
+        // a layout is not an edit (see FsmLayoutSet), it is global to the FsmKey rather than pinned to a
+        // scene or a named save, and both halves default on - arranging a big FSM's graph is how it gets
+        // read, and nothing about it can change what the FSM does.
+        rowY += RowHeight + RowGap;
+        _autoSaveLayoutDot = AddCheckRow(ui, "Auto Save Layout", rowY, ToggleAutoSaveLayout);
 
-        _autoLoadLastEditsDot = Add(new CanvasToggleDot("AutoLoadLastEditsDot", ui));
-        _autoLoadLastEditsDot.LocalPosition = new Vector2(Padding, rowY + (RowHeight - DotSize) / 2f);
-        _autoLoadLastEditsDot.Size = new Vector2(DotSize, DotSize);
-        _autoLoadLastEditsDot.OnClicked += ToggleAutoLoadLastEdits;
+        rowY += RowHeight + RowGap;
+        _autoLoadLayoutDot = AddCheckRow(ui, "Auto Load Layout", rowY, ToggleAutoLoadLayout);
 
         rowY += RowHeight + RowGap;
         rowY = AddKeybindSection(ui, rowY);
@@ -236,6 +212,35 @@ internal sealed class FsmPreferencesDialog : CanvasPanel
         return valueButton;
     }
 
+    // One "(o) Label" row: a full-width transparent button covering the whole line, the check dot, and the
+    // label beside it, with the dot and the row both raising the same toggle. Returns the dot so the caller
+    // keeps only the thing it has to sync (see SyncValues).
+    private CanvasToggleDot AddCheckRow(UICommon ui, string label, float y, Action onToggled)
+    {
+        string nodeName = label.Replace(" ", "");
+
+        CanvasButton row = Add(new CanvasButton($"{nodeName}Row", ui));
+        row.Text.Text = "";
+        row.NormalTint = Color.clear;
+        row.Tint = Color.clear;
+        row.RemoveBorder();
+        row.LocalPosition = new Vector2(Padding, y);
+        row.Size = new Vector2(Width - Padding * 2f, RowHeight);
+        row.OnClicked += () => onToggled();
+
+        CanvasText labelText = Add(new CanvasText($"{nodeName}Label", ui) { Text = label });
+        labelText.Alignment = TextAnchor.MiddleLeft;
+        labelText.Overflow = HorizontalWrapMode.Overflow;
+        labelText.LocalPosition = new Vector2(Padding + DotSize + 6f, y);
+        labelText.Size = new Vector2(Width - Padding * 2f - DotSize - 6f, RowHeight);
+
+        CanvasToggleDot dot = Add(new CanvasToggleDot($"{nodeName}Dot", ui));
+        dot.LocalPosition = new Vector2(Padding, y + (RowHeight - DotSize) / 2f);
+        dot.Size = new Vector2(DotSize, DotSize);
+        dot.OnClicked += () => onToggled();
+        return dot;
+    }
+
     private void ToggleDiagnostics()
     {
         _performance.DiagnosticsEnabled.Value = !_performance.DiagnosticsEnabled.Value;
@@ -245,6 +250,18 @@ internal sealed class FsmPreferencesDialog : CanvasPanel
     private void ToggleAutoLoadLastEdits()
     {
         _autoLoadConfig.Value = !_autoLoadConfig.Value;
+        SyncValues();
+    }
+
+    private void ToggleAutoSaveLayout()
+    {
+        _layoutSaveConfig.AutoSave.Value = !_layoutSaveConfig.AutoSave.Value;
+        SyncValues();
+    }
+
+    private void ToggleAutoLoadLayout()
+    {
+        _layoutSaveConfig.AutoLoad.Value = !_layoutSaveConfig.AutoLoad.Value;
         SyncValues();
     }
 
@@ -361,6 +378,8 @@ internal sealed class FsmPreferencesDialog : CanvasPanel
         _boxStyleButton.Text.Text = _performance.BoxStyle.Value.ToString();
         _diagnosticsDot.On = _performance.DiagnosticsEnabled.Value;
         _autoLoadLastEditsDot.On = _autoLoadConfig.Value;
+        _autoSaveLayoutDot.On = _layoutSaveConfig.AutoSave.Value;
+        _autoLoadLayoutDot.On = _layoutSaveConfig.AutoLoad.Value;
 
         for (int i = 0; i < _hotkeyButtons.Count; i++)
         {

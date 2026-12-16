@@ -38,6 +38,14 @@ internal sealed class FsmTabState
     public float Zoom = 1f;
     public string? SelectedStateName;
 
+    // Every state selected on this tab, the one SelectedStateName names included - a group gathered by
+    // modifier-clicking nodes or dragging a marquee over them (see FsmGraphOverlay.HandleMarqueeSelect),
+    // and moved/disabled/deleted as one. SelectedStateName stays the group's *primary*: the state the side
+    // panel shows and the one whose outgoing transitions get the selection outline, both of which describe
+    // exactly one state. Held by reference by the overlay for the duration of a DrawGraph call, like
+    // VisitedSearchMatches below, so unlike the scalar fields above it needs no write-back step.
+    public readonly HashSet<string> SelectedStateNames = new();
+
     // Set by the graph overlay when a transition click resolves to a specific action (see
     // FsmGraphOverlay's transition hit-testing) - consumed and cleared by FsmMasterPlugin.Update once it's
     // called FsmActiveStatePanel.ScrollToAction, the same one-shot "request" shape SelectedStateName's own

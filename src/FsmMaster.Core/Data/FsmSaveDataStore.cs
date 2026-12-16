@@ -8,13 +8,13 @@ using UnityEngine;
 
 namespace FsmMaster;
 
-// Scene-name lookup used everywhere a save/load path gets built from a live scene. Mod-added/custom
+// Scene-name lookup used everywhere the mod labels something by the scene it came from. Mod-added/custom
 // scenes (a randomizer's generated room, a debug/test scene assembled at runtime) have been seen to not
 // follow the standard level-scene naming this mod otherwise assumes, and - unlike the already-handled
 // null case (Scene.name queried before the initial scene finishes loading, see FsmMasterPlugin.Awake) -
 // aren't guaranteed to even return cleanly when queried. Routes every caller through one place so an
 // errored lookup consistently falls back to the literal "unknown" scene name rather than each call site
-// guessing its own fallback (or, worse, letting the exception propagate out of a save/load button click).
+// guessing its own fallback (or, worse, letting the exception propagate out of a UI button click).
 internal static class FsmSceneNaming
 {
     internal const string UnknownSceneName = "unknown";
@@ -33,9 +33,9 @@ internal static class FsmSceneNaming
     }
 }
 
-// Persists FSM edits as JSON, one file per (scene, FsmKey, save name) triple under a per-scene, per-FsmKey
-// subfolder - so a single FsmKey can hold several independently named configurations (e.g. "aggressive" vs
-// "passive" variants of the same enemy FSM) rather than exactly one save overwriting itself every time. Uses
+// Persists FSM edits as JSON, one file per (FsmKey, save name) pair under a per-FsmKey subfolder - so a
+// single FsmKey can hold several independently named configurations (e.g. "aggressive" vs "passive"
+// variants of the same enemy FSM) rather than exactly one save overwriting itself every time. Uses
 // UnityEngine.JsonUtility rather than a third-party JSON library, since JsonUtility ships inside
 // UnityEngine.Modules (already a dependency here) and needs nothing new added to the mod's dependency list.
 // Storage is rooted under Application.persistentDataPath rather than the BepInEx config folder, so a
@@ -58,7 +58,10 @@ internal static class FsmSaveDataStore
     // before the initial scene finishes loading - see FsmMasterPlugin.Awake) - treated the same as
     // empty rather than thrown on, since every caller here is building a folder/file name, not
     // validating user input.
-    private static string SanitizeForFileName(string value)
+    // Internal rather than private so FsmLayoutStore builds its own file names the same way - both write
+    // under DataDirectory, and a key that had to be sanitized for one has to be sanitized identically for
+    // the other or the two would disagree about which file belongs to which FSM.
+    internal static string SanitizeForFileName(string value)
     {
         if (string.IsNullOrEmpty(value))
         {
@@ -73,19 +76,21 @@ internal static class FsmSaveDataStore
         return value;
     }
 
-    private static string GetSceneDirectory(string sceneName) =>
-        Path.Combine(DataDirectory, SanitizeForFileName(sceneName));
-
-    private static string GetFsmDirectory(string sceneName, string fsmKey) =>
-        Path.Combine(GetSceneDirectory(sceneName), SanitizeForFileName(fsmKey));
-
-    public static string GetFilePath(string sceneName, string fsmKey, string saveName) =>
-        Path.Combine(GetFsmDirectory(sceneName, fsmKey), $"{SanitizeForFileName(saveName)}.json");
-
-    // Loads one named save from disk, or null if no such (scene, fsmKey, saveName) file exists.
-    public static FsmEditSet? Load(string sceneName, string fsmKey, string saveName)
+    // The one place a stored path starts from, so the one-time lift out of the old scene-foldered layout
+    // hangs off it rather than off each entry point separately.
+    private static string GetFsmDirectory(string fsmKey)
     {
-        string filePath = GetFilePath(sceneName, fsmKey, saveName);
+        MigrateSceneFolders();
+        return Path.Combine(DataDirectory, SanitizeForFileName(fsmKey));
+    }
+
+    public static string GetFilePath(string fsmKey, string saveName) =>
+        Path.Combine(GetFsmDirectory(fsmKey), $"{SanitizeForFileName(saveName)}.json");
+
+    // Loads one named save from disk, or null if no such (fsmKey, saveName) file exists.
+    public static FsmEditSet? Load(string fsmKey, string saveName)
+    {
+        string filePath = GetFilePath(fsmKey, saveName);
         if (!File.Exists(filePath))
         {
             return null;
@@ -94,13 +99,108 @@ internal static class FsmSaveDataStore
         return FromWire(JsonUtility.FromJson<FsmEditSetWire>(File.ReadAllText(filePath)));
     }
 
-    // Every save name that exists for one FsmKey in a scene, discovered by listing that FsmKey's own
-    // subfolder rather than a separate manifest - this is what populates the Load dialog's row list.
-    // Sorted case-insensitively so the list order doesn't depend on filesystem enumeration order.
-    public static List<string> ListSaveNames(string sceneName, string fsmKey)
+    // ---- One-time lift out of the old scene-foldered layout ----
+    // Saves used to live under DataDirectory/<scene>/<fsmKey>/<name>.json. An FsmKey names an object and
+    // an FSM on it, never a room (see FsmIdentity.GetFsmKey), so that extra level split one FSM's presets
+    // across every room it had ever been saved in and made none of them reachable from any of the others -
+    // which is exactly what a preset for a recurring enemy wants to be. Old files are moved up into the
+    // flat layout rather than left orphaned; where two rooms both hold a save of the same name for the
+    // same key they really are two different configurations, so the losing one keeps its room name as a
+    // suffix instead of being overwritten.
+    //
+    // Nothing here deletes a file it hasn't already copied, so a failure part-way leaves whatever is left
+    // exactly where it was and the next call picks up from there.
+    private static bool _migrated;
+
+    private static void MigrateSceneFolders()
+    {
+        if (_migrated)
+        {
+            return;
+        }
+
+        _migrated = true;
+        if (!Directory.Exists(DataDirectory))
+        {
+            return;
+        }
+
+        try
+        {
+            foreach (string sceneDirectory in Directory.GetDirectories(DataDirectory))
+            {
+                // An old scene folder holds FsmKey folders and no saves of its own; a current FsmKey
+                // folder holds saves and no folders. Everything else this mod writes under
+                // DataDirectory (its config files, the diagnostics CSV) is a file, not a directory -
+                // except the layout folder, which is named out explicitly rather than left to be told
+                // apart by its contents (an empty one would otherwise read as an old scene folder).
+                if (Directory.GetFiles(sceneDirectory, "*.json").Length > 0
+                    || string.Equals(Path.GetFileName(sceneDirectory), FsmLayoutStore.LayoutFolderName, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                string sceneName = SanitizeForFileName(Path.GetFileName(sceneDirectory));
+                foreach (string fsmDirectory in Directory.GetDirectories(sceneDirectory))
+                {
+                    MigrateFsmFolder(fsmDirectory, sceneName);
+                }
+
+                if (Directory.GetFileSystemEntries(sceneDirectory).Length == 0)
+                {
+                    Directory.Delete(sceneDirectory);
+                }
+            }
+        }
+        catch (Exception)
+        {
+            // A save/load button click must not turn into an unhandled exception over presets from an
+            // older layout; whatever hasn't moved yet is still readable in place once the cause (a
+            // read-only file, a folder held open) is gone, since the next process start retries.
+        }
+    }
+
+    private static void MigrateFsmFolder(string fsmDirectory, string sceneName)
+    {
+        // The folder name was already sanitized when it was written, so it is reused as-is rather than
+        // put through SanitizeForFileName a second time (which would be lossy for a key whose own
+        // characters had been replaced).
+        string targetDirectory = Path.Combine(DataDirectory, Path.GetFileName(fsmDirectory));
+        if (!Directory.Exists(targetDirectory))
+        {
+            Directory.CreateDirectory(targetDirectory);
+        }
+
+        foreach (string filePath in Directory.GetFiles(fsmDirectory, "*.json"))
+        {
+            string targetPath = Path.Combine(targetDirectory, Path.GetFileName(filePath));
+            if (File.Exists(targetPath))
+            {
+                targetPath = Path.Combine(targetDirectory, $"{Path.GetFileNameWithoutExtension(filePath)} ({sceneName}).json");
+                if (File.Exists(targetPath))
+                {
+                    // Both names are taken already - leave this one where it is rather than inventing a
+                    // third spelling for it. It stays readable on disk, which is all that's promised.
+                    continue;
+                }
+            }
+
+            File.Move(filePath, targetPath);
+        }
+
+        if (Directory.GetFileSystemEntries(fsmDirectory).Length == 0)
+        {
+            Directory.Delete(fsmDirectory);
+        }
+    }
+
+    // Every save name that exists for one FsmKey, discovered by listing that FsmKey's own subfolder rather
+    // than a separate manifest - this is what populates the Load dialog's row list. Sorted
+    // case-insensitively so the list order doesn't depend on filesystem enumeration order.
+    public static List<string> ListSaveNames(string fsmKey)
     {
         var result = new List<string>();
-        string fsmDirectory = GetFsmDirectory(sceneName, fsmKey);
+        string fsmDirectory = GetFsmDirectory(fsmKey);
         if (!Directory.Exists(fsmDirectory))
         {
             return result;
@@ -116,23 +216,28 @@ internal static class FsmSaveDataStore
     }
 
     // Returns the JSON text that was written, so a caller can log/inspect exactly what got persisted.
-    public static string Save(string sceneName, string saveName, FsmEditSet edits)
+    // pinnedSceneName is the scene this save should be restricted to on auto-load, or "" for none - see
+    // FsmEditSet.SceneName.
+    public static string Save(string saveName, FsmEditSet edits, string pinnedSceneName)
     {
-        string fsmDirectory = GetFsmDirectory(sceneName, edits.FsmKey);
+        string fsmDirectory = GetFsmDirectory(edits.FsmKey);
         if (!Directory.Exists(fsmDirectory))
         {
             Directory.CreateDirectory(fsmDirectory);
         }
 
-        string json = ToJson(edits);
-        File.WriteAllText(GetFilePath(sceneName, edits.FsmKey, saveName), json);
+        string json = JsonUtility.ToJson(ToWire(edits, pinnedSceneName), prettyPrint: true);
+        File.WriteAllText(GetFilePath(edits.FsmKey, saveName), json);
         return json;
     }
 
     // Same wire shape Save() writes to disk, without touching the filesystem - the Export Edit Set
     // dialog's "Copy Edit Set To JSON" button (see FsmRightPanel.CopyActiveEditsToClipboard), which puts
     // this directly on the clipboard instead of under a named save slot.
-    public static string ToJson(FsmEditSet edits) => JsonUtility.ToJson(ToWire(edits), prettyPrint: true);
+    // pinnedSceneName overrides what the set itself records, the same way Save's does - the Export dialog's
+    // Global switch has to mean the same thing whether the set is going to a file or to the clipboard.
+    public static string ToJson(FsmEditSet edits, string? pinnedSceneName = null) =>
+        JsonUtility.ToJson(ToWire(edits, pinnedSceneName), prettyPrint: true);
 
     // The other direction of ToJson above - the Import Edit Set dialog's "Paste Edit Set From Clipboard"
     // button (see FsmRightPanel.ConfirmPaste). Returns null on anything JsonUtility can't parse into the
@@ -152,75 +257,75 @@ internal static class FsmSaveDataStore
         }
     }
 
-    // Deletes every named save for one FsmKey in a scene, plus its remembered last-chosen entry (used by
-    // FsmMasterPlugin.ResetFsm) - so the next time this scene loads, this FsmKey comes up unmodified
-    // instead of having any of its saved configurations reapplied to it.
-    public static void ClearAllSavesForFsm(string sceneName, string fsmKey)
+    // Deletes every named save for one FsmKey, plus its remembered last-chosen entry (used by
+    // FsmMasterPlugin.ResetFsm) - so the next time this FSM turns up, it comes up unmodified instead of
+    // having any of its saved configurations reapplied to it.
+    public static void ClearAllSavesForFsm(string fsmKey)
     {
-        string fsmDirectory = GetFsmDirectory(sceneName, fsmKey);
+        string fsmDirectory = GetFsmDirectory(fsmKey);
         if (Directory.Exists(fsmDirectory))
         {
             Directory.Delete(fsmDirectory, recursive: true);
         }
 
-        if (LastChosenByScene.TryGetValue(sceneName, out Dictionary<string, string>? manifest))
-        {
-            manifest.Remove(fsmKey);
-        }
+        LastChosenByFsmKey.Remove(fsmKey);
     }
 
-    // Every FsmEditSet this scene should auto-reapply on load - one per fsmKey in fsmKeysPresent that has
-    // a remembered last-chosen save name (see SetLastChosenSaveName), skipping any fsmKey with no such
-    // choice recorded rather than guessing which of its (possibly several) named saves to use.
-    public static List<FsmEditSet> LoadLastChosenForScene(string sceneName, IEnumerable<string> fsmKeysPresent)
+    // Every FsmEditSet that should auto-reapply for the FSMs a scan just found - one per fsmKey in
+    // fsmKeysPresent that has a remembered last-chosen save name (see SetLastChosenSaveName), skipping any
+    // fsmKey with no such choice recorded rather than guessing which of its (possibly several) named saves
+    // to use.
+    //
+    // A save that names a scene is additionally skipped anywhere but that scene (see FsmEditSet.SceneName).
+    // Only auto-load applies that rule: loading a save by hand from the Import dialog is the user asking
+    // for this exact set here, whatever room they happen to be standing in.
+    public static List<FsmEditSet> LoadLastChosen(IEnumerable<string> fsmKeysPresent, string currentSceneName)
     {
         var result = new List<FsmEditSet>();
 
         // fsmKeysPresent is already filtered to open tabs whose FsmKey is actually live in the scene
-        // that just loaded (see FsmMasterPlugin.ApplyPersistedEditsForScene) - most scene loads have
+        // that just loaded (see FsmMasterPlugin.ApplyPersistedEdits) - most scene loads have
         // none, and this in-memory lookup is essentially free in that case.
         List<string> keys = fsmKeysPresent is List<string> list ? list : fsmKeysPresent.ToList();
-        if (keys.Count == 0 || !LastChosenByScene.TryGetValue(sceneName, out Dictionary<string, string>? manifest))
+        if (keys.Count == 0 || LastChosenByFsmKey.Count == 0)
         {
             return result;
         }
 
         foreach (string fsmKey in keys)
         {
-            if (!manifest.TryGetValue(fsmKey, out string? saveName))
+            if (!LastChosenByFsmKey.TryGetValue(fsmKey, out string? saveName))
             {
                 continue;
             }
 
-            FsmEditSet? editSet = Load(sceneName, fsmKey, saveName);
-            if (editSet != null)
+            FsmEditSet? editSet = Load(fsmKey, saveName);
+            if (editSet == null || IsPinnedElsewhere(editSet, currentSceneName))
             {
-                result.Add(editSet);
+                continue;
             }
+
+            result.Add(editSet);
         }
 
         return result;
     }
 
-    public static string? GetLastChosenSaveName(string sceneName, string fsmKey) =>
-        LastChosenByScene.TryGetValue(sceneName, out Dictionary<string, string>? manifest)
-        && manifest.TryGetValue(fsmKey, out string? saveName)
-            ? saveName
-            : null;
+    // A set with no scene recorded is pinned to nothing and applies everywhere - which is every save
+    // written before pinning existed, and every one the user didn't tick the Export dialog's box for.
+    // Compared ordinally: both sides come from Scene.name (see FsmSceneNaming), which is an identifier
+    // rather than display text.
+    private static bool IsPinnedElsewhere(FsmEditSet editSet, string currentSceneName) =>
+        editSet.SceneName.Length > 0 && !string.Equals(editSet.SceneName, currentSceneName, StringComparison.Ordinal);
+
+    public static string? GetLastChosenSaveName(string fsmKey) =>
+        LastChosenByFsmKey.TryGetValue(fsmKey, out string? saveName) ? saveName : null;
 
     // Recorded whenever the user explicitly saves or loads a named configuration for this FsmKey (see
     // FsmRightPanel's save/load dialog handlers) - the next save/load supersedes whatever was chosen
-    // before, and this is what LoadLastChosenForScene reapplies on the next scene load.
-    public static void SetLastChosenSaveName(string sceneName, string fsmKey, string saveName)
-    {
-        if (!LastChosenByScene.TryGetValue(sceneName, out Dictionary<string, string>? manifest))
-        {
-            manifest = new Dictionary<string, string>();
-            LastChosenByScene[sceneName] = manifest;
-        }
-
-        manifest[fsmKey] = saveName;
-    }
+    // before, and this is what LoadLastChosen reapplies on the next scene load.
+    public static void SetLastChosenSaveName(string fsmKey, string saveName) =>
+        LastChosenByFsmKey[fsmKey] = saveName;
 
     // ---- Last-chosen-save-per-FsmKey manifest ----
     // Kept in memory only, not written to disk - a "last chosen" configuration should auto-reapply across
@@ -228,7 +333,7 @@ internal static class FsmSaveDataStore
     // is launched. Resets naturally on process exit; a fresh Dictionary here on plugin load (Awake) would
     // be redundant since ScriptEngine reloads re-execute this static initializer along with the rest of
     // the assembly.
-    private static readonly Dictionary<string, Dictionary<string, string>> LastChosenByScene = new();
+    private static readonly Dictionary<string, string> LastChosenByFsmKey = new();
 
     // ---- In-memory serialization ----
     // No file I/O - lets a caller snapshot/restore a set of edits as a single string it stores
@@ -274,14 +379,21 @@ internal static class FsmSaveDataStore
 
     // ---- Wire format conversion ----
 
-    private const string PairSeparator = "; ";
-    private const string KeyValueSeparator = "=";
+    // Internal, like JoinPairs/SplitPairs below, so FsmLayoutStore writes the same self-labeled entry
+    // format rather than inventing a second one for the same kind of data.
+    internal const string PairSeparator = "; ";
+    internal const string KeyValueSeparator = "=";
     private const string PatternSeparator = ", ";
 
     [Serializable]
     private sealed class FsmEditSetWire
     {
         public string FsmKey = "";
+
+        // Blank on a file written before saves stopped being foldered by scene, and on any save the user
+        // didn't pin to one - JsonUtility gives back the field's own "" default for a missing string, so
+        // an old file reads as unpinned with no version check needed. See FsmEditSet.SceneName.
+        public string SceneName = "";
         public List<string> VariableAdditions = new();
         public List<string> VariableOverrides = new();
         public List<string> ActionFieldOverrides = new();
@@ -292,6 +404,7 @@ internal static class FsmSaveDataStore
         public List<string> DisabledStates = new();
         public List<string> StateAdditions = new();
         public List<string> StatePositions = new();
+        public List<string> StateColors = new();
         public List<string> TransitionRetargets = new();
         public List<string> StateTransitionAdditions = new();
         public List<string> EventAdditions = new();
@@ -302,7 +415,7 @@ internal static class FsmSaveDataStore
     // keysAndValues alternates key, value, key, value, ... e.g. JoinPairs("state", "Camp Idle", "field",
     // "MinReactDelay") -> "state=Camp Idle; field=MinReactDelay". Self-labeled so the file is directly
     // readable and each entry is independent of field order.
-    private static string JoinPairs(params string[] keysAndValues)
+    internal static string JoinPairs(params string[] keysAndValues)
     {
         var parts = new List<string>(keysAndValues.Length / 2);
         for (int i = 0; i + 1 < keysAndValues.Length; i += 2)
@@ -313,7 +426,7 @@ internal static class FsmSaveDataStore
         return string.Join(PairSeparator, parts.ToArray());
     }
 
-    private static Dictionary<string, string> SplitPairs(string joined)
+    internal static Dictionary<string, string> SplitPairs(string joined)
     {
         var result = new Dictionary<string, string>();
         foreach (string part in joined.Split(new[] { PairSeparator }, StringSplitOptions.None))
@@ -328,9 +441,12 @@ internal static class FsmSaveDataStore
         return result;
     }
 
-    private static FsmEditSetWire ToWire(FsmEditSet edits)
+    // sceneNameOverride is how Save stamps the pin the user chose in the Export dialog without writing it
+    // onto the live edit set it was handed - GetActiveEditSet returns the manager's own instance, and a
+    // save is not supposed to change what is currently in effect.
+    private static FsmEditSetWire ToWire(FsmEditSet edits, string? sceneNameOverride = null)
     {
-        var wire = new FsmEditSetWire { FsmKey = edits.FsmKey };
+        var wire = new FsmEditSetWire { FsmKey = edits.FsmKey, SceneName = sceneNameOverride ?? edits.SceneName };
 
         foreach (VariableAddition addition in edits.VariableAdditions)
         {
@@ -419,6 +535,13 @@ internal static class FsmSaveDataStore
                 "y", p.Y.ToString("R", CultureInfo.InvariantCulture)));
         }
 
+        foreach (StateColorOverride c in edits.StateColors)
+        {
+            wire.StateColors.Add(JoinPairs(
+                "state", c.StateName,
+                "color", c.ColorIndex.ToString(CultureInfo.InvariantCulture)));
+        }
+
         foreach (TransitionRetarget t in edits.TransitionRetargets)
         {
             wire.TransitionRetargets.Add(JoinPairs(
@@ -470,6 +593,7 @@ internal static class FsmSaveDataStore
         }
 
         edits.FsmKey = wire.FsmKey;
+        edits.SceneName = wire.SceneName;
 
         // Missing list entirely = a file saved before variables could be added; JsonUtility gives back the
         // field's own empty default in that case, so no version check is needed here.
@@ -590,6 +714,18 @@ internal static class FsmSaveDataStore
                 StateName = p["state"],
                 X = float.Parse(p["x"], CultureInfo.InvariantCulture),
                 Y = float.Parse(p["y"], CultureInfo.InvariantCulture),
+            });
+        }
+
+        // Missing list entirely = a file saved before states could be recoloured; JsonUtility gives back the
+        // field's own empty default in that case, so no version check is needed here.
+        foreach (string s in wire.StateColors)
+        {
+            Dictionary<string, string> p = SplitPairs(s);
+            edits.StateColors.Add(new StateColorOverride
+            {
+                StateName = p["state"],
+                ColorIndex = int.Parse(p["color"], CultureInfo.InvariantCulture),
             });
         }
 

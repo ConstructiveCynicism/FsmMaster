@@ -5,12 +5,19 @@ using UnityEngine;
 
 namespace FsmMaster;
 
-// File > "Import Edit Set" popup - the active tab's two ways to bring an edit set into the mod: paste one
-// as JSON off the clipboard (the counterpart to FsmExportDialog's "Copy Edit Set To JSON"), or pick a
-// named save FsmSaveDataStore.ListSaveNames finds for the active tab's FsmKey, anchored below whichever
-// button opened it. The saved-file list is rebuilt fresh every time it's shown rather than kept in sync
-// incrementally, matching FsmOpenDropdown's own "only open briefly" reasoning - the list is small and
-// this isn't a performance-sensitive path.
+// File > "Import" popup - the read side of FsmExportDialog, in the same two groups under the same divider.
+// An edit set arrives either as JSON off the clipboard (the counterpart to "Copy Edit Set To JSON") or from
+// one of the named saves FsmSaveDataStore.ListSaveNames finds for the active tab's FsmKey; a graph layout
+// (see FsmLayoutSet) arrives from the clipboard or from that key's own single stored layout file.
+//
+// The layout rows are buttons rather than a list because there is exactly one stored layout per FsmKey -
+// there is no reason to keep two arrangements of one graph and pick between them the way there is to keep
+// an "aggressive" and a "passive" preset. Loading one applies on top of what's on screen, per state, so a
+// state the incoming layout doesn't mention keeps where it is.
+//
+// The saved-file list is rebuilt fresh every time it's shown rather than kept in sync incrementally,
+// matching FsmOpenDropdown's own "only open briefly" reasoning - the list is small and this isn't a
+// performance-sensitive path.
 internal sealed class FsmImportDialog : CanvasPanel
 {
     private const float Width = 240f;
@@ -23,60 +30,101 @@ internal sealed class FsmImportDialog : CanvasPanel
     private readonly CanvasButton _anchorButton;
     private readonly CanvasText _headerText;
     private readonly CanvasButton _pasteButton;
+    private readonly CanvasButton _pasteLayoutButton;
+    private readonly CanvasButton _loadLayoutButton;
     private readonly CanvasText _rowsHeaderText;
     private readonly CanvasPanel _rowsContainer;
     private readonly List<CanvasNode> _rowNodes = new();
 
-    private string _sceneName = "";
+    // Where the saved-file list starts, and so what RebuildRows adds its own row height to - one value
+    // rather than the same three-term sum repeated in the constructor, in Show and in the Size assignment.
+    private readonly float _rowsTop;
+
     private string _fsmKey = "";
 
-    // sceneName, fsmKey, saveName - raised when the user clicks one of the listed saves.
-    public event Action<string, string, string>? OnSelected;
+    // fsmKey, saveName - raised when the user clicks one of the listed saves.
+    public event Action<string, string>? OnSelected;
 
     // fsmKey - raised by Paste From Clipboard; the handler is responsible for reading and parsing
     // GUIUtility.systemCopyBuffer itself (see FsmRightPanel.ConfirmPaste), same division of labor as
     // FsmExportDialog's OnCopyJson/OnCopyCSharp.
     public event Action<string>? OnPaste;
 
+    // fsmKey - the layout half: from the clipboard, and from this key's own stored layout file.
+    public event Action<string>? OnPasteLayout;
+    public event Action<string>? OnLoadLayout;
+
     public FsmImportDialog(UICommon ui, CanvasButton anchorButton) : base("ImportDialog")
     {
         _ui = ui;
         _anchorButton = anchorButton;
         ActiveSelf = false;
-        Size = new Vector2(Width, HeaderHeight + ButtonHeight + HeaderHeight + RowHeight);
 
         CanvasImage background = Add(new CanvasImage("Background", ui) { IsBackground = true, Tint = ui.DropdownBackground });
         background.AddBorder(ui.PanelBorder);
 
-        _headerText = Add(new CanvasText("Header", ui) { Text = "Import edit set" });
-        _headerText.LocalPosition = new Vector2(6f, 0f);
+        float y = 0f;
+
+        _headerText = Add(new CanvasText("Header", ui) { Text = "Import" });
+        _headerText.LocalPosition = new Vector2(6f, y);
         _headerText.Size = new Vector2(Width - 12f, HeaderHeight);
         _headerText.Alignment = TextAnchor.MiddleLeft;
+        y += HeaderHeight;
 
-        _pasteButton = Add(new CanvasButton("PasteButton", ui));
-        _pasteButton.Text.Text = "Paste Edit Set";
-        _pasteButton.LocalPosition = new Vector2(Padding, HeaderHeight);
-        _pasteButton.Size = new Vector2(Width - Padding * 2f, ButtonHeight);
-        _pasteButton.OnClicked += () => { OnPaste?.Invoke(_fsmKey); Hide(); };
+        _pasteButton = AddButton(ui, "PasteButton", "Paste Edit Set", y, () => Raise(OnPaste));
+        y += ButtonHeight;
+
+        // Everything between here and the saved-file list is the graph layout, which is recorded, loaded and
+        // reset separately from the edits - see FsmLayoutSet.
+        CanvasImage divider = Add(new CanvasImage("LayoutDivider", ui) { Tint = ui.PanelBorder });
+        divider.LocalPosition = new Vector2(Padding, y + Padding * 0.5f);
+        divider.Size = new Vector2(Width - Padding * 2f, 1f);
+        y += Padding;
+
+        _pasteLayoutButton = AddButton(ui, "PasteLayoutButton", "Paste Layout", y, () => Raise(OnPasteLayout));
+        y += ButtonHeight;
+
+        _loadLayoutButton = AddButton(ui, "LoadLayoutButton", "Load Saved Layout", y, () => Raise(OnLoadLayout));
+        y += ButtonHeight + Padding;
 
         _rowsHeaderText = Add(new CanvasText("RowsHeader", ui) { Text = "Saved Files:" });
-        _rowsHeaderText.LocalPosition = new Vector2(6f, HeaderHeight + ButtonHeight);
+        _rowsHeaderText.LocalPosition = new Vector2(6f, y);
         _rowsHeaderText.Size = new Vector2(Width - 12f, HeaderHeight);
         _rowsHeaderText.Alignment = TextAnchor.MiddleLeft;
         _rowsHeaderText.Color = _ui.ReadOnlyColor;
+        y += HeaderHeight;
 
+        _rowsTop = y;
         _rowsContainer = Add(new CanvasPanel("Rows"));
-        _rowsContainer.LocalPosition = new Vector2(0f, HeaderHeight + ButtonHeight + HeaderHeight);
+        _rowsContainer.LocalPosition = new Vector2(0f, _rowsTop);
+
+        Size = new Vector2(Width, _rowsTop + RowHeight);
 
         OnUpdate += CloseOnOutsideClick;
     }
 
-    public void Show(string sceneName, string fsmKey)
+    private CanvasButton AddButton(UICommon ui, string nodeName, string label, float y, Action onClicked)
     {
-        _sceneName = sceneName;
+        CanvasButton button = Add(new CanvasButton(nodeName, ui));
+        button.Text.Text = label;
+        button.LocalPosition = new Vector2(Padding, y);
+        button.Size = new Vector2(Width - Padding * 2f, ButtonHeight);
+        button.OnClicked += () => onClicked();
+        return button;
+    }
+
+    // Read at click time rather than captured, so a handler attached after construction is still reached.
+    private void Raise(Action<string>? handler)
+    {
+        handler?.Invoke(_fsmKey);
+        Hide();
+    }
+
+    public void Show(string fsmKey)
+    {
         _fsmKey = fsmKey;
 
-        RebuildRows(FsmSaveDataStore.ListSaveNames(sceneName, fsmKey));
+        RebuildRows(FsmSaveDataStore.ListSaveNames(fsmKey));
 
         LocalPosition = new Vector2(_anchorButton.LocalPosition.x, _anchorButton.LocalPosition.y + _anchorButton.Size.y + 4f);
         ActiveSelf = true;
@@ -124,12 +172,12 @@ internal sealed class FsmImportDialog : CanvasPanel
             }
         }
 
-        Size = new Vector2(Width, HeaderHeight + ButtonHeight + HeaderHeight + Mathf.Max(RowHeight, _rowNodes.Count * RowHeight));
+        Size = new Vector2(Width, _rowsTop + Mathf.Max(RowHeight, _rowNodes.Count * RowHeight));
     }
 
     private void Select(string saveName)
     {
-        OnSelected?.Invoke(_sceneName, _fsmKey, saveName);
+        OnSelected?.Invoke(_fsmKey, saveName);
         Hide();
     }
 

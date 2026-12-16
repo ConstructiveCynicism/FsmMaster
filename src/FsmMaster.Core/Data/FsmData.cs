@@ -22,6 +22,16 @@ internal sealed class FsmSnapshot
 internal sealed class FsmIdentityInfo
 {
     public PlayMakerFSM Component { get; set; } = null!;
+
+    // Set instead of Component when this entry describes an FSM template asset rather than a component on
+    // an object - see FsmDataCollector.CollectTemplateIdentity. Exactly one of the two is ever set.
+    public FsmTemplate? Template { get; set; }
+
+    // The key this FSM is grouped and addressed by (see FsmIdentity.GetFsmKey), computed once at
+    // collection rather than re-derived per call site: a template has no component to derive one from,
+    // and deriving it runs a regex over the object name every time.
+    public string FsmKey { get; set; } = "";
+
     public string FsmName { get; set; } = "";
     public string GameObjectName { get; set; } = "";
 
@@ -41,6 +51,17 @@ internal sealed class FsmIdentityInfo
 internal sealed class FsmInfo
 {
     public PlayMakerFSM Component { get; set; } = null!;
+
+    // Null for everything placed in a scene; set only when this describes an FSM template asset, which has
+    // no owning component at all (see FsmIdentityInfo.Template). Every editing path keys off Component and
+    // so declines a template the same way it declines a destroyed one - a template is read-only by
+    // construction, since there is no live Fsm for an edit to be written through.
+    public FsmTemplate? Template { get; set; }
+
+    // Same key FsmIdentityInfo carries, and the one every caller should use: a template has no component
+    // to derive one from. See FsmIdentity.GetFsmKey.
+    public string FsmKey { get; set; } = "";
+
     public Fsm Fsm { get; set; } = null!;
     public string FsmName { get; set; } = "";
     public string GameObjectName { get; set; } = "";
@@ -67,6 +88,12 @@ internal sealed class FsmInfo
 internal sealed class FsmStateInfo
 {
     public FsmState State { get; set; } = null!;
+
+    // The component this state's FSM belongs to, or null for a template asset (which has none) - carried
+    // here rather than read back off State.Fsm, whose getter logs an error for every state that hasn't
+    // been initialized. See FsmDataCollector.CollectStateInfo.
+    public PlayMakerFSM? Owner { get; set; }
+
     public string Name { get; set; } = "";
     public List<FsmActionInfo> Actions { get; set; } = new();
     public List<FsmTransitionInfo> Transitions { get; set; } = new();

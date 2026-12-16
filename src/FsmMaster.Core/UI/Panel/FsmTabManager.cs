@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: EUPL-1.2
+using System;
 using System.Collections.Generic;
 using HutongGames.PlayMaker;
 
@@ -10,6 +11,18 @@ namespace FsmMaster;
 internal sealed class FsmTabManager
 {
     private readonly List<FsmTabState> _tabs = new();
+
+    // Raised once per FsmKey the moment a tab for it is about to be built, before anything reads that FSM's
+    // states - which is what each loader points at FsmEditManager.EnsureLayoutLoaded, so a saved graph layout
+    // is already in place when the new tab fits its view to the FSM below. Opening a tab is the first moment
+    // a layout is observable at all, and doing it here rather than per discovered FSM is what keeps it to one
+    // file probe per FSM actually looked at.
+    private readonly Action<string>? _onTabOpening;
+
+    public FsmTabManager(Action<string>? onTabOpening = null)
+    {
+        _onTabOpening = onTabOpening;
+    }
 
     public List<FsmTabState> Tabs => _tabs;
     public int ActiveTabIndex { get; private set; } = -1;
@@ -29,7 +42,7 @@ internal sealed class FsmTabManager
     // for the specific FSM actually being opened, via FsmDataCollector.CollectFsmInfo.
     public FsmTabState OpenOrFocus(FsmIdentityInfo fsm)
     {
-        string fsmKey = FsmIdentity.GetFsmKey(fsm.Component);
+        string fsmKey = fsm.FsmKey;
 
         for (int i = 0; i < _tabs.Count; i++)
         {
@@ -53,7 +66,7 @@ internal sealed class FsmTabManager
     // had active.
     public FsmTabState EnsureOpenReturning(FsmIdentityInfo fsm)
     {
-        string fsmKey = FsmIdentity.GetFsmKey(fsm.Component);
+        string fsmKey = fsm.FsmKey;
         FsmTabState? existing = _tabs.Find(tab => tab.FsmKey == fsmKey);
         if (existing != null)
         {
@@ -78,7 +91,7 @@ internal sealed class FsmTabManager
     {
         foreach (FsmIdentityInfo fsm in fsms)
         {
-            string fsmKey = FsmIdentity.GetFsmKey(fsm.Component);
+            string fsmKey = fsm.FsmKey;
             if (_tabs.Exists(tab => tab.FsmKey == fsmKey))
             {
                 continue;
@@ -95,6 +108,10 @@ internal sealed class FsmTabManager
 
     private FsmTabState AddTab(FsmIdentityInfo fsm, string fsmKey)
     {
+        // Before the collect/fit below, not after: a stored layout moves the nodes this tab's initial
+        // pan/zoom is about to be fitted around.
+        _onTabOpening?.Invoke(fsmKey);
+
         var tab = new FsmTabState
         {
             FsmKey = fsmKey,
@@ -102,7 +119,13 @@ internal sealed class FsmTabManager
             GameObjectNameForLabel = fsm.GameObjectName,
             FsmNameForLabel = fsm.FsmName,
         };
-        (tab.PanWorldCenter, tab.Zoom) = FsmGraphOverlay.FitViewToFsm(FsmDataCollector.CollectFsmInfo(fsm.Component));
+        // A template asset has no component to collect from - its FSM data hangs off the asset itself.
+        // The tab is otherwise identical, and it stays Component-less for its whole life, which is what
+        // makes every editing path decline it (see FsmInfo.Template).
+        FsmInfo info = fsm.Template != null
+            ? FsmDataCollector.CollectTemplateFsmInfo(fsm.Template)
+            : FsmDataCollector.CollectFsmInfo(fsm.Component);
+        (tab.PanWorldCenter, tab.Zoom) = FsmGraphOverlay.FitViewToFsm(info);
 
         _tabs.Add(tab);
         return tab;
@@ -146,7 +169,7 @@ internal sealed class FsmTabManager
     // returns to a scene containing that FsmKey again.
     //
     // Takes the FsmKey groups FsmIdentity.DiscoverFsmGroups already computed for the edit manager
-    // (see FsmMasterPlugin.ApplyPersistedEditsForScene) rather than re-deriving keys itself from the
+    // (see FsmMasterPlugin.ApplyPersistedEdits) rather than re-deriving keys itself from the
     // snapshot - GetFsmKey does a regex match plus string allocation per live FSM, and re-walking
     // every FSM in the room a second time just to rebuild the same key set was pure duplicated cost on
     // every single scene transition.

@@ -49,6 +49,12 @@ internal static class FsmGameObjectPath
     // false to true the first time the object is enabled.
     public const string PreprocessedBucket = "Preprocessed";
 
+    // Where FSM template assets are listed. Not an addressable bucket at all, unlike the ones above: a
+    // template has no GameObject and so no path to resolve, and nothing addresses one. It exists so the
+    // Open dropdown can group them apart from anything that has an object behind it - see
+    // FsmDataCollector.CollectTemplateIdentities.
+    public const string TemplateBucket = "Templates";
+
     private const char SceneSeparator = ':';
     private const char PathSeparator = '/';
     private const char OccurrenceSeparator = '#';

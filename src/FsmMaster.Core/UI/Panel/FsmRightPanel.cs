@@ -38,6 +38,11 @@ internal sealed class FsmRightPanel : CanvasPanel
     private const float CloseAllButtonSizeDesign = 16f;
     private const float CloseAllButtonMargin = 6f;
 
+    // Bottom padding under the menu bar while collapsed (see UpdateCollapsedState) - the same 10f the
+    // active-state panel leaves below itself when expanded, so the panel's lower border doesn't sit
+    // flush against the menu titles.
+    private const float CollapsedBottomMargin = 10f;
+
     private static float TitleBarHeight => UICommon.ScaleHeight(TitleBarHeightDesign);
     private static float ResizeHandleSize => UICommon.ScaleWidth(ResizeHandleSizeDesign);
     private static float MinWidth => UICommon.ScaleWidth(MinPanelWidth);
@@ -55,6 +60,10 @@ internal sealed class FsmRightPanel : CanvasPanel
     // The status line now shares the title row itself (see LayoutMenuBar) rather than reserving a
     // separate row beneath it, so this is just the title bar height plus a small gap.
     private static float ContentTop => TitleBarHeight + 6f;
+
+    // Height the panel shrinks to while no FSM is open - everything below the menu bar is hidden, so
+    // this is the last row of chrome that's still showing plus its own bottom margin.
+    private static float CollapsedHeight => ContentTop + MenuBarHeight + CollapsedBottomMargin;
 
     public FsmTabStripPanel TabStrip { get; }
     public FsmActiveStatePanel ActiveStatePanel { get; }
@@ -98,22 +107,40 @@ internal sealed class FsmRightPanel : CanvasPanel
     private readonly FsmOpenDropdown _openDropdown;
     private readonly FsmExportDialog _exportDialog;
     private readonly FsmImportDialog _importDialog;
+
+    // Null on every loader whose game has no content catalog to browse - the File menu then has no
+    // "Load Prefab" row either, rather than one that opens an empty list.
+    private readonly FsmPrefabBrowserDialog? _prefabBrowser;
     private readonly FsmPreferencesDialog _preferencesDialog;
     private readonly FsmToggleListDialog _panelsDialog;
     private readonly FsmToggleListDialog _docksDialog;
     private readonly CanvasResizeHandle _resizeHandle;
     private readonly IFsmPanelLayoutConfig _layout;
+    private readonly FsmTabManager _tabManager;
 
     private int _lastScreenWidth = -1;
     private int _lastScreenHeight = -1;
     private float _statusHideAtUnscaledTime;
 
-    public FsmRightPanel(UICommon ui, FsmTabManager tabManager, FsmEditManager editManager, FsmVariableTracker tracker, Func<FsmSnapshot?> getSnapshot, IFsmLog logger, IFsmPanelLayoutConfig layout, IFsmGraphPerformanceConfig performance, FsmViewOptions viewOptions, IFsmConfigValue<bool> autoLoadConfig, List<IFsmHotkey> hotkeys, Action onCloseAll)
+    // Collapse state - see UpdateCollapsedState for why these are two flags and not one. _contentVisible
+    // is whether the tab strip and active-state panel are showing at all; _fullHeight is whether the panel
+    // is at its normal height, which an open popup requires even with no content behind it.
+    // _expandedHeight is the height to put back: tracked separately rather than re-read from _layout.Size,
+    // so a resize the user hasn't finished dragging (nothing is persisted until OnResizeDragEnded) still
+    // survives a collapse/expand round trip.
+    private bool _contentVisible = true;
+    private bool _fullHeight = true;
+    private float _expandedHeight;
+
+    // prefabCatalog is optional and defaults to none: only one of the five games ships a content catalog
+    // this can read, and a loader without one needs no change here.
+    public FsmRightPanel(UICommon ui, FsmTabManager tabManager, FsmEditManager editManager, FsmVariableTracker tracker, Func<FsmSnapshot?> getSnapshot, IFsmLog logger, IFsmPanelLayoutConfig layout, IFsmGraphPerformanceConfig performance, IFsmGraphColorConfig colors, FsmViewOptions viewOptions, IFsmConfigValue<bool> autoLoadConfig, FsmLayoutSaveConfig layoutSaveConfig, List<IFsmHotkey> hotkeys, Action onCloseAll, IFsmPrefabCatalog? prefabCatalog = null)
         : base("FsmRightPanel")
     {
         _ui = ui;
         _layout = layout;
         _viewOptions = viewOptions;
+        _tabManager = tabManager;
         Reposition();
 
         _background = Add(new CanvasImage("Background", ui) { IsBackground = true, Tint = ui.PanelBackground });
@@ -157,14 +184,28 @@ internal sealed class FsmRightPanel : CanvasPanel
         FsmMenuDropdown fileMenu = Add(new FsmMenuDropdown(ui, "FileMenu", fileTitle));
         fileMenu.AddRow("Open Fsm", () => _openDropdown!.Toggle());
         fileMenu.AddRow("Fsm Picker", StartObjectPick);
-        fileMenu.AddRow("Export Edit Set", () => OpenExportDialog(tabManager, logger));
-        fileMenu.AddRow("Import Edit Set", () => OpenImportDialog(tabManager, logger));
+
+        // Only offered when the loader supplied something to browse. It sits with Open because it answers
+        // the same question from the other side: Open lists the FSMs that are loaded, this lists the
+        // prefabs that could be.
+        if (prefabCatalog != null)
+        {
+            fileMenu.AddRow("Load Prefab", () => _prefabBrowser!.Toggle());
+        }
+
+        // Not "Export Edit Set"/"Import Edit Set" any more: each dialog now covers the graph layout as well,
+        // which is deliberately not part of an edit set (see FsmLayoutSet).
+        fileMenu.AddRow("Export", () => OpenExportDialog(tabManager, logger));
+        fileMenu.AddRow("Import", () => OpenImportDialog(tabManager, logger));
 
         FsmMenuDropdown editMenu = Add(new FsmMenuDropdown(ui, "EditMenu", editTitle));
         editMenu.AddRow("Undo", () => UndoActiveTab(tabManager, editManager, logger));
         editMenu.AddRow("Redo", () => RedoActiveTab(tabManager, editManager, logger));
         editMenu.AddRow("Reset Layout", () => ResetActiveLayout(tabManager, editManager, logger));
-        editMenu.AddRow("Reset", () => ResetActiveTab(tabManager, editManager, logger));
+
+        // "Reset Edits", not "Reset": it puts every edit back and deliberately leaves the graph layout
+        // alone, which Reset Layout above is the separate control for (see FsmLayoutSet).
+        editMenu.AddRow("Reset Edits", () => ResetActiveTab(tabManager, editManager, logger));
 
         FsmMenuDropdown viewMenu = Add(new FsmMenuDropdown(ui, "ViewMenu", viewTitle));
 
@@ -199,7 +240,7 @@ internal sealed class FsmRightPanel : CanvasPanel
         TabStrip = Add(new FsmTabStripPanel(ui, tabManager));
         LayoutTabStrip();
 
-        ActiveStatePanel = Add(new FsmActiveStatePanel(ui, editManager, tracker, logger, viewOptions, (msg, color) => ShowStatus(msg, color)));
+        ActiveStatePanel = Add(new FsmActiveStatePanel(ui, editManager, tracker, logger, viewOptions, colors, (msg, color) => ShowStatus(msg, color)));
         LayoutActiveStatePanel();
 
         // Added last so they render/hit-test on top of the tab strip and active-state panel below them
@@ -215,18 +256,28 @@ internal sealed class FsmRightPanel : CanvasPanel
         _openDropdown.LocalPosition = new Vector2(10f, ContentTop + MenuBarHeight + 4f);
 
         _exportDialog = Add(new FsmExportDialog(ui, fileTitle));
-        _exportDialog.OnSave += (sceneName, fsmKey, saveName) => ConfirmSave(editManager, logger, sceneName, fsmKey, saveName);
-        _exportDialog.OnCopyJson += fsmKey => CopyActiveEditsToClipboard(editManager, logger, fsmKey, asCSharp: false);
-        _exportDialog.OnCopyCSharp += fsmKey => CopyActiveEditsToClipboard(editManager, logger, fsmKey, asCSharp: true);
+        _exportDialog.OnSave += (fsmKey, pinnedSceneName, saveName) => ConfirmSave(editManager, logger, fsmKey, pinnedSceneName, saveName);
+        _exportDialog.OnCopyJson += (fsmKey, pinnedSceneName) => CopyActiveEditsToClipboard(editManager, logger, fsmKey, pinnedSceneName, asCSharp: false);
+        _exportDialog.OnCopyCSharp += (fsmKey, pinnedSceneName) => CopyActiveEditsToClipboard(editManager, logger, fsmKey, pinnedSceneName, asCSharp: true);
+        _exportDialog.OnSaveLayout += fsmKey => SaveLayout(editManager, logger, fsmKey);
+        _exportDialog.OnCopyLayoutJson += fsmKey => CopyLayoutToClipboard(editManager, logger, fsmKey);
 
         _importDialog = Add(new FsmImportDialog(ui, fileTitle));
-        _importDialog.OnSelected += (sceneName, fsmKey, saveName) => ConfirmLoad(editManager, logger, sceneName, fsmKey, saveName);
+        _importDialog.OnSelected += (fsmKey, saveName) => ConfirmLoad(editManager, logger, fsmKey, saveName);
         _importDialog.OnPaste += fsmKey => ConfirmPaste(editManager, logger, fsmKey);
+        _importDialog.OnPasteLayout += fsmKey => ConfirmPasteLayout(editManager, logger, fsmKey);
+        _importDialog.OnLoadLayout += fsmKey => ConfirmLoadLayout(editManager, logger, fsmKey);
+
+        // Anchored on the File title like the three above, for the same reason: the menu that opens it.
+        if (prefabCatalog != null)
+        {
+            _prefabBrowser = Add(new FsmPrefabBrowserDialog(ui, fileTitle, prefabCatalog, (msg, color) => ShowStatus(msg, color)));
+        }
 
         // Anchored on the Settings title for the same reason the three above are anchored on File: the
         // menu that opens it. Unlike them it clamps itself into this panel's rect on open, the Settings
         // title being far enough right that it would otherwise hang off the edge.
-        _preferencesDialog = Add(new FsmPreferencesDialog(ui, performance, autoLoadConfig, hotkeys, settingsTitle));
+        _preferencesDialog = Add(new FsmPreferencesDialog(ui, performance, autoLoadConfig, layoutSaveConfig, hotkeys, settingsTitle));
 
         // Anchored on the View title, the menu that opens them - same reasoning as Preferences above.
         // Main Panel is this very panel, so switching it off would ordinarily leave no control able to
@@ -252,6 +303,113 @@ internal sealed class FsmRightPanel : CanvasPanel
         OnUpdate += ReflowOnResolutionChange;
         OnUpdate += UpdateStatusTimeout;
         OnUpdate += UpdateMenuInteraction;
+        OnUpdate += UpdateCollapsedState;
+    }
+
+    // With no FSM open there is nothing for either the tab strip or the active-state panel to show, and
+    // between them they own everything below the menu bar - so the panel is otherwise a full-height box
+    // holding an empty tab row, four dead sub-tab buttons and an empty list. Folding both away and
+    // shrinking to the menu bar leaves the one thing still worth reaching (File > Open Fsm) where it
+    // already was, and hands the space back to the game.
+    //
+    // The two halves of that are decided separately, because a menu or a dialog opened from the menu bar
+    // hangs well below it and every one of them is a child of this panel: the graph vignette only cuts a
+    // hole for the panel's own rect (see each loader's OnGUI and OpenDropdownScreenRect, the one popup
+    // with a hole of its own), so a shrunken panel leaves whatever the popup covers dimmed and treated as
+    // graph rather than as UI. Any popup being open therefore restores the panel's full HEIGHT, while the
+    // tab strip and active-state panel stay hidden as long as there is genuinely nothing to show in
+    // them - the popup gets its uncut backdrop without four dead sub-tab buttons reappearing behind it.
+    //
+    // Polled off the tab list rather than pushed from FsmTabManager for the same reason FsmViewOptions
+    // exposes a Revision instead of an event: nothing to unsubscribe on a ScriptEngine reload. The two
+    // comparisons are the whole per-frame cost; everything below only runs on an actual change.
+    private void UpdateCollapsedState()
+    {
+        bool showContent = _tabManager.Tabs.Count > 0;
+        bool fullHeight = showContent || AnyPopupOpen();
+
+        if (showContent != _contentVisible || fullHeight != _fullHeight)
+        {
+            ApplyCollapsed(showContent, fullHeight);
+        }
+    }
+
+    // Every popup this panel owns is a plain CanvasPanel switched on and off through ActiveSelf, so this
+    // is the same question each one's own Toggle/Show/Hide answers. The four menu-bar dropdowns count too:
+    // File's rows already reach further down than the collapsed panel is tall.
+    private bool AnyPopupOpen()
+    {
+        if (_openDropdown.ActiveSelf || _exportDialog.ActiveSelf || _importDialog.ActiveSelf
+            || _preferencesDialog.ActiveSelf || _panelsDialog.ActiveSelf || _docksDialog.ActiveSelf
+            || _prefabBrowser is { ActiveSelf: true })
+        {
+            return true;
+        }
+
+        foreach (FsmMenuDropdown menu in _menus)
+        {
+            if (menu.IsOpen)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private void ApplyCollapsed(bool showContent, bool fullHeight)
+    {
+        if (_contentVisible && !showContent)
+        {
+            // Closing the last tab can happen while a field inside the active-state panel is focused, and
+            // deactivating an ancestor doesn't reliably fire the focused InputField's own onEndEdit -
+            // same explicit release this panel already does when it's hidden outright (OnUpdateActive).
+            CanvasTextField.ForceReleaseFocus();
+        }
+
+        // Captured on the way down, while Size still describes the expanded layout.
+        if (_fullHeight && !fullHeight)
+        {
+            _expandedHeight = Size.y;
+        }
+
+        _contentVisible = showContent;
+        _fullHeight = fullHeight;
+
+        TabStrip.ActiveSelf = showContent;
+        ActiveStatePanel.ActiveSelf = showContent;
+
+        // Tied to the content rather than to the height: a panel held open only so a dialog isn't clipped
+        // has nothing in it worth sizing, and keeping the handle away from that state is also what keeps a
+        // height the user never chose from reaching _layout.Size (only OnResizeDragEnded writes it).
+        _resizeHandle.ActiveSelf = showContent;
+
+        Size = new Vector2(Size.x, fullHeight ? Mathf.Max(MinHeight, _expandedHeight) : CollapsedHeight);
+
+        if (fullHeight)
+        {
+            // The panel may well have been dragged low down the screen while it was only a menu bar tall;
+            // growing in place would then run it off the bottom. Same clamp Reposition applies.
+            LocalPosition = new Vector2(
+                LocalPosition.x,
+                Mathf.Clamp(LocalPosition.y, 0f, Mathf.Max(0f, Screen.height - Size.y)));
+        }
+
+        LayoutMenuBar();
+        LayoutTabStrip();
+        LayoutActiveStatePanel();
+        LayoutResizeHandle();
+
+        if (showContent)
+        {
+            // The loader's own Update calls ActiveStatePanel.Refresh before it pumps this panel's
+            // OnUpdate, so the frame a tab opens has already rebuilt that panel's rows once - while it was
+            // still hidden. Rows measure themselves to decide whether a value fits its column or has to
+            // stack below it (see FsmActiveStatePanel.ValueOverflowsColumn), and Refresh won't rebuild
+            // again on its own now that the selection is unchanged, so that one pass has to be redone with
+            // the panel actually active.
+            ActiveStatePanel.RebuildAfterExternalEdit();
+        }
     }
 
     // File > Fsm Picker: hands the gesture over to the graph overlay, which owns the screen-space
@@ -339,12 +497,10 @@ internal sealed class FsmRightPanel : CanvasPanel
         base.OnUpdateActive();
     }
 
-    // Both operate on whichever tab is currently active, no-op when nothing is open. Scene name comes
-    // from the FSM's own scene (active.Component.gameObject.scene.name), not the globally-active
-    // scene, matching how FsmSaveDataStore/FsmDrilldownHierarchy already key by gameObject.scene.name.
-    // Neither one persists/loads anything itself - each just opens the corresponding popup
-    // (FsmExportDialog's text field, FsmImportDialog's row list), which raises OnSave/OnSelected once
-    // the user actually picks a name - see ConfirmSave/ConfirmLoad below.
+    // Both operate on whichever tab is currently active, no-op when nothing is open. Neither one
+    // persists/loads anything itself - each just opens the corresponding popup (FsmExportDialog's text
+    // field, FsmImportDialog's row list), which raises OnSave/OnSelected once the user actually picks a
+    // name - see ConfirmSave/ConfirmLoad below.
     private void OpenExportDialog(FsmTabManager tabManager, IFsmLog logger)
     {
         FsmTabState? active = tabManager.GetActive();
@@ -354,9 +510,19 @@ internal sealed class FsmRightPanel : CanvasPanel
             return;
         }
 
+        // The FSM's own scene, not the globally-active one - the same reading FsmDrilldownHierarchy keys
+        // its object groups by, and the room a pinned save should name is the one its FSM is standing in.
         string sceneName = FsmSceneNaming.GetSafeSceneName(() => active.Component.gameObject.scene.name, logger);
-        string defaultName = FsmSaveDataStore.GetLastChosenSaveName(sceneName, active.FsmKey) ?? "";
-        _exportDialog.Show(sceneName, active.FsmKey, defaultName);
+        string defaultName = FsmSaveDataStore.GetLastChosenSaveName(active.FsmKey) ?? "";
+
+        // Reads back the save the name field is prefilled with, so its pin state comes up as it was
+        // stored rather than defaulting to off and quietly unpinning it on the next save. Null (no such
+        // save yet) reads as unpinned, which is the right starting state for a brand new one.
+        string pinnedSceneName = defaultName.Length > 0
+            ? FsmSaveDataStore.Load(active.FsmKey, defaultName)?.SceneName ?? ""
+            : "";
+
+        _exportDialog.Show(active.FsmKey, sceneName, pinnedSceneName, defaultName);
     }
 
     private void OpenImportDialog(FsmTabManager tabManager, IFsmLog logger)
@@ -368,8 +534,7 @@ internal sealed class FsmRightPanel : CanvasPanel
             return;
         }
 
-        string sceneName = FsmSceneNaming.GetSafeSceneName(() => active.Component.gameObject.scene.name, logger);
-        _importDialog.Show(sceneName, active.FsmKey);
+        _importDialog.Show(active.FsmKey);
     }
 
     // Export dialog's Copy As JSON/C# buttons: puts fsmKey's current edit set straight on the system
@@ -380,7 +545,7 @@ internal sealed class FsmRightPanel : CanvasPanel
     // Reuses FsmEditManager.GetActiveEditSet the same way ConfirmSave does, rather than requiring the FSM
     // to still be live - an already-open tab's edits should stay exportable even if its GameObject went
     // away this session.
-    private void CopyActiveEditsToClipboard(FsmEditManager editManager, IFsmLog logger, string fsmKey, bool asCSharp)
+    private void CopyActiveEditsToClipboard(FsmEditManager editManager, IFsmLog logger, string fsmKey, string pinnedSceneName, bool asCSharp)
     {
         FsmEditSet editSet = editManager.GetActiveEditSet(fsmKey) ?? new FsmEditSet { FsmKey = fsmKey };
         if (editSet.IsEmpty)
@@ -390,25 +555,29 @@ internal sealed class FsmRightPanel : CanvasPanel
             return;
         }
 
-        string text = asCSharp ? FsmCSharpExporter.ToCSharp(editSet) : FsmSaveDataStore.ToJson(editSet);
+        string text = asCSharp
+            ? FsmCSharpExporter.ToCSharp(editSet, pinnedSceneName)
+            : FsmSaveDataStore.ToJson(editSet, pinnedSceneName);
         GUIUtility.systemCopyBuffer = text;
         logger.LogInfo($"[FsmMaster] Copied edits for '{fsmKey}' as {(asCSharp ? "C#" : "JSON")}:\n{text}");
         ShowStatus(asCSharp ? "Copied As C#" : "Copied As JSON", _ui.SuccessColor);
     }
 
     // Saves the active edit set for fsmKey under the user-chosen name and remembers it as the
-    // configuration to auto-reapply for (sceneName, fsmKey) next time this scene loads (see
-    // FsmSaveDataStore.SetLastChosenSaveName / FsmMasterPlugin.ApplyPersistedEditsForScene).
-    private void ConfirmSave(FsmEditManager editManager, IFsmLog logger, string sceneName, string fsmKey, string saveName)
+    // configuration to auto-reapply for fsmKey the next time it turns up (see
+    // FsmSaveDataStore.SetLastChosenSaveName / FsmMasterPlugin.ApplyPersistedEdits). pinnedSceneName is
+    // "" for the ordinary "reapply wherever this FSM turns up" case - see FsmEditSet.SceneName.
+    private void ConfirmSave(FsmEditManager editManager, IFsmLog logger, string fsmKey, string pinnedSceneName, string saveName)
     {
-        string filePath = FsmSaveDataStore.GetFilePath(sceneName, fsmKey, saveName);
+        string filePath = FsmSaveDataStore.GetFilePath(fsmKey, saveName);
         FsmEditSet editSet = editManager.GetActiveEditSet(fsmKey) ?? new FsmEditSet { FsmKey = fsmKey };
 
         try
         {
-            string json = FsmSaveDataStore.Save(sceneName, saveName, editSet);
-            FsmSaveDataStore.SetLastChosenSaveName(sceneName, fsmKey, saveName);
-            logger.LogInfo($"[FsmMaster] Saved '{saveName}' for '{fsmKey}' in scene '{sceneName}' to '{filePath}':\n{json}");
+            string json = FsmSaveDataStore.Save(saveName, editSet, pinnedSceneName);
+            FsmSaveDataStore.SetLastChosenSaveName(fsmKey, saveName);
+            string pinnedNote = pinnedSceneName.Length > 0 ? $" (pinned to scene '{pinnedSceneName}')" : "";
+            logger.LogInfo($"[FsmMaster] Saved '{saveName}' for '{fsmKey}' to '{filePath}'{pinnedNote}:\n{json}");
             ShowStatus("Config Saved", _ui.SuccessColor);
         }
         catch (Exception ex)
@@ -416,23 +585,23 @@ internal sealed class FsmRightPanel : CanvasPanel
             // Surfaces I/O failures (e.g. a persistentDataPath the process can't write to) with the
             // exact resolved path instead of letting the exception disappear into Unity's UI event
             // dispatch unattributed - this was reported to silently no-op on Mac with no visible cause.
-            logger.LogError($"[FsmMaster] Save failed for '{saveName}' ('{fsmKey}' in scene '{sceneName}') at '{filePath}': {ex}");
+            logger.LogError($"[FsmMaster] Save failed for '{saveName}' ('{fsmKey}') at '{filePath}': {ex}");
             ShowStatus("Save Failed", _ui.ErrorColor);
         }
     }
 
-    // Applies the chosen named save to the live FSM and remembers it as the last-chosen configuration
-    // for (sceneName, fsmKey), same as ConfirmSave.
-    private void ConfirmLoad(FsmEditManager editManager, IFsmLog logger, string sceneName, string fsmKey, string saveName)
+    // Applies the chosen named save to the live FSM and remembers it as fsmKey's last-chosen
+    // configuration, same as ConfirmSave.
+    private void ConfirmLoad(FsmEditManager editManager, IFsmLog logger, string fsmKey, string saveName)
     {
-        string filePath = FsmSaveDataStore.GetFilePath(sceneName, fsmKey, saveName);
+        string filePath = FsmSaveDataStore.GetFilePath(fsmKey, saveName);
 
         try
         {
-            FsmEditSet? editSet = FsmSaveDataStore.Load(sceneName, fsmKey, saveName);
+            FsmEditSet? editSet = FsmSaveDataStore.Load(fsmKey, saveName);
             if (editSet == null)
             {
-                logger.LogInfo($"[FsmMaster] Load: '{saveName}' not found for '{fsmKey}' in scene '{sceneName}' (looked at '{filePath}').");
+                logger.LogInfo($"[FsmMaster] Load: '{saveName}' not found for '{fsmKey}' (looked at '{filePath}').");
                 ShowStatus("Load Failed", _ui.ErrorColor);
                 return;
             }
@@ -445,13 +614,13 @@ internal sealed class FsmRightPanel : CanvasPanel
             // field override reads its value live every frame and updates itself, but an added, removed,
             // or reordered action only exists as a row that has to be rebuilt.
             ActiveStatePanel.RebuildAfterExternalEdit();
-            FsmSaveDataStore.SetLastChosenSaveName(sceneName, fsmKey, saveName);
-            logger.LogInfo($"[FsmMaster] Loaded '{saveName}' for '{fsmKey}' in scene '{sceneName}' from '{filePath}'.");
+            FsmSaveDataStore.SetLastChosenSaveName(fsmKey, saveName);
+            logger.LogInfo($"[FsmMaster] Loaded '{saveName}' for '{fsmKey}' from '{filePath}'.");
             ShowStatus("Config Loaded", _ui.SuccessColor);
         }
         catch (Exception ex)
         {
-            logger.LogError($"[FsmMaster] Load failed for '{saveName}' ('{fsmKey}' in scene '{sceneName}') at '{filePath}': {ex}");
+            logger.LogError($"[FsmMaster] Load failed for '{saveName}' ('{fsmKey}') at '{filePath}': {ex}");
             ShowStatus("Load Failed", _ui.ErrorColor);
         }
     }
@@ -491,6 +660,118 @@ internal sealed class FsmRightPanel : CanvasPanel
         {
             logger.LogError($"[FsmMaster] Paste failed for '{fsmKey}': {ex}");
             ShowStatus("Paste Failed", _ui.ErrorColor);
+        }
+    }
+
+    // ---- Layout export/import ----
+    // The four layout buttons in the Export/Import dialogs, and the only way to move a graph arrangement
+    // around by hand. Each is the layout counterpart of the edit-set handler above it and follows the same
+    // shape: report an empty result rather than silently succeeding, log the resolved path, and never let an
+    // I/O failure reach Unity's UI event dispatch unattributed.
+    //
+    // None of them needs a save name or a scene: there is one stored layout per FsmKey, and it applies
+    // wherever that FSM turns up (see FsmLayoutSet).
+
+    // Writes the active tab's layout to its own file - what auto-save does on its own, offered by hand for a
+    // session with that switch off.
+    private void SaveLayout(FsmEditManager editManager, IFsmLog logger, string fsmKey)
+    {
+        FsmLayoutSet? layout = editManager.GetLayout(fsmKey);
+        if (layout == null || layout.IsEmpty)
+        {
+            logger.LogInfo($"[FsmMaster] Save Layout: '{fsmKey}' has no arranged states to save.");
+            ShowStatus("No Layout To Save", _ui.ErrorColor);
+            return;
+        }
+
+        string filePath = FsmLayoutStore.GetFilePath(fsmKey);
+
+        try
+        {
+            FsmLayoutStore.Save(layout);
+            logger.LogInfo($"[FsmMaster] Saved the graph layout for '{fsmKey}' to '{filePath}'.");
+            ShowStatus("Layout Saved", _ui.SuccessColor);
+        }
+        catch (Exception ex)
+        {
+            logger.LogError($"[FsmMaster] Layout save failed for '{fsmKey}' at '{filePath}': {ex}");
+            ShowStatus("Layout Save Failed", _ui.ErrorColor);
+        }
+    }
+
+    private void CopyLayoutToClipboard(FsmEditManager editManager, IFsmLog logger, string fsmKey)
+    {
+        FsmLayoutSet? layout = editManager.GetLayout(fsmKey);
+        if (layout == null || layout.IsEmpty)
+        {
+            logger.LogInfo($"[FsmMaster] Copy Layout: '{fsmKey}' has no arranged states to export.");
+            ShowStatus("No Layout To Copy", _ui.ErrorColor);
+            return;
+        }
+
+        string text = FsmLayoutStore.ToJson(layout);
+        GUIUtility.systemCopyBuffer = text;
+        logger.LogInfo($"[FsmMaster] Copied the graph layout for '{fsmKey}' as JSON:\n{text}");
+        ShowStatus("Copied Layout", _ui.SuccessColor);
+    }
+
+    // The clipboard's own FsmKey is overwritten with the active tab's for the same reason ConfirmPaste does
+    // it: pasting is "apply this to the tab I have open", not "route it to whichever FSM the JSON names".
+    // Applying a layout copied off a different FSM is a normal thing to want - two enemies built from the
+    // same template share their state names - and a state name that isn't on this FSM is skipped with a
+    // warning rather than failing the paste.
+    private void ConfirmPasteLayout(FsmEditManager editManager, IFsmLog logger, string fsmKey)
+    {
+        string clipboard = (GUIUtility.systemCopyBuffer ?? "").Trim();
+        FsmLayoutSet? layout = string.IsNullOrEmpty(clipboard) ? null : FsmLayoutStore.FromJson(clipboard);
+        if (layout == null)
+        {
+            logger.LogInfo($"[FsmMaster] Paste Layout: clipboard did not contain a valid layout for '{fsmKey}'.");
+            ShowStatus("Paste Failed", _ui.ErrorColor);
+            return;
+        }
+
+        layout.FsmKey = fsmKey;
+
+        try
+        {
+            // Recorded as a change, unlike the stored-layout load below - this is the user rearranging the
+            // graph, so auto-save should write it out like any other rearrangement.
+            editManager.ApplyLayoutSet(layout, markChanged: true);
+            logger.LogInfo($"[FsmMaster] Pasted a graph layout for '{fsmKey}' from the clipboard.");
+            ShowStatus("Layout Pasted", _ui.SuccessColor);
+        }
+        catch (Exception ex)
+        {
+            logger.LogError($"[FsmMaster] Paste Layout failed for '{fsmKey}': {ex}");
+            ShowStatus("Paste Failed", _ui.ErrorColor);
+        }
+    }
+
+    // Reapplies whatever is on disk for this FsmKey - the manual counterpart to auto-load, and the way back
+    // to a saved arrangement after rearranging the graph (or after a Reset Layout).
+    private void ConfirmLoadLayout(FsmEditManager editManager, IFsmLog logger, string fsmKey)
+    {
+        string filePath = FsmLayoutStore.GetFilePath(fsmKey);
+
+        try
+        {
+            FsmLayoutSet? layout = FsmLayoutStore.Load(fsmKey);
+            if (layout == null || layout.IsEmpty)
+            {
+                logger.LogInfo($"[FsmMaster] Load Layout: no saved layout for '{fsmKey}' (looked at '{filePath}').");
+                ShowStatus("No Saved Layout", _ui.ErrorColor);
+                return;
+            }
+
+            editManager.ApplyLayoutSet(layout);
+            logger.LogInfo($"[FsmMaster] Loaded the graph layout for '{fsmKey}' from '{filePath}'.");
+            ShowStatus("Layout Loaded", _ui.SuccessColor);
+        }
+        catch (Exception ex)
+        {
+            logger.LogError($"[FsmMaster] Layout load failed for '{fsmKey}' at '{filePath}': {ex}");
+            ShowStatus("Load Failed", _ui.ErrorColor);
         }
     }
 
@@ -592,11 +873,11 @@ internal sealed class FsmRightPanel : CanvasPanel
         ShowStatus("Edits Reset", _ui.SuccessColor);
     }
 
-    // Puts every node dragged on the active tab's graph back where the FSM authored it, leaving every
-    // other edit in place - the counterpart to Reset above for the one edit kind that changes nothing
-    // about how the FSM behaves. Reported as "nothing to do" rather than silently succeeding on a graph
-    // that was never rearranged, matching the shape the export dialog's copy buttons use on an empty
-    // edit set.
+    // Puts every node dragged and every state recoloured on the active tab's graph back the way the FSM
+    // authored it, leaving every edit in place - the counterpart to Reset Edits above for the things that
+    // change nothing about how the FSM behaves (see FsmLayoutSet). Reported as "nothing to do" rather than
+    // silently succeeding on a graph that was never rearranged, matching the shape the export dialog's copy
+    // buttons use on an empty edit set.
     private void ResetActiveLayout(FsmTabManager tabManager, FsmEditManager editManager, IFsmLog logger)
     {
         FsmTabState? active = tabManager.GetActive();
@@ -606,7 +887,7 @@ internal sealed class FsmRightPanel : CanvasPanel
             return;
         }
 
-        if (!editManager.HasMovedStates(active.FsmKey))
+        if (!editManager.HasLayoutOverrides(active.FsmKey))
         {
             ShowStatus("Layout Unchanged", _ui.WarningColor);
             return;
@@ -768,14 +1049,27 @@ internal sealed class FsmRightPanel : CanvasPanel
         }
     }
 
+    // Both of these are no-ops while their widget is hidden - there is nothing to lay out, and while the
+    // panel is also collapsed every size they'd compute is a clamped zero. ApplyCollapsed sets
+    // _contentVisible before re-running them, so restoring the content lays both out properly.
     private void LayoutTabStrip()
     {
+        if (!_contentVisible)
+        {
+            return;
+        }
+
         TabStrip.LocalPosition = new Vector2(10f, ContentTop + MenuBarHeight + SectionGap);
         TabStrip.Size = new Vector2(Size.x - 20f, FsmTabStripPanel.TotalHeight);
     }
 
     private void LayoutActiveStatePanel()
     {
+        if (!_contentVisible)
+        {
+            return;
+        }
+
         float y = ContentTop + MenuBarHeight + SectionGap + FsmTabStripPanel.TotalHeight + SectionGap;
         ActiveStatePanel.LocalPosition = new Vector2(10f, y);
         ActiveStatePanel.Size = new Vector2(Size.x - 20f, Mathf.Max(0f, Size.y - y - 10f));
@@ -812,6 +1106,14 @@ internal sealed class FsmRightPanel : CanvasPanel
         Size = _layout.HasSavedSize
             ? new Vector2(Mathf.Max(MinWidth, _layout.Size.Value.x), Mathf.Max(MinHeight, _layout.Size.Value.y))
             : new Vector2(UICommon.ScaleWidth(PanelWidth), UICommon.ScaleHeight(PanelHeight));
+
+        // What's just been restored is the *expanded* layout; a resolution change that lands while no FSM
+        // is open must not un-collapse the panel behind the tab list's back (see UpdateCollapsedState).
+        _expandedHeight = Size.y;
+        if (!_fullHeight)
+        {
+            Size = new Vector2(Size.x, CollapsedHeight);
+        }
 
         Vector2 defaultPosition = new(Screen.width - UICommon.ScaleWidth(ScreenMargin) - Size.x, UICommon.ScaleHeight(ScreenMargin));
         Vector2 desiredPosition = _layout.HasSavedPosition ? _layout.Position.Value : defaultPosition;

@@ -117,6 +117,13 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
     // above it rather than as another field row, without giving up much of the width the drop was for.
     private const float StackedValueIndentDesign = 10f;
 
+    // The selected state's color swatch, at the right end of the header line, and the palette of the eight
+    // colors PlayMaker indexes with FsmState.ColorIndex that clicking it drops open underneath - see
+    // ToggleStateColorPopup. A palette rather than a click-to-cycle swatch: eight is too many to step
+    // through one click at a time, and a color is picked by eye, so the choices have to be visible.
+    private const float ColorSwatchWidthDesign = 20f;
+    private const float ColorSwatchGapDesign = 3f;
+
     // Upper bound accepted by an array's editable length field (see AddArrayLengthRow) - a typed count
     // above this is clamped rather than rejected, since the intent (grow the array) is still clear.
     private const int MaxEditableArrayLength = 1024;
@@ -148,6 +155,10 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
     private static float AddActionBoxHeight => UICommon.ScaleHeight(AddActionBoxHeightDesign);
     private static float AddActionArrowWidth => UICommon.ScaleWidth(AddActionArrowWidthDesign);
     private static float AddActionAppendWidth => UICommon.ScaleWidth(AddActionAppendWidthDesign);
+    private static float ColorSwatchWidth => UICommon.ScaleWidth(ColorSwatchWidthDesign);
+    private static float ColorSwatchGap => UICommon.ScaleWidth(ColorSwatchGapDesign);
+    private static float ColorPopupWidth => FsmEditManager.StateColorCount * ColorSwatchWidth + (FsmEditManager.StateColorCount + 1) * ColorSwatchGap;
+    private static float ColorPopupHeight => ColorSwatchWidth + ColorSwatchGap * 2f;
     private static float VariableNameWidth => UICommon.ScaleWidth(VariableNameWidthDesign);
     private static float VariableArrowWidth => UICommon.ScaleWidth(VariableArrowWidthDesign);
 
@@ -180,6 +191,20 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
     private readonly Action<string, Color> _showStatus;
     private readonly CanvasText _header;
     private readonly CanvasToggleDot _stateHeaderDot;
+
+    // The graph's own palette, so the header swatch and its popup offer exactly the colors a recoloured
+    // node will actually be drawn in - the loader is free to retune every entry, and a fixed set of
+    // reference colors here would then be picking from a palette nothing renders with.
+    private readonly IFsmGraphColorConfig _colors;
+    private readonly CanvasButton _stateColorSwatch;
+    private readonly CanvasPanel _stateColorPopup;
+    private readonly CanvasImage _stateColorPopupBackground;
+    private readonly CanvasButton[] _stateColorChoices;
+
+    // The last FsmEditManager.EditGeneration the swatch was tinted at. The selected state's color can
+    // change without this panel rebuilding - Undo/Redo and Reset both do it - so the swatch is re-read
+    // whenever that generation moves, on top of the rebuild-time read that covers a selection change.
+    private int _stateColorGeneration = -1;
     private readonly CanvasButton _actionsTab;
     private readonly CanvasButton _eventsTab;
     private readonly CanvasButton _variablesTab;
@@ -192,6 +217,13 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
     private FsmInfo? _cachedFsm;
     private string? _cachedStateName;
     private SubTabKind? _cachedSubTab;
+
+    // This panel's own copy of the active tab's selected-state group (see FsmTabState.SelectedStateNames),
+    // _cachedStateName - the group's primary - included. A copy rather than the tab's own set held by
+    // reference, because it is also the change detection: the group can gain or lose members with the
+    // primary and everything else Refresh compares left untouched (modifier-clicking a second node, a
+    // marquee), and that has to rebuild the header and re-aim the color swatch.
+    private readonly List<string> _selectedStateNames = new();
 
     // The FsmKey of whichever tab last supplied _cachedFsm/_cachedStateName - lets Refresh tell "this
     // exact tab just went not-live" (freeze, see Refresh) apart from "a different tab, also not live,
@@ -450,13 +482,14 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
     private readonly CanvasImage _tooltipBackground;
     private readonly CanvasText _tooltipText;
 
-    public FsmActiveStatePanel(UICommon ui, FsmEditManager editManager, FsmVariableTracker tracker, IFsmLog logger, FsmViewOptions viewOptions, Action<string, Color> showStatus) : base("ActiveStatePanel")
+    public FsmActiveStatePanel(UICommon ui, FsmEditManager editManager, FsmVariableTracker tracker, IFsmLog logger, FsmViewOptions viewOptions, IFsmGraphColorConfig colors, Action<string, Color> showStatus) : base("ActiveStatePanel")
     {
         _ui = ui;
         _editManager = editManager;
         _tracker = tracker;
         _logger = logger;
         _viewOptions = viewOptions;
+        _colors = colors;
         // Deliberately one behind, so ApplyViewOptions runs once on the first frame instead of being
         // skipped as "nothing changed yet": the flags can arrive already switched off from a previous
         // session (see IFsmViewOptionsConfig), and the sub-tab this panel starts on is a fixed default
@@ -482,7 +515,7 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
                 return;
             }
 
-            string fsmKey = FsmIdentity.GetFsmKey(_cachedFsm.Component);
+            string fsmKey = _cachedFsm.FsmKey;
             string activeStateName = _cachedFsm.Fsm.ActiveStateName;
             if (_tracker.IsStateTracked(fsmKey, activeStateName))
             {
@@ -500,8 +533,47 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
                 return;
             }
 
-            string fsmKey = FsmIdentity.GetFsmKey(_cachedFsm.Component);
+            string fsmKey = _cachedFsm.FsmKey;
             _stateHeaderDot.On = _tracker.IsStateTracked(fsmKey, _cachedFsm.Fsm.ActiveStateName);
+        });
+
+        // Shows - and edits - the color the SELECTED state's node is drawn in, so it sits at the other end
+        // of the same header line the selected state's name is on, rather than beside the dot above (which
+        // watches the FSM's live active state instead). Both tints are pinned to the state's own color:
+        // this button stands for a value rather than a mode, so it must never flip to the shared toggled
+        // blue and read as a different color from the node it is describing.
+        _stateColorSwatch = Add(new CanvasButton("StateColorSwatch", ui));
+        _stateColorSwatch.ActiveSelf = false;
+        _stateColorSwatch.OnClicked += ToggleStateColorPopup;
+
+        _stateColorPopup = Add(new CanvasPanel("StateColorPopup") { ActiveSelf = false });
+        _stateColorPopupBackground = _stateColorPopup.Add(new CanvasImage("Background", ui) { IsBackground = true, Tint = ui.DropdownBackground });
+        _stateColorPopupBackground.AddBorder(ui.PanelBorder);
+
+        _stateColorChoices = new CanvasButton[FsmEditManager.StateColorCount];
+        for (int i = 0; i < _stateColorChoices.Length; i++)
+        {
+            int colorIndex = i;
+            CanvasButton choice = _stateColorPopup.Add(new CanvasButton($"Color{i}", ui));
+            TintSwatch(choice, colorIndex);
+            choice.OnClicked += () => ApplyStateColor(colorIndex);
+            _stateColorChoices[i] = choice;
+        }
+
+        LayoutStateColorPopup();
+
+        // Nothing else closes the palette: it is the only popup in this panel that isn't a
+        // FsmFlatListPicker (which brings its own outside-click handling), and a color picked by eye is
+        // often abandoned rather than chosen.
+        OnUpdate += CloseStateColorPopupOnOutsideClick;
+
+        // Cheap enough to run every frame - one int compare on all but the frames an edit actually lands.
+        _headerRefreshers.Add(() =>
+        {
+            if (_stateColorGeneration != _editManager.EditGeneration)
+            {
+                RefreshStateColorSwatch();
+            }
         });
 
         _actionsTab = Add(new CanvasButton("ActionsTab", ui));
@@ -744,8 +816,16 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
         _stateHeaderDot.LocalPosition = new Vector2(0f, (HeaderHeight - DotWidth) / 2f);
         _stateHeaderDot.Size = new Vector2(DotWidth, DotWidth);
 
+        // The swatch takes the right end of the header line, so the state name gives up its width as well
+        // as the dot's - a long state name is already elided by the label itself, and letting it run under
+        // the swatch would put text behind a solid block of color.
+        _stateColorSwatch.LocalPosition = new Vector2(Mathf.Max(0f, Size.x - ColorSwatchWidth), (HeaderHeight - ColorSwatchWidth) / 2f);
+        _stateColorSwatch.Size = new Vector2(ColorSwatchWidth, ColorSwatchWidth);
+
         _header.LocalPosition = new Vector2(DotWidth + DotGap, 0f);
-        _header.Size = new Vector2(Mathf.Max(0f, Size.x - DotWidth - DotGap), HeaderHeight);
+        _header.Size = new Vector2(Mathf.Max(0f, Size.x - DotWidth - DotGap - ColorSwatchWidth - ColorSwatchGap), HeaderHeight);
+
+        LayoutStateColorPopup();
 
         // The strip only lays out the sub-tabs the View menu's Docks submenu currently leaves switched
         // on, splitting the panel's full width between however many that is rather than keeping four
@@ -1008,11 +1088,15 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
     // into a room containing this FSM. A large FSM's Variables/Events rows are built for the whole
     // FSM, not just one state (see BuildVariableRows/BuildEventsRows), so ClearChildren destroying
     // all of them on every disconnect was a real, avoidable per-room-transition stall.
-    public void Refresh(FsmInfo? fsm, string? stateName, string? tabFsmKey, string? highlightedEventName = null)
+    public void Refresh(FsmInfo? fsm, string? stateName, string? tabFsmKey, string? highlightedEventName = null, ICollection<string>? selectedStateNames = null)
     {
+        // Read before either early-out below: a group that gained or lost a member is a real change even
+        // when the primary, the tab and the sub-tab are all exactly as they were.
+        bool selectionChanged = SyncSelectedStateNames(stateName, selectedStateNames);
+
         if (fsm == null)
         {
-            if (tabFsmKey == _cachedTabFsmKey && highlightedEventName == _cachedHighlightedEventName)
+            if (!selectionChanged && tabFsmKey == _cachedTabFsmKey && highlightedEventName == _cachedHighlightedEventName)
             {
                 return;
             }
@@ -1027,7 +1111,7 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
             return;
         }
 
-        if (ReferenceEquals(_cachedFsm, fsm) && _cachedStateName == stateName && _cachedSubTab == _activeSubTab
+        if (!selectionChanged && ReferenceEquals(_cachedFsm, fsm) && _cachedStateName == stateName && _cachedSubTab == _activeSubTab
             && _cachedHighlightedEventName == highlightedEventName)
         {
             return;
@@ -1246,6 +1330,209 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
         _tooltipPopup.ActiveSelf = true;
     }
 
+    // ---- Selected state group ----
+
+    // Takes a copy of the tab's current selection, reporting whether it differs from the one this panel was
+    // last built against. Compared by membership rather than by reference/count alone: one gesture can
+    // replace a group with a different group of the same size (a marquee dragged over a fresh set of
+    // nodes), which a count check would read as nothing having happened.
+    //
+    // The primary is folded in whether or not the caller's set already lists it, so a loader that passes no
+    // group at all - or a selection made somewhere other than the graph - still describes exactly one
+    // selected state rather than none.
+    private bool SyncSelectedStateNames(string? primary, ICollection<string>? selection)
+    {
+        bool changed = false;
+        int expectedCount = selection?.Count ?? 0;
+        if (primary != null && (selection == null || !selection.Contains(primary)))
+        {
+            expectedCount++;
+        }
+
+        if (_selectedStateNames.Count != expectedCount)
+        {
+            changed = true;
+        }
+        else
+        {
+            if (primary != null && !_selectedStateNames.Contains(primary))
+            {
+                changed = true;
+            }
+
+            if (!changed && selection != null)
+            {
+                foreach (string name in selection)
+                {
+                    if (!_selectedStateNames.Contains(name))
+                    {
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (!changed)
+        {
+            return false;
+        }
+
+        _selectedStateNames.Clear();
+        if (primary != null)
+        {
+            _selectedStateNames.Add(primary);
+        }
+
+        if (selection != null)
+        {
+            foreach (string name in selection)
+            {
+                if (name != primary)
+                {
+                    _selectedStateNames.Add(name);
+                }
+            }
+        }
+
+        return true;
+    }
+
+    // The header line's own text. A group says how many states it covers rather than listing them - the
+    // names are long, the header is one line, and the graph is already showing which nodes are ringed - but
+    // it still leads with the primary, since that is the state every row below the header describes.
+    private string DescribeSelection(string primary)
+    {
+        int others = _selectedStateNames.Count - 1;
+        return others > 0 ? $"States: {primary} and {others} more" : $"State: {primary}";
+    }
+
+    // ---- Selected state's color ----
+
+    // What a state with this ColorIndex is actually drawn in, matching FsmGraphOverlay's own node fill
+    // exactly - including its one special case, index 0 (PlayMaker's "no color set" default) being baked to
+    // black rather than shown as its literal grey palette entry.
+    private Color SwatchColor(int colorIndex) =>
+        colorIndex == 0 ? Color.black : _colors.StateColors[Mathf.Clamp(colorIndex, 0, _colors.StateColors.Length - 1)].Value;
+
+    private void TintSwatch(CanvasButton swatch, int colorIndex)
+    {
+        Color color = SwatchColor(colorIndex);
+        swatch.NormalTint = color;
+        swatch.ToggledTint = color;
+        swatch.Tint = color;
+    }
+
+    // Re-reads the selected state's color off the live FSM. Also decides whether the swatch is offered at
+    // all: a state with no live instance to read (a template FSM, or a tab whose scene has gone) has no
+    // color that could be edited either, so the control disappears rather than showing a stale one.
+    private void RefreshStateColorSwatch()
+    {
+        _stateColorGeneration = _editManager.EditGeneration;
+
+        int? colorIndex = _cachedFsm != null && _cachedStateName != null
+            ? _editManager.GetStateColorIndex(_cachedFsm.FsmKey, _cachedStateName)
+            : null;
+
+        _stateColorSwatch.ActiveSelf = colorIndex.HasValue;
+        if (colorIndex.HasValue)
+        {
+            TintSwatch(_stateColorSwatch, colorIndex.Value);
+        }
+        else
+        {
+            HideStateColorPopup();
+        }
+    }
+
+    // Hangs under the swatch, right-aligned with it, and pushed back inside this panel's left edge if the
+    // panel has been dragged narrower than the palette is wide. It stays within the panel's own rect on
+    // both axes, so - unlike FsmRightPanel's menu-bar popups - it needs no vignette hole of its own in any
+    // loader's OnGUI. Sized here as well as placed, for the same reason every other metric in this panel is
+    // read through UICommon.Scale*: a resolution change moves all of them, and this popup would otherwise
+    // be laid out exactly once.
+    private void LayoutStateColorPopup()
+    {
+        _stateColorPopup.LocalPosition = new Vector2(Mathf.Max(0f, Size.x - ColorPopupWidth), HeaderHeight);
+        _stateColorPopup.Size = new Vector2(ColorPopupWidth, ColorPopupHeight);
+
+        // IsBackground copies the parent's Size once, at Build() time, so a popup that can be re-sized
+        // afterwards has to keep its own fill and border in step by hand.
+        _stateColorPopupBackground.Size = _stateColorPopup.Size;
+
+        for (int i = 0; i < _stateColorChoices.Length; i++)
+        {
+            _stateColorChoices[i].LocalPosition = new Vector2(ColorSwatchGap + i * (ColorSwatchWidth + ColorSwatchGap), ColorSwatchGap);
+            _stateColorChoices[i].Size = new Vector2(ColorSwatchWidth, ColorSwatchWidth);
+        }
+    }
+
+    private void ToggleStateColorPopup()
+    {
+        if (_stateColorPopup.ActiveSelf)
+        {
+            HideStateColorPopup();
+            return;
+        }
+
+        LayoutStateColorPopup();
+        _stateColorPopup.ActiveSelf = true;
+
+        // Added to this panel long before the sub-tab strip and scroll view below it, and a later sibling
+        // renders in front - so the palette has to move to the end of the child order to be seen at all.
+        _stateColorPopup.GameObject!.transform.SetAsLastSibling();
+    }
+
+    private void HideStateColorPopup() => _stateColorPopup.ActiveSelf = false;
+
+    private void CloseStateColorPopupOnOutsideClick()
+    {
+        if (_stateColorPopup.ActiveSelf
+            && Input.GetMouseButtonDown(0)
+            && !_stateColorPopup.IsMouseOver()
+            && !_stateColorSwatch.IsMouseOver())
+        {
+            HideStateColorPopup();
+        }
+    }
+
+    private void ApplyStateColor(int colorIndex)
+    {
+        HideStateColorPopup();
+
+        if (_cachedFsm == null || _cachedStateName == null)
+        {
+            return;
+        }
+
+        string fsmKey = _cachedFsm.FsmKey;
+        if (_selectedStateNames.Count > 1)
+        {
+            // Every selected state, recoloured as ONE history step - same reasoning (and same mechanism) as
+            // the graph's group drag and group right-click: an Undo that walked a group's colors back one
+            // state at a time would leave the redo stack describing a half-recoloured group that never
+            // existed. A copy of the group, since replaying this later must not depend on what is selected
+            // by then.
+            var group = new List<string>(_selectedStateNames);
+            _editManager.RunAsOneHistoryStep(fsmKey, () =>
+            {
+                foreach (string selected in group)
+                {
+                    _editManager.SetStateColor(fsmKey, selected, colorIndex);
+                }
+            });
+        }
+        else
+        {
+            _editManager.SetStateColor(fsmKey, _cachedStateName, colorIndex);
+        }
+
+        // The header refresher would pick this up on the next frame anyway (SetStateColor bumps the edit
+        // generation), but the swatch is directly under the pointer that just chose the color - a frame of
+        // it still showing the old one reads as the click having missed.
+        RefreshStateColorSwatch();
+    }
+
     private void RebuildContent(FsmInfo? fsm, string? stateName)
     {
         var content = (CanvasPanel)_scrollView.Content!;
@@ -1281,8 +1568,13 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
             }
         }
 
-        _header.Text = state != null ? $"State: {state.Name}" : "No state selected";
+        _header.Text = state != null ? DescribeSelection(state.Name) : "No state selected";
         _stateHeaderDot.ActiveSelf = fsm != null && state != null;
+
+        // The palette describes whichever state was selected when it was opened, so a rebuild - which is
+        // what a selection change ends in - closes it rather than leaving it pointing at the old state.
+        HideStateColorPopup();
+        RefreshStateColorSwatch();
 
         // Only the Actions tab needs a specific selected state, since it shows that one state's actions.
         // Events, Variables and Sequencer are all FSM-wide, so they stay usable with nothing selected -
@@ -1295,7 +1587,7 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
             return;
         }
 
-        string fsmKey = FsmIdentity.GetFsmKey(fsm.Component);
+        string fsmKey = fsm.FsmKey;
         var cursor = new RowCursor();
 
         switch (_activeSubTab)
@@ -2523,10 +2815,10 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
         EndBlock(block, cursor);
     }
 
-    // FsmArray stores every element as a boxed primitive keyed by its own ElementType, not as a
-    // per-element NamedVariable - only the four simplest element types are editable here (see
-    // FsmEditManager.SupportedArrayElementTypes for why vector/rect/quaternion/color-typed arrays are
-    // excluded); anything else keeps the old single-row joined-string read-only display.
+    // FsmArray stores every element as a boxed value keyed by its own ElementType, not as a per-element
+    // NamedVariable - every element type a whole variable of the same type can be edited as is editable
+    // here too, in the same string form (see FsmEditManager.SupportedArrayElementTypes); an array of
+    // anything else keeps the single-row joined-string read-only display.
     private void AddArrayVariableRow(CanvasPanel content, RowCursor cursor, string fsmKey, FsmArray array)
     {
         string variableName = array.Name;
@@ -2583,28 +2875,7 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
                     }
                 });
 
-            if (array.ElementType == VariableType.Bool)
-            {
-                AddBoolRow(content, cursor, elementLabel, () => Convert.ToBoolean(array.Get(capturedIndex)), dotIndent, newValue =>
-                {
-                    try
-                    {
-                        _editManager.SetVariableArrayElement(fsmKey, variableName, capturedIndex, newValue.ToString(CultureInfo.InvariantCulture));
-                    }
-                    catch (Exception e)
-                    {
-                        _logger.LogWarning($"[FsmMaster] Failed to set '{variableName}[{capturedIndex}]': {e.Message}");
-                    }
-                });
-                continue;
-            }
-
-            string formatted = FsmEditManager.FormatArrayElement(array.ElementType, element);
-            string ReadCurrentElementText() =>
-                capturedIndex < array.Length ? FsmEditManager.FormatArrayElement(array.ElementType, array.Get(capturedIndex)) : formatted;
-
-            Color valueColor = ValueColorFor(element);
-            AddTextFieldRow(content, cursor, elementLabel, ReadCurrentElementText, valueColor, dotIndent, text =>
+            void ApplyElementText(string text)
             {
                 try
                 {
@@ -2614,7 +2885,34 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
                 {
                     _logger.LogWarning($"[FsmMaster] Failed to set '{variableName}[{capturedIndex}]': {e.Message}");
                 }
+            }
 
+            if (array.ElementType == VariableType.Bool)
+            {
+                AddBoolRow(content, cursor, elementLabel, () => Convert.ToBoolean(array.Get(capturedIndex)), dotIndent,
+                    newValue => ApplyElementText(newValue.ToString(CultureInfo.InvariantCulture)));
+                continue;
+            }
+
+            string formatted = FsmEditManager.FormatArrayElement(array.ElementType, element);
+            string ReadCurrentElementText() =>
+                capturedIndex < array.Length ? FsmEditManager.FormatArrayElement(array.ElementType, array.Get(capturedIndex)) : formatted;
+
+            // Every element of a GameObject-typed array is its own object reference, shown and picked
+            // exactly like a GameObject variable's own row - an address is not something to be expected to
+            // type out. No variable-reference reserve for the same reason a variable row has none: an
+            // element of a variable doesn't reference another variable.
+            if (array.ElementType == VariableType.GameObject)
+            {
+                AddGameObjectValueRow(content, cursor, elementLabel, null, dotIndent, isOwnerDefault: false, variableReserve: 0f,
+                    ReadCurrentElementText, ApplyElementText, () => false);
+                continue;
+            }
+
+            Color valueColor = ValueColorFor(element);
+            AddTextFieldRow(content, cursor, elementLabel, ReadCurrentElementText, valueColor, dotIndent, text =>
+            {
+                ApplyElementText(text);
                 return ReadCurrentElementText();
             });
         }
@@ -3636,7 +3934,7 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
             return;
         }
 
-        string fsmKey = FsmIdentity.GetFsmKey(_cachedFsm.Component);
+        string fsmKey = _cachedFsm.FsmKey;
         if (_editManager.AddAction(fsmKey, _cachedStateName, index, selection.Value.TypeName))
         {
             // Recorded, but the running sequence state won't take the new array until it's left - blink
@@ -3673,7 +3971,7 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
             return;
         }
 
-        string fsmKey = FsmIdentity.GetFsmKey(_cachedFsm.Component);
+        string fsmKey = _cachedFsm.FsmKey;
         if (!_editManager.AddEvent(fsmKey, _addEventNameField.LiveText, out string failureReason))
         {
             _showStatus(failureReason, _ui.ErrorColor);
@@ -3701,7 +3999,7 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
             return;
         }
 
-        string fsmKey = FsmIdentity.GetFsmKey(_cachedFsm.Component);
+        string fsmKey = _cachedFsm.FsmKey;
         string typedName = _addVariableNameField.LiveText;
         string variableName = typedName.Trim().Length > 0 ? typedName : _editManager.MakeAddedVariableName(fsmKey, _addVariableTypeName);
 
@@ -3791,7 +4089,7 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
         }
 
         _actionInsertDragActive = true;
-        _actionInsertFsmKey = FsmIdentity.GetFsmKey(_cachedFsm.Component);
+        _actionInsertFsmKey = _cachedFsm.FsmKey;
         _actionInsertStateName = _cachedStateName;
         _actionInsertActionTypeName = selection.Value.TypeName;
         _actionInsertPreviewIndex = _actionBlocks.Count;
@@ -3970,6 +4268,18 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
         float valueX = indent + labelWidth + UICommon.ScaleWidth(4);
         float valueWidth = Mathf.Max(0f, _scrollView.Size.x - BlockRightGap - valueX);
         return (labelWidth, valueX, valueWidth);
+    }
+
+    // How wide a compact "[N]" bracketed box needs to be for a value with this many digits - used for the
+    // array length control (see AddArrayLengthRow), which sits right after the array's own name instead of
+    // out at ComputeColumns' fixed value column the way every other row's box does.
+    private const float CompactBracketBaseWidthDesign = 26f;
+    private const float CompactBracketDigitWidthDesign = 7f;
+
+    private static float CompactBracketWidth(int digitCount)
+    {
+        int extraDigits = Mathf.Max(0, digitCount - 1);
+        return UICommon.ScaleWidth(CompactBracketBaseWidthDesign + extraDigits * CompactBracketDigitWidthDesign);
     }
 
     // Where a value goes when it doesn't fit the value column beside its own field name: onto its own
@@ -4368,18 +4678,30 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
     // block's loop-count field does (see SubmitLoopCount).
     private void AddArrayLengthRow(CanvasPanel content, RowCursor cursor, string label, Color labelColor, float indent, Func<int> readLength, Action<int> onSetLength, Func<bool>? isDisabled = null, string tooltip = "")
     {
-        (float labelWidth, float valueX, float valueWidth) = ComputeColumns(indent);
+        bool startsDisabled = isDisabled != null && isDisabled();
+        Color textColor = startsDisabled ? _ui.ActionDisabledTextColor : labelColor;
 
+        // Unlike every other row, the count field sits right after the array's own name - "name [N]" - rather
+        // than out at ComputeColumns' fixed value column, so the two read as one line naming both the array
+        // and how many elements it has. "[" is drawn as part of the name label itself (rather than a sibling
+        // of its own) so its width is included for free when the label's own preferredWidth is measured below.
+        string prefix = $"{label} [";
         CanvasText labelText = content.Add(new CanvasText($"Row{cursor.Count++}", _ui));
-        labelText.Text = label;
-        labelText.Color = isDisabled != null && isDisabled() ? _ui.ActionDisabledTextColor : labelColor;
+        labelText.Text = prefix;
+        labelText.Color = textColor;
         labelText.Overflow = HorizontalWrapMode.Overflow;
         labelText.LocalPosition = new Vector2(indent, cursor.Y);
-        labelText.Size = new Vector2(labelWidth, RowHeight);
+        labelText.Size = new Vector2(Mathf.Max(0f, _scrollView.Size.x - indent - BlockRightGap), RowHeight);
         labelText.Build();
         RegisterTooltip(labelText, tooltip);
 
-        bool startsDisabled = isDisabled != null && isDisabled();
+        // preferredWidth is measured off the label's own font/text, independent of the (deliberately
+        // oversized, Overflow-drawn) rect it was just built with - see CanvasText's own preferredWidth-based
+        // horizontal-scrollbar tracking for the same technique.
+        float prefixWidth = labelText.TextComponent != null ? labelText.TextComponent.preferredWidth : 0f;
+        float valueX = indent + prefixWidth;
+        float valueWidth = CompactBracketWidth(Mathf.Max(1, readLength().ToString(CultureInfo.InvariantCulture).Length));
+
         CanvasImage background = content.Add(new CanvasImage($"Row{cursor.Count++}", _ui) { Tint = startsDisabled ? _ui.ActionDisabledFieldBackgroundColor : _ui.ButtonNormal });
         background.LocalPosition = new Vector2(valueX, cursor.Y);
         background.Size = new Vector2(valueWidth, RowHeight);
@@ -4393,6 +4715,15 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
         lengthField.LocalPosition = new Vector2(valueX + 3f, cursor.Y);
         lengthField.Size = new Vector2(Mathf.Max(0f, valueWidth - 6f), RowHeight);
         lengthField.Build();
+
+        CanvasText closeBracket = content.Add(new CanvasText($"Row{cursor.Count++}", _ui));
+        closeBracket.Text = "]";
+        closeBracket.Color = textColor;
+        closeBracket.Overflow = HorizontalWrapMode.Overflow;
+        closeBracket.LocalPosition = new Vector2(valueX + valueWidth, cursor.Y);
+        closeBracket.Size = new Vector2(UICommon.ScaleWidth(10f), RowHeight);
+        closeBracket.Build();
+
         lengthField.OnSubmit += text =>
         {
             // Unparseable/negative input is redisplayed as the current count rather than clamped to 0 -
@@ -4422,6 +4753,7 @@ internal sealed class FsmActiveStatePanel : CanvasPanel
             {
                 bool disabled = isDisabled();
                 labelText.Color = disabled ? _ui.ActionDisabledTextColor : labelColor;
+                closeBracket.Color = disabled ? _ui.ActionDisabledTextColor : labelColor;
                 background.Tint = disabled ? _ui.ActionDisabledFieldBackgroundColor : _ui.ButtonNormal;
                 lengthField.Color = disabled ? _ui.ActionDisabledTextColor : _ui.NumericValueColor;
             });
