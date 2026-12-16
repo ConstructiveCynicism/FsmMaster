@@ -132,6 +132,7 @@ The runner is compiled into every release but does nothing unless the environmen
 ## Credits
 
 - Core development - ConstructiveCynicism
+- Contributors - [capitalistspz](https://github.com/capitalistspz) (silencing the GameManager lookup log spam on Silksong), [Noslepivy](https://github.com/Noslepivy) (keeping a transition's cached destination state in step with its retarget)
 - FSM edit helpers derived from [Silksong.FsmUtil](https://github.com/silksong-modding/Silksong.FsmUtil) - silksong-modding (EUPL-1.2)
 - Graph layout and FSM visualization conventions inspired by [FSMExpress](https://github.com/nesrak1/FSMExpress) - nesrak1
 - Built on DebugMod's savestate system - [Silksong.DebugMod](https://github.com/hk-speedrunning/Silksong.DebugMod) / [HollowKnight.DebugMod](https://github.com/TheMulhima/HollowKnight.DebugMod)

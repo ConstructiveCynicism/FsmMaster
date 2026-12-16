@@ -16,6 +16,7 @@
   which is what broke the overlay under Proton.
 - Silksong's Thunderstore dependency now names the current BepInEx pack
   version.
+- Thanks to capitalistspz and Noslepivy for the fixes they contributed.
 - Licensing correction: FsmMaster is now licensed as a whole under the EUPL-1.2
   (previously MIT), with FsmUtil attribution restored. See the repository's
   `NOTICE` file for details.
