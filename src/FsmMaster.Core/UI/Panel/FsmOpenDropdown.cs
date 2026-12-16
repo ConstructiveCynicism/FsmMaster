@@ -523,7 +523,18 @@ internal sealed class FsmOpenDropdown : CanvasPanel
                 for (int i = 0; i < obj.FsmLabels.Count; i++)
                 {
                     int snapshotIndex = obj.FsmIndices[i];
-                    rows.Add((obj.FsmLabels[i], () => OpenFsm(snapshotIndex)));
+                    int copies = obj.FsmLiveCopies[i];
+                    if (copies <= 1)
+                    {
+                        rows.Add((obj.FsmLabels[i], () => OpenFsm(snapshotIndex, pinToInstance: false)));
+                        continue;
+                    }
+
+                    // Several live objects share this FSM's key, so an edit made through the first row reaches
+                    // all of them - the default, and usually what's wanted. The second row opens exactly this
+                    // object's copy (see FsmIdentity's instance keys) for when it isn't.
+                    rows.Add(($"{obj.FsmLabels[i]}  (all {copies} copies)", () => OpenFsm(snapshotIndex, pinToInstance: false)));
+                    rows.Add(($"{obj.FsmLabels[i]}  (this copy only)", () => OpenFsm(snapshotIndex, pinToInstance: true)));
                 }
 
                 break;
@@ -535,7 +546,7 @@ internal sealed class FsmOpenDropdown : CanvasPanel
     // Opens (or focuses, if already open) a tab for this FSM - the same FsmTabManager entry point the
     // old IMGUI list panel's leaf click uses (see FsmGraphOverlay.DrawFsmLeafList), so both drive one
     // shared notion of "what's currently open" rather than two parallel mechanisms.
-    private void OpenFsm(int snapshotIndex)
+    private void OpenFsm(int snapshotIndex, bool pinToInstance)
     {
         FsmSnapshot? snapshot = _getSnapshot();
         if (snapshot == null || snapshotIndex < 0 || snapshotIndex >= snapshot.Fsms.Count)
@@ -543,8 +554,8 @@ internal sealed class FsmOpenDropdown : CanvasPanel
             return;
         }
 
-        _tabManager.OpenOrFocus(snapshot.Fsms[snapshotIndex]);
-        _showStatus("FSM Opened");
+        _tabManager.OpenOrFocus(snapshot.Fsms[snapshotIndex], pinToInstance);
+        _showStatus(pinToInstance ? "FSM Opened (this copy only)" : "FSM Opened");
         Hide();
     }
 

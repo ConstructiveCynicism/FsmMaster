@@ -44,6 +44,17 @@ internal sealed class FsmIdentityInfo
     // inspectable, but not on screen and not something edits are applied to (see
     // FsmIdentity.CollectLiveInstances).
     public bool IsPrefab { get; set; }
+
+    // The hierarchy address that pins this entry to one copy of its FsmKey (see FsmIdentity's instance
+    // keys), "" for a template or a destroyed component. Derived on first read rather than at collection:
+    // a scan produces one of these per live FSM and nearly all of them are never pinned.
+    private string? _instancePath;
+
+    public string InstancePath
+    {
+        get => _instancePath ??= Template != null ? "" : FsmIdentity.GetInstancePath(Component);
+        set => _instancePath = value;
+    }
 }
 
 // Full reflected snapshot of one FSM's states/actions/transitions, collected on demand for whichever

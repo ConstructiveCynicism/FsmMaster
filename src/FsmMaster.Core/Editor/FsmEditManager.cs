@@ -49,6 +49,11 @@ internal sealed class FsmEditManager
 
     private readonly IFsmLog _logger;
     private readonly Dictionary<string, List<Fsm>> _liveInstances = new();
+
+    // Base FsmKeys that some instance key (see FsmIdentity) has narrowed at some point this session - a
+    // pinned tab, edit set or layout. Only for these does an activation hook go on to work out which copy
+    // just went live; every other FSM pays nothing for the feature. Never pruned: a string per pinned key.
+    private readonly HashSet<string> _pinnedBaseKeys = new();
     private readonly Dictionary<string, FsmPristineSnapshot> _pristine = new();
 
     // The edits currently in effect per FsmKey, as opposed to _pristine's "what to restore" - this is what a
@@ -286,8 +291,48 @@ internal sealed class FsmEditManager
         }
     }
 
-    public List<Fsm> GetLiveInstances(string fsmKey) =>
-        _liveInstances.TryGetValue(fsmKey, out List<Fsm>? instances) ? instances : new List<Fsm>();
+    public List<Fsm> GetLiveInstances(string fsmKey)
+    {
+        if (_liveInstances.TryGetValue(fsmKey, out List<Fsm>? instances))
+        {
+            return instances;
+        }
+
+        // An instance key's list is derived from its base key's on first use rather than built by the
+        // scene scan: ReplaceLiveInstances only ever sees FsmKey groups, and most scans involve no pinned
+        // key at all. Stored once derived so the per-frame readers (FsmVariableTracker) don't redo the
+        // address lookups; a copy that appears later reaches it through ReconcileAndApplyLiveInstance.
+        if (FsmIdentity.TrySplitInstanceKey(fsmKey, out string baseKey, out string instancePath))
+        {
+            NoteKeyOfInterest(fsmKey);
+            var derived = new List<Fsm>();
+            if (_liveInstances.TryGetValue(baseKey, out List<Fsm>? baseInstances))
+            {
+                foreach (Fsm fsm in baseInstances)
+                {
+                    if (FsmIdentity.GetInstancePath(fsm.FsmComponent) == instancePath)
+                    {
+                        derived.Add(fsm);
+                    }
+                }
+            }
+
+            _liveInstances[fsmKey] = derived;
+            return derived;
+        }
+
+        return new List<Fsm>();
+    }
+
+    // Records that fsmKey's base key has a pinned copy somewhere, so the activation hooks start resolving
+    // which copy each newly live instance of it is (see ReconcileAndApplyLiveInstance). No-op for a plain key.
+    private void NoteKeyOfInterest(string fsmKey)
+    {
+        if (FsmIdentity.TrySplitInstanceKey(fsmKey, out string baseKey, out _))
+        {
+            _pinnedBaseKeys.Add(baseKey);
+        }
+    }
 
     // Called by FsmActivatedPatch's Postfix (FsmMasterPlugin.cs) right before it reapplies a pending edit
     // set, to keep _liveInstances in sync for FSMs built from an FsmTemplate. PlayMakerFSM.Awake() calls
@@ -342,6 +387,32 @@ internal sealed class FsmEditManager
         if (_layouts.TryGetValue(fsmKey, out FsmLayoutSet? layout) && !layout.IsEmpty)
         {
             ApplyLayoutToInstance(fsmKey, fsm, layout);
+        }
+
+        // A copy of a key someone has pinned (see _pinnedBaseKeys) also goes live under its own instance
+        // key, so a pinned edit set or layout reaches exactly the copy it names and nothing else.
+        if (_pinnedBaseKeys.Contains(fsmKey))
+        {
+            string instancePath = FsmIdentity.GetInstancePath(fsm.FsmComponent);
+            if (instancePath.Length > 0)
+            {
+                string instanceKey = FsmIdentity.GetInstanceKey(fsmKey, instancePath);
+
+                // An address names one object, so the list is replaced rather than merged: whatever sat
+                // under it before was this same object's previous Fsm (see ReconcileLiveInstance's note on
+                // template-built instances swapping their Fsm on first activation).
+                _liveInstances[instanceKey] = new List<Fsm> { fsm };
+
+                if (GetActiveEditSet(instanceKey) is { } instanceEditSet)
+                {
+                    ApplyEditSet(instanceEditSet);
+                }
+
+                if (_layouts.TryGetValue(instanceKey, out FsmLayoutSet? instanceLayout) && !instanceLayout.IsEmpty)
+                {
+                    ApplyLayoutToInstance(instanceKey, fsm, instanceLayout);
+                }
+            }
         }
     }
 
@@ -423,13 +494,21 @@ internal sealed class FsmEditManager
     // GetActiveEditSet/ApplyEditSet for every Fsm the moment it finishes Preprocess(), so once this has run,
     // the very first instance built for fsmKey picks up the primed edits before its own Start()/OnEnter -
     // no separate apply pass, and nothing left to race.
-    public void PrimeActiveEditSet(FsmEditSet editSet) => _activeEdits[editSet.FsmKey] = editSet;
+    public void PrimeActiveEditSet(FsmEditSet editSet)
+    {
+        NoteKeyOfInterest(editSet.FsmKey);
+        _activeEdits[editSet.FsmKey] = editSet;
+    }
 
     // Applies every variable override, action field override, disabled state, transition retarget, and
     // sequencer override in editSet to every live Fsm instance sharing editSet.FsmKey.
     public void ApplyEditSet(FsmEditSet editSet)
     {
-        if (!_liveInstances.TryGetValue(editSet.FsmKey, out List<Fsm>? instances) || instances.Count == 0)
+        // GetLiveInstances rather than the dictionary directly: a pinned set's instance key is derived
+        // from its base key's group on first use (see GetLiveInstances).
+        NoteKeyOfInterest(editSet.FsmKey);
+        List<Fsm> instances = GetLiveInstances(editSet.FsmKey);
+        if (instances.Count == 0)
         {
             _logger.LogWarning($"[FsmMaster] Fsm key '{editSet.FsmKey}' is disconnected (no live instances in the current scene); skipping edit set.");
             return;
@@ -610,6 +689,25 @@ internal sealed class FsmEditManager
             + $"{globalEventAdditions.Length} global-event, {sequencerOverrides.Length} sequencer override(s).");
     }
 
+    // The disabled-transition check for one live component: its shared key, and - only when some copy of
+    // that key has been pinned - the instance key naming exactly this copy.
+    private bool IsTransitionDisabledForComponent(PlayMakerFSM component, string stateName, string eventName)
+    {
+        string fsmKey = FsmIdentity.GetFsmKey(component);
+        if (IsTransitionDisabled(fsmKey, stateName, eventName))
+        {
+            return true;
+        }
+
+        if (!_pinnedBaseKeys.Contains(fsmKey))
+        {
+            return false;
+        }
+
+        string instancePath = FsmIdentity.GetInstancePath(component);
+        return instancePath.Length > 0 && IsTransitionDisabled(FsmIdentity.GetInstanceKey(fsmKey, instancePath), stateName, eventName);
+    }
+
     // Restores every live instance of fsmKey to its pristine snapshot and drops all edit/undo bookkeeping
     // for that key, so a subsequent edit starts from a clean slate.
     //
@@ -623,9 +721,9 @@ internal sealed class FsmEditManager
             return;
         }
 
-        _liveInstances.TryGetValue(fsmKey, out List<Fsm>? instances);
+        List<Fsm> instances = GetLiveInstances(fsmKey);
         bool hadAddedStates = snapshot.AddedStates.Count > 0;
-        RestoreSnapshot(snapshot, instances ?? new List<Fsm>());
+        RestoreSnapshot(snapshot, instances);
         if (hadAddedStates)
         {
             BumpStateStructureGeneration();
@@ -3961,6 +4059,10 @@ internal sealed class FsmEditManager
     // whether one is read back from a previous session.
     public void EnsureLayoutLoaded(string fsmKey)
     {
+        // Opening a tab is also the first moment a pinned key becomes something the activation hooks
+        // have to recognise (see _pinnedBaseKeys), whether or not a layout exists for it.
+        NoteKeyOfInterest(fsmKey);
+
         if (_layoutSaveConfig is not { AutoLoad.Value: true } || !_layoutLoadAttempted.Add(fsmKey))
         {
             return;
@@ -4724,7 +4826,7 @@ internal sealed class FsmEditManager
         // (state, event) disabled. Confirming it's this one costs an FsmKey build, which is why it happens
         // here rather than before the index probe.
         PlayMakerFSM? component = fsm.FsmComponent;
-        if (component == null || !IsTransitionDisabled(FsmIdentity.GetFsmKey(component), state.Name, eventName))
+        if (component == null || !IsTransitionDisabledForComponent(component, state.Name, eventName))
         {
             return;
         }

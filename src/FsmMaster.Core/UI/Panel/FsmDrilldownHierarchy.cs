@@ -14,6 +14,21 @@ internal static class FsmDrilldownHierarchy
         var scenesByName = new Dictionary<string, SceneGroup>();
         var objectsByScene = new Dictionary<string, Dictionary<int, ObjectGroup>>();
 
+        // How many live, placed objects share each FsmKey - what tells the Open dropdown an FSM has
+        // duplicates worth offering a this-copy-only row for (see FsmIdentity's instance keys). Templates
+        // and prefabs are left out: an edit never reaches them, so they are never what the row is about.
+        var liveCopiesByKey = new Dictionary<string, int>();
+        foreach (FsmIdentityInfo fsm in snapshot.Fsms)
+        {
+            if (fsm.IsPrefab || fsm.Template != null || fsm.Component == null)
+            {
+                continue;
+            }
+
+            liveCopiesByKey.TryGetValue(fsm.FsmKey, out int count);
+            liveCopiesByKey[fsm.FsmKey] = count + 1;
+        }
+
         for (int i = 0; i < snapshot.Fsms.Count; i++)
         {
             FsmIdentityInfo fsm = snapshot.Fsms[i];
@@ -71,6 +86,7 @@ internal static class FsmDrilldownHierarchy
 
             objectGroup.FsmIndices.Add(i);
             objectGroup.FsmLabels.Add(fsm.FsmName);
+            objectGroup.FsmLiveCopies.Add(!fsm.IsPrefab && liveCopiesByKey.TryGetValue(fsm.FsmKey, out int copies) ? copies : 1);
         }
 
         var sceneGroups = new List<SceneGroup>(scenesByName.Values);
@@ -94,14 +110,17 @@ internal static class FsmDrilldownHierarchy
 
                 var sortedIndices = new List<int>(order.Count);
                 var sortedLabels = new List<string>(order.Count);
+                var sortedCopies = new List<int>(order.Count);
                 foreach (int i in order)
                 {
                     sortedIndices.Add(objectGroup.FsmIndices[i]);
                     sortedLabels.Add(objectGroup.FsmLabels[i]);
+                    sortedCopies.Add(objectGroup.FsmLiveCopies[i]);
                 }
 
                 objectGroup.FsmIndices = sortedIndices;
                 objectGroup.FsmLabels = sortedLabels;
+                objectGroup.FsmLiveCopies = sortedCopies;
             }
         }
 
@@ -125,4 +144,7 @@ internal sealed class ObjectGroup
     public string Label = "";
     public List<int> FsmIndices = new();
     public List<string> FsmLabels = new();
+
+    // Parallel to the two above: how many live objects share that FSM's key, 1 when this is the only one.
+    public List<int> FsmLiveCopies = new();
 }

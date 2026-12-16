@@ -527,7 +527,9 @@ internal class FsmMasterDriver : MonoBehaviour
         var openFsmKeysPresent = new List<string>();
         foreach (FsmTabState tab in _tabManager.Tabs)
         {
-            if (groups.ContainsKey(tab.FsmKey))
+            // GroupContains rather than ContainsKey: a pinned tab's instance key names one member of its
+            // base key's group rather than a group of its own (see FsmIdentity).
+            if (FsmIdentity.GroupContains(groups, tab.FsmKey))
             {
                 openFsmKeysPresent.Add(tab.FsmKey);
             }
@@ -554,23 +556,25 @@ internal class FsmMasterDriver : MonoBehaviour
             return;
         }
 
-        bool hasOpenTab = false;
+        // Every open tab on this key, pinned copies included - a pinned tab's instance key shares the
+        // base key the activation hook reports (see FsmIdentity), and its own last-chosen save is what
+        // should come back for it.
+        var keysToLoad = new List<string>();
         foreach (FsmTabState tab in _tabManager.Tabs)
         {
-            if (tab.FsmKey == fsmKey)
+            if (FsmIdentity.BaseKeyOf(tab.FsmKey) == fsmKey && !keysToLoad.Contains(tab.FsmKey))
             {
-                hasOpenTab = true;
-                break;
+                keysToLoad.Add(tab.FsmKey);
             }
         }
 
-        if (!hasOpenTab)
+        if (keysToLoad.Count == 0)
         {
             return;
         }
 
         string sceneName = FsmSceneNaming.GetSafeSceneName(() => UnityEngine.SceneManagement.SceneManager.GetActiveScene().name, _log);
-        foreach (FsmEditSet editSet in FsmSaveDataStore.LoadLastChosen(new List<string> { fsmKey }, sceneName))
+        foreach (FsmEditSet editSet in FsmSaveDataStore.LoadLastChosen(keysToLoad, sceneName))
         {
             EditManager.ApplyEditSet(editSet);
         }

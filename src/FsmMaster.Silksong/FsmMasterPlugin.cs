@@ -825,9 +825,11 @@ public partial class FsmMasterPlugin : BaseUnityPlugin
             return groups;
         }
 
+        // GroupContains rather than ContainsKey: a pinned tab's instance key names one member of its base
+        // key's group rather than a group of its own (see FsmIdentity).
         IEnumerable<string> openFsmKeysPresent = _tabManager.Tabs
             .Select(tab => tab.FsmKey)
-            .Where(groups.ContainsKey);
+            .Where(key => FsmIdentity.GroupContains(groups, key));
 
         foreach (FsmEditSet editSet in FsmSaveDataStore.LoadLastChosen(openFsmKeysPresent, sceneName))
         {
@@ -857,13 +859,21 @@ public partial class FsmMasterPlugin : BaseUnityPlugin
             return;
         }
 
-        if (!_tabManager.Tabs.Any(tab => tab.FsmKey == fsmKey))
+        // Every open tab on this key, pinned copies included - a pinned tab's instance key shares the base
+        // key the activation hook reports (see FsmIdentity), and its own last-chosen save is what should
+        // come back for it.
+        List<string> keysToLoad = _tabManager.Tabs
+            .Select(tab => tab.FsmKey)
+            .Where(key => FsmIdentity.BaseKeyOf(key) == fsmKey)
+            .Distinct()
+            .ToList();
+        if (keysToLoad.Count == 0)
         {
             return;
         }
 
         string sceneName = FsmSceneNaming.GetSafeSceneName(() => SceneManager.GetActiveScene().name, _log);
-        foreach (FsmEditSet editSet in FsmSaveDataStore.LoadLastChosen(new[] { fsmKey }, sceneName))
+        foreach (FsmEditSet editSet in FsmSaveDataStore.LoadLastChosen(keysToLoad, sceneName))
         {
             _editManager.ApplyEditSet(editSet);
         }

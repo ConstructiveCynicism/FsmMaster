@@ -298,6 +298,7 @@ internal sealed class FsmGraphOverlay
             }
 
             FsmInfo recollected = FsmDataCollector.CollectFsmInfo(cached.Component);
+            recollected.FsmKey = fsmKey;
             StampActionData(fsmKey, recollected);
             _fullInfoCache[fsmKey] = recollected;
             return recollected;
@@ -334,7 +335,7 @@ internal sealed class FsmGraphOverlay
         for (int i = _snapshot!.Fsms.Count - 1; i >= 0; i--)
         {
             FsmIdentityInfo identity = _snapshot.Fsms[i];
-            if (identity.IsPrefab != prefabs || identity.FsmKey != fsmKey)
+            if (identity.IsPrefab != prefabs || !FsmIdentity.Matches(identity, fsmKey))
             {
                 continue;
             }
@@ -352,6 +353,10 @@ internal sealed class FsmGraphOverlay
             if (identity.Component != null)
             {
                 FsmInfo full = FsmDataCollector.CollectFsmInfo(identity.Component);
+                // The collector only knows the component's shared key; a tab resolving through an instance
+                // key needs the info to carry *that*, since every edit the panel and graph make reads the
+                // key back off the info. Each requested key has its own cached FsmInfo, so this is safe.
+                full.FsmKey = fsmKey;
                 StampActionData(fsmKey, full);
                 _fullInfoCache[fsmKey] = full;
                 return full;
@@ -933,6 +938,17 @@ internal sealed class FsmGraphOverlay
         string fsmKey = FsmIdentity.GetFsmKey(component);
         _fullInfoCache.Remove(fsmKey);
         _notFoundThisScene.Remove(fsmKey);
+
+        // A pinned tab caches under its instance key, which this component may be the live copy for.
+        foreach (string key in new List<string>(_fullInfoCache.Keys))
+        {
+            if (FsmIdentity.IsInstanceKey(key) && FsmIdentity.BaseKeyOf(key) == fsmKey)
+            {
+                _fullInfoCache.Remove(key);
+            }
+        }
+
+        _notFoundThisScene.RemoveWhere(key => FsmIdentity.IsInstanceKey(key) && FsmIdentity.BaseKeyOf(key) == fsmKey);
     }
 
     // Called only on the hidden -> visible edge (Show, and the toggle-overlay hotkey in Update) - opens
@@ -968,6 +984,7 @@ internal sealed class FsmGraphOverlay
             editedLiveFsms.Add(new FsmIdentityInfo
             {
                 Component = component,
+                FsmKey = fsmKey,
                 FsmName = component.FsmName,
                 GameObjectName = component.gameObject.name,
             });

@@ -12,6 +12,10 @@ internal sealed class FsmTabState
 {
     public string FsmKey = "";
 
+    // Whether FsmKey is an instance key naming one copy of an FSM rather than every copy sharing a name -
+    // see FsmIdentity. Everything keyed by FsmKey (edits, saves, layout) is then scoped to that copy.
+    public bool IsInstancePinned => FsmIdentity.IsInstanceKey(FsmKey);
+
     // May go null (and IsLive false) if this tab's backing FSM disappears on a scene transition -
     // kept open as a placeholder rather than auto-closed (see FsmTabManager.RebindAfterRefresh),
     // reconnecting automatically if the player returns to a scene containing this FsmKey again.

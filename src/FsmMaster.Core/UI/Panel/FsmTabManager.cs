@@ -40,9 +40,14 @@ internal sealed class FsmTabManager
     // fresh fit-to-view pan/zoom. Takes the cheap identity-only entry (see FsmIdentityInfo) rather than
     // a full FsmInfo - the reflection-heavy state walk FitViewToFsm needs is only ever done here, once,
     // for the specific FSM actually being opened, via FsmDataCollector.CollectFsmInfo.
-    public FsmTabState OpenOrFocus(FsmIdentityInfo fsm)
+    public FsmTabState OpenOrFocus(FsmIdentityInfo fsm, bool pinToInstance = false)
     {
-        string fsmKey = fsm.FsmKey;
+        // A pinned tab is keyed by the instance key (see FsmIdentity), so everything it edits, saves and
+        // lays out is scoped to this one copy rather than to every object sharing the FsmKey. An entry
+        // with no address (a template) can only ever open unpinned.
+        string fsmKey = pinToInstance && fsm.InstancePath.Length > 0
+            ? FsmIdentity.GetInstanceKey(fsm.FsmKey, fsm.InstancePath)
+            : fsm.FsmKey;
 
         for (int i = 0; i < _tabs.Count; i++)
         {
@@ -112,11 +117,18 @@ internal sealed class FsmTabManager
         // pan/zoom is about to be fitted around.
         _onTabOpening?.Invoke(fsmKey);
 
+        // A pinned tab is labelled by the copy it names - the object's placed name, "#n" suffix included -
+        // so two tabs on the same FSM read apart in the strip. Derived from the key rather than passed in,
+        // so every entry point that opens a tab for an instance key labels it the same way.
+        string objectLabel = FsmIdentity.TrySplitInstanceKey(fsmKey, out _, out string instancePath)
+            ? $"{FsmIdentity.DescribeInstance(instancePath)} (pinned)"
+            : fsm.GameObjectName;
+
         var tab = new FsmTabState
         {
             FsmKey = fsmKey,
             Component = fsm.Component,
-            GameObjectNameForLabel = fsm.GameObjectName,
+            GameObjectNameForLabel = objectLabel,
             FsmNameForLabel = fsm.FsmName,
         };
         // A template asset has no component to collect from - its FSM data hangs off the asset itself.
@@ -177,7 +189,10 @@ internal sealed class FsmTabManager
     {
         foreach (FsmTabState tab in _tabs)
         {
-            if (groupsByFsmKey.TryGetValue(tab.FsmKey, out List<PlayMakerFSM>? components) && components.Count > 0)
+            // FindInstances rather than a plain lookup: a pinned tab's instance key isn't a group of its own,
+            // it names one member of its base key's group.
+            List<PlayMakerFSM>? components = FsmIdentity.FindInstances(groupsByFsmKey, tab.FsmKey);
+            if (components != null && components.Count > 0)
             {
                 tab.Component = components[0];
                 tab.IsLive = true;
