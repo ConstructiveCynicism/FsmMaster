@@ -156,6 +156,13 @@ internal class FsmMasterDriver : MonoBehaviour
         InputManager.Enabled = true;
 
         UnityEngine.SceneManagement.SceneManager.sceneLoaded += OnSceneLoaded;
+
+        // Unattended end-to-end check, armed only by an environment variable the smoke-test script sets -
+        // see FsmSmokeTest. Hosted on this component since Core has no MonoBehaviour of its own.
+        if (FsmSmokeTest.IsEnabled)
+        {
+            StartCoroutine(new FsmSmokeRunner(new SmokeGame(), _graphOverlay, _tabManager, _log, BuildInfo.ReleaseName).Run());
+        }
     }
 
     private void Update()

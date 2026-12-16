@@ -25,6 +25,7 @@ For any questions or bug reports, please join the [Modding Discord](https://disc
     - [State Panel](#state-panel)
     - [Sequencer](#sequencer)
   - [Installation](#installation)
+  - [Building and testing](#building-and-testing)
   - [Credits](#credits)
 ---
 
@@ -95,6 +96,34 @@ If Silksong.ModList is not installed, FsmMaster will silently fail to load.
 > savestate support - active FSM edits are automatically captured and restored
 > when you save or load a savestate. I recommend installing DebugMod for the
 > best experience.
+
+## Building and testing
+
+`dotnet build FsmMaster.sln` builds every target. The Hollow Knight targets need the game's own
+assemblies: copy `LocalBuild.example.props` to `LocalBuild.props` and point each install root at a
+real install (a Debug build then also deploys straight into that install's `Mods/` or
+`BepInEx/scripts` folder). Without one, only the Silksong target builds, from NuGet.
+
+A clean build is not evidence that a target works, so there is an unattended in-game check:
+
+```powershell
+.	ools\Invoke-SmokeTest.ps1 -Platform all          # or one of: silksong hk1221 hk1315 hk1432 hk1578 hk1512620
+.	ools\Invoke-SmokeTest.ps1 -Platform hk1578 -Slot 2 -NoBuild
+```
+
+For each target the script builds and deploys the mod, backs up the game's save data, launches the
+game with `FSMMASTER_SMOKE=1` in its environment, and waits. Inside the game the mod's own runner
+(`FsmSmokeTest.cs`) waits for the title screen, loads the given save slot the way the title screen's
+save-slot button does, opens the overlay and a graph tab for an FSM in the room, takes a screenshot,
+writes `result.json`, and quits. The script then restores the save data exactly as it was (any file
+the run created in the save folder is removed), copies the game's log next to the result, and prints a
+pass/fail line per target. Results land in `smoke-results/<timestamp>/<platform>/`.
+
+On Silksong the run also exercises hot reload: with the overlay up, the mod asks ScriptEngine to reload
+it in place, and the reloaded instance has to bring the overlay back up on the same room before the
+game quits. ScriptEngine's `LoadOnStart` is switched on for the run and restored afterwards.
+
+The runner is compiled into every release but does nothing unless the environment variable is set.
 
 ## Credits
 

@@ -30,6 +30,10 @@ thunderstore/manual/
 # project's CreateReleaseZip target
 /release/
 
+# tools/Invoke-SmokeTest.ps1 output: per-run result.json, screenshot, game log and the save-data
+# backups it takes before launching a game
+/smoke-results/
+
 # Standard build output
 bin/
 obj/

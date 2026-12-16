@@ -262,6 +262,13 @@ public partial class FsmMasterPlugin : BaseUnityPlugin
         TryUnlockUiInput();
 
         SceneManager.sceneLoaded += OnSceneLoaded;
+
+        // Unattended end-to-end check, armed only by an environment variable the smoke-test script sets -
+        // see FsmSmokeTest. A coroutine on this component, so a ScriptEngine unload stops it with the rest.
+        if (FsmSmokeTest.IsEnabled)
+        {
+            StartCoroutine(new FsmSmokeRunner(new SmokeGame(), _graphOverlay, _tabManager, _log, BuildInfo.ReleaseName).Run());
+        }
     }
     private bool _uiInputUnlocked;
 
